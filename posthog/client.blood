@@ -98,6 +98,8 @@ priv fn is_refused(event: Event) -> bool needs { Reporter } {
 /// `with_background_flush` is running to do it on another task, or an outage made a flush stop
 /// within the last 30 seconds.
 pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
+    // An outage can leave the queue full, and then no event is accepted that would send it.
+    if c.state.with({ mut s => is_full(c, s) }) { send_if_due(c) }
     let submitted = submit(c, move event, Shape {})
     if submitted is .Queued { uuid } {
         send_if_due(c)
@@ -111,6 +113,8 @@ priv enum Submitted {
     Discarded,
     Refused,
 }
+
+priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
 
 /// Whether the queue is full enough to send, and not waiting for an outage to pass.
 priv fn is_due(c: Client, s: State) -> bool needs { std.sys.Clock } {
@@ -149,7 +153,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
     let queued = to_wire(move final, uuid)
     let (accepted, warn) = c.state.with { mut s =>
-        if s.queue.len() + s.in_flight >= c.config.max_queue_size {
+        if is_full(c, s) {
             let first = !s.full_warned
             s.full_warned = true
             (false, first)
@@ -209,9 +213,10 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>) -> Option<st
         taken
     }
     while !work.is_empty() {
-        if left_ms(deadline) == 0 {
+        let cancelled = std.tasks.scope_cancelled()
+        if cancelled || left_ms(deadline) == 0 {
             requeue(c, [], mut work)
-            return .Some("shutdown_timeout")
+            return .Some(if cancelled { "shutdown_cancelled" } else { "shutdown_timeout" })
         }
         match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses) {
             .Done => c.state.with { mut s =>

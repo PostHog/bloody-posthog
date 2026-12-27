@@ -362,6 +362,28 @@ test "captures stay off the network until the cooldown ends" {
     }
 }
 
+test "a queue that an outage filled recovers after the cooldown" {
+    for evaluate in [false, true] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([ok(r#"{"flags":{}}"#), reply(503, "")]) } {
+            let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, max_queue_size: 3, request_capture_max_retries: 0, ..config() })
+            let flags = c.evaluate_flags(FlagContext.new("user-1"))
+            for name in ["A", "B", "C", "D"] { assert c.capture(named(name)).is_some() }
+            std.sys.Clock.Test.advance(std.time.millis(29_999))
+            assert c.capture(named("E")).is_none()
+            assert http.ClientStubCtrl.request_count() == 2
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let _ = flags.is_enabled("beta")
+            assert http.ClientStubCtrl.request_count() == 2
+            if evaluate { let _ = c.evaluate_flags(FlagContext.new("user-1")) }
+            else { assert c.capture(named("F")).is_some() }
+            assert "${names(2)},${names(3)},${names(4)}" == "B,C,D"
+            assert c.pending() == if evaluate { 0 } else { 1 }
+            assert lost_names() == "A"
+            c.shutdown()
+        }
+    }
+}
+
 test "an explicit flush ignores the cooldown and ends it" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 0, ..config() })
@@ -971,6 +993,23 @@ test "the last background flush gives up a retry in progress" {
         c.shutdown()
         assert names(1) == "A,B,C,D"
         assert Recorded.losses().is_empty()
+    }
+}
+
+priv fn capture_in_background(c: Client) needs { Services, std.tasks.Tasks } {
+    c.with_background_flush() {
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+    }
+}
+
+test "a cancelled background flush does not start another batch" {
+    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Slow(500) } {
+        let c = Client.new("phc_test", Config { max_batch_size: 1, flush_interval_ms: 60_000, shutdown_timeout_ms: 100, ..config() })
+        capture_in_background(c)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.pending() == 2
+        assert Recorded.losses().is_empty()
+        c.shutdown()
     }
 }
 
