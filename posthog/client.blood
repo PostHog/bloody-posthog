@@ -203,7 +203,7 @@ priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) 
 @inline
 pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
     needs { Services, std.tasks.Tasks } fails E {
-    c.state.with { mut s => s.background = true }
+    c.state.with { mut s => s.background = has_threads() }
     scope {
         let worker = fork { flush_loop(c) }
         defer stop_background(c, move worker)
@@ -211,13 +211,17 @@ pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fa
     }
 }
 
-priv fn stop_background(c: Client, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+/// WebAssembly has one thread, on which a forked task runs to its end before the fork returns.
+priv fn has_threads() -> bool { !(std.os.target() is .Wasm) }
+
+priv fn stop_background(c: Client, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { Services, std.tasks.Tasks } {
     c.state.with { mut s => s.background = false }
-    let _ = c.signals.send(.Stop)
+    if has_threads() { let _ = c.signals.send(.Stop) } else { c.flush() }
     std.tasks.Task.join_ok(move worker)
 }
 
 priv fn flush_loop(c: Client) needs { Services } {
+    if !has_threads() { return }
     let interval_ns = std.num.max(c.config.flush_interval_ms, 1) * 1_000_000
     while true {
         let stop = c.signals.recv_timeout(interval_ns) is .Ok(.Stop)

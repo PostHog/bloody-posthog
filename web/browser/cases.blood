@@ -1,0 +1,102 @@
+/// Run in a browser by `scripts/test-web.mjs`, whose server answers by path.
+namespace webcases
+
+@export("run_case")
+pub fn run_case(name: [u8], host: [u8]) -> bool {
+    provide { posthog.web.Live } {
+        let base = std.text.from_utf8_lossy(host)
+        match std.text.from_utf8_lossy(name) {
+            "headers" => outcome(http.ClientRequest.get("$base/headers")) == "418 yes short and stout",
+            "large" => large(base),
+            "batch" => batch(base),
+            "timeout" => outcome(http.ClientRequest.get("$base/slow").with_timeout(http.ClientTimeout { total_ms: 200 })).contains("Timeout"),
+            "refused" => outcome(http.ClientRequest.get("http://127.0.0.1:1/")).contains("Transport"),
+            "bad url" => outcome(http.ClientRequest.get("http://")).contains("InvalidUrl"),
+            "clock" => clock(),
+            "random" => random(),
+            "retry" => retry(base),
+            "queue" => queue(base),
+            "flags" => flags(base),
+            "flags down" => flags_down(base),
+            _ => false,
+        }
+    }
+}
+
+fn outcome(req: http.ClientRequest) -> str needs { http.Client } {
+    try {
+        let r = http.Client.execute(req)?
+        "${r.status} ${r.header("X-Teapot") ?? "-"} ${std.text.from_utf8_lossy(r.body)}"
+    } catch {
+        http.ClientError.Request { kind, .. } => "request: $kind",
+        http.ClientError.Response { kind, .. } => "response: $kind",
+    }
+}
+
+/// Longer than one `read_body`.
+fn large(base: str) -> bool needs { http.Client } {
+    let r = http.Client.execute(http.ClientRequest.get("$base/large")) ?? return false
+    r.body.len() == 300_000 && r.body[299_999] == '9'
+}
+
+fn batch(base: str) -> bool needs { http.Client } {
+    let small = http.ClientRequest.get("$base/large")
+    small.max_response_bytes = 10
+    let answers = http.Client.execute_all([http.ClientRequest.get("$base/large"), small], 2)
+    answers.len() == 2 && answers[0].is_ok() && answers[1].is_err()
+}
+
+/// The runner sets the time zone to three hours behind UTC.
+fn clock() -> bool needs { std.sys.Clock } {
+    let before = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.millis(50))
+    let slept = std.sys.Clock.now() - before
+    slept >= 50_000_000 && slept < 2_000_000_000 && (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) == -10_800
+}
+
+/// More than the browser gives at once.
+fn random() -> bool needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(70_000) ?? return false
+    bytes.len() == 70_000 && !bytes.slice(65_536, 70_000).filter({ b => b != 0 }).is_empty()
+}
+
+/// The server refuses the first attempt.
+fn retry(base: str) -> bool needs { posthog.Services, std.sys.Env } {
+    let client = posthog.Client.new("phc_test", host: "$base/flaky")
+    defer client.shutdown()
+    let accepted = client.capture(posthog.Event.new("user-1", "Retried").with("name", "José 🎄")).is_some()
+    client.flush()
+    accepted && client.pending() == 0
+}
+
+/// A full queue is sent by `capture`, and the rest when the block ends. Runs the block twice,
+/// because the first must not leave anything for the second to wait on.
+fn queue(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
+    let client = posthog.Client.new("phc_test", host: "$base/queue", flush_at: 2, compression: .None)
+    defer client.shutdown()
+    let first = client.with_background_flush() {
+        let _ = client.capture(posthog.Event.new("user-1", "One"))
+        let _ = client.capture(posthog.Event.new("user-1", "Two"))
+        let sent = client.pending() == 0
+        let _ = client.capture(posthog.Event.new("user-1", "Three"))
+        sent
+    }
+    let sent = client.pending() == 0
+    client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Four")) }
+    first && sent && client.pending() == 0
+}
+
+fn flags(base: str) -> bool needs { posthog.Services, std.sys.Env } {
+    let client = posthog.Client.new("phc_test", host: "$base/flags-up")
+    defer client.shutdown()
+    let flags = client.evaluate_flags(posthog.FlagContext.new("user-1"))
+    flags.is_enabled("beta") && !flags.is_enabled("missing")
+        && flags.get_flag("color") == .Some(posthog.FlagValue.Variant { key: "blue" })
+        && flags.get_flag_payload("color").is_some()
+}
+
+fn flags_down(base: str) -> bool needs { posthog.Services, std.sys.Env } {
+    let client = posthog.Client.new("phc_test", host: "$base/down")
+    defer client.shutdown()
+    client.evaluate_flags(posthog.FlagContext.new("user-1")).get_flag("beta", send_feature_flag_events: false).is_none()
+}
