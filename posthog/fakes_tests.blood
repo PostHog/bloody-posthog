@@ -1,0 +1,96 @@
+/// Shared by the integration tests: a client with a mocked HTTP server, clock and environment.
+namespace posthog
+
+priv const U0: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00"
+priv const U1: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e01"
+priv const U2: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e02"
+
+priv shareable service Recorded {
+    fn losses() -> Vec<str>
+    fn warnings() -> Vec<str>
+}
+
+priv struct Record { losses: Vec<str> = [], warnings: Vec<str> = [] }
+
+/// Writes a loss as `Kind status event:reason,...`.
+priv fn describe(loss: Loss) -> str {
+    let parts = ["${e.event}:${e.reason}" for e in loss.events]
+    let kind = match loss.kind { .Local => "Local", .Dropped => "Dropped", .Failed => "Failed", .Exhausted => "Exhausted" }
+    "$kind ${loss.status.unwrap_or(0)} ${std.text.join(parts, ",")}"
+}
+
+priv layer Recording: Reporter, Recorded {
+    let record: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
+    fn lost(loss: Loss) { std.sync.Shared.with_mutex(record, { mut r => r.losses.push(describe(loss)) }) }
+    fn warn(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) }
+    fn losses() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.losses.clone() }) }
+    fn warnings() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.warnings.clone() }) }
+}
+
+/// Answers successive requests with successive replies, then with an empty `results` map.
+priv layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let left: std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> = queue_of(move replies)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let next = std.sync.Shared.with_mutex(left, { mut q => q.pop_front() })
+        http.ClientStubCtrl.set_default_reply(.Some(next.unwrap_or(ok("{\"results\":{}}"))))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn queue_of(move replies: Vec<http.StubReply>) -> std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> {
+    let q = std.VecDeque.new<http.StubReply>()
+    for r in move replies { q.push_back(move r) }
+    std.sync.Shared.new_mutex<std.VecDeque<http.StubReply>>(move q)
+}
+
+priv fn reply(status: u16, body: str) -> http.StubReply { .Ok { status, body: std.bytes.of_str(body) } }
+priv fn ok(body: str) -> http.StubReply { reply(200, body) }
+priv fn reply_with(status: u16, name: str, value: str, body: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set(name, value) ?? ()
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn config() -> Config { Config { disable_geoip: false, compression: .None } }
+
+priv bundle Fakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
+
+priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    match requests[i].body {
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        _ => "",
+    }
+}
+
+priv fn header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
+}
+
+/// The JSON at `path` in request `i`, where a number indexes a list; `absent` when missing.
+priv fn at(i: u64, path: str) -> str needs { http.ClientStubCtrl } {
+    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
+    json_at(doc.root(), path.split("/"), 0)
+}
+
+priv fn json_at(node: std.json.DocNode, path: Vec<str>, from: u64) -> str {
+    if from == path.len() { return std.text.from_utf8_lossy(node.raw_bytes()) }
+    let next = if node.is_array() { node.at(std.num.parse_u64(path[from]) ?? 0) } else { node.get(path[from]) }
+    if next is .Some(found) { json_at(found, path, from + 1) } else { "absent" }
+}
+
+/// The names of the events in request `i`.
+priv fn names(i: u64) -> str needs { http.ClientStubCtrl } {
+    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
+    let out: Vec<str> = []
+    let .Some(batch) = doc.root().get("batch") else { return "no batch" }
+    for n in 0..batch.len() {
+        if batch.at(n) is .Some(e) { out.push(text_or(e, "event", "?")) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn named(name: str) -> Event { Event.new("user-1", name) }
+
+priv fn json(text: str) -> std.json.Value { std.json.decode_value_bytes(text, 100) ?? .Null }

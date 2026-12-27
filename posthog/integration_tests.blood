@@ -1,96 +1,5 @@
+/// Each test drives a whole client and checks the requests a mocked HTTP server received.
 namespace posthog
-
-priv const U0: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00"
-priv const U1: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e01"
-priv const U2: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e02"
-
-priv shareable service Recorded {
-    fn losses() -> Vec<str>
-    fn warnings() -> Vec<str>
-}
-
-priv struct Record { losses: Vec<str> = [], warnings: Vec<str> = [] }
-
-/// Writes a loss as `Kind status event:reason,...`.
-priv fn describe(loss: Loss) -> str {
-    let parts = ["${e.event}:${e.reason}" for e in loss.events]
-    let kind = match loss.kind { .Local => "Local", .Dropped => "Dropped", .Failed => "Failed", .Exhausted => "Exhausted" }
-    "$kind ${loss.status.unwrap_or(0)} ${std.text.join(parts, ",")}"
-}
-
-priv layer Recording: Reporter, Recorded {
-    let record: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
-    fn lost(loss: Loss) { std.sync.Shared.with_mutex(record, { mut r => r.losses.push(describe(loss)) }) }
-    fn warn(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) }
-    fn losses() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.losses.clone() }) }
-    fn warnings() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.warnings.clone() }) }
-}
-
-/// Answers successive requests with successive replies, then with an empty `results` map.
-priv layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
-    let left: std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> = queue_of(move replies)
-    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        let next = std.sync.Shared.with_mutex(left, { mut q => q.pop_front() })
-        http.ClientStubCtrl.set_default_reply(.Some(next.unwrap_or(ok("{\"results\":{}}"))))
-        http.Client.open(req)?
-    }
-    ..
-}
-
-priv fn queue_of(move replies: Vec<http.StubReply>) -> std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> {
-    let q = std.VecDeque.new<http.StubReply>()
-    for r in move replies { q.push_back(move r) }
-    std.sync.Shared.new_mutex<std.VecDeque<http.StubReply>>(move q)
-}
-
-priv fn reply(status: u16, body: str) -> http.StubReply { .Ok { status, body: std.bytes.of_str(body) } }
-priv fn ok(body: str) -> http.StubReply { reply(200, body) }
-priv fn reply_with(status: u16, name: str, value: str, body: str) -> http.StubReply {
-    let headers = http.ClientHeaders.new()
-    headers.set(name, value) ?? ()
-    .Ok { status, headers, body: std.bytes.of_str(body) }
-}
-
-priv fn config() -> Config { Config { disable_geoip: false, compression: .None } }
-
-priv bundle Fakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
-
-priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } {
-    let requests = http.ClientStubCtrl.requests()
-    match requests[i].body {
-        .Bytes { data } => std.text.from_utf8_lossy(data),
-        _ => "",
-    }
-}
-
-priv fn header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
-    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
-}
-
-/// The JSON at `path` in request `i`, where a number indexes a list; `absent` when missing.
-priv fn at(i: u64, path: str) -> str needs { http.ClientStubCtrl } {
-    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
-    json_at(doc.root(), path.split("/"), 0)
-}
-
-priv fn json_at(node: std.json.DocNode, path: Vec<str>, from: u64) -> str {
-    if from == path.len() { return std.text.from_utf8_lossy(node.raw_bytes()) }
-    let next = if node.is_array() { node.at(std.num.parse_u64(path[from]) ?? 0) } else { node.get(path[from]) }
-    if next is .Some(found) { json_at(found, path, from + 1) } else { "absent" }
-}
-
-/// The names of the events in request `i`.
-priv fn names(i: u64) -> str needs { http.ClientStubCtrl } {
-    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
-    let out: Vec<str> = []
-    let .Some(batch) = doc.root().get("batch") else { return "no batch" }
-    for n in 0..batch.len() {
-        if batch.at(n) is .Some(e) { out.push(text_or(e, "event", "?")) }
-    }
-    std.text.join(out, ",")
-}
-
-priv fn named(name: str) -> Event { Event.new("user-1", name) }
 
 test "a capture reaches the v1 endpoint with its headers and envelope" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
@@ -185,12 +94,6 @@ test "the body is strict JSON" {
     }
 }
 
-test "timestamps are UTC with at least three fractional digits" {
-    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05Z")?) == "2025-01-02T03:04:05.000Z"
-    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05.1Z")?) == "2025-01-02T03:04:05.100Z"
-    assert wire_time(std.time.parse_rfc3339("2025-01-02T08:34:05.123456+05:30")?) == "2025-01-02T03:04:05.123456Z"
-}
-
 test "an event timestamp with an offset is sent in UTC" {
     let at_event = std.time.parse_rfc3339("2025-01-02T08:34:05+05:30")?
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
@@ -201,12 +104,7 @@ test "an event timestamp with an offset is sent in UTC" {
     }
 }
 
-test "uuids are canonical, and unusable ones are replaced" {
-    let want = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04"
-    for form in [
-        "0199C3E8-4C7B-7E2E-9F21-2B6D5A1C9E04", "0199c3e84c7b7e2e9f212b6d5a1c9e04",
-        "{0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04}", "urn:uuid:0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04",
-    ] { assert (canonical_uuid(form) ?? "") == want }
+test "an unusable uuid is replaced" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         let uuid = c.capture(named("E").with_uuid("private-value")) ?? ""
@@ -437,14 +335,7 @@ test "an unknown verdict counts as delivered, an unreadable body as lost" {
     }
 }
 
-test "waits double with jitter and honor Retry-After up to the ceiling" {
-    assert backoff_ms(1, 1000, .None) == 100
-    assert backoff_ms(2, 750, .None) == 150
-    assert backoff_ms(3, 1250, .None) == 500
-    assert backoff_ms(11, 1250, .None) == 30_000
-    assert backoff_ms(1, 1250, .Some(3)) == 3_000
-    assert backoff_ms(1, 1000, .Some(0)) == 100
-    assert backoff_ms(1, 1000, .Some(std.u64.MAX)) == 30_000
+test "a retry waits for Retry-After" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(503, "Retry-After", "3", "")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
@@ -577,10 +468,10 @@ test "tasks can capture through one client" {
     }
 }
 
-priv fn json(text: str) -> std.json.Value { std.json.decode_value_bytes(text, 100) ?? .Null }
-
 priv layer Rewrite: BeforeSend { fn before_send(move event: Event) -> Option<Event> { rewrite(move event) } }
+
 priv layer DropPersonOption: BeforeSend { fn before_send(move event: Event) -> Option<Event> { drop_person_option(move event) } }
+
 priv layer BreakEvent: BeforeSend { fn before_send(move event: Event) -> Option<Event> { break_event(move event) } }
 
 test "defaults fill only what the event leaves unset" {
@@ -717,5 +608,186 @@ test "an event the hook leaves invalid is dropped alone" {
             assert at(0, "batch/1/properties") == "{}"
             assert Recorded.losses() == ["Local 0 :missing_event_name", "Local 0 NoId:missing_distinct_id"]
         }
+    }
+}
+
+test "a client needs only a token, and options can be named" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(" phc_test ")
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        let eu = Client.new("phc_test", host: "https://eu.i.posthog.com", compression: .None)
+        let _ = eu.capture(named("B"))
+        eu.shutdown()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://us.i.posthog.com/i/v1/analytics/events"
+        assert header(0, "Authorization") == "Bearer phc_test"
+        assert header(0, "Content-Encoding") == "gzip"
+        assert requests[1].url == "https://eu.i.posthog.com/i/v1/analytics/events"
+        assert header(1, "Content-Encoding") == ""
+        assert names(1) == "B"
+    }
+}
+
+test "the timeout covers every phase of a request" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test")
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        let quick = Client.new("phc_test", request_capture_timeout_ms: 1_234)
+        let _ = quick.capture(named("A"))
+        quick.shutdown()
+        let requests = http.ClientStubCtrl.requests()
+        for (i, want) in [(0u64, 15_000u64), (1, 1_234)] {
+            let t = requests[i].timeout
+            assert t.connect_ms == want && t.headers_ms == want && t.total_ms == want && t.idle_ms == want
+        }
+    }
+}
+
+test "the default threshold sends the hundredth event" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", compression: .None)
+        for _ in 0..99 { let _ = c.capture(named("A")) }
+        assert http.ClientStubCtrl.request_count() == 0
+        let _ = c.capture(named("A"))
+        assert http.ClientStubCtrl.request_count() == 1
+        assert names(0).split(",").len() == 100
+        assert c.pending() == 0
+        c.shutdown()
+    }
+}
+
+test "zero thresholds behave as one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { flush_at: 0, max_batch_size: 0, ..config() })
+        let _ = c.capture(named("A"))
+        let _ = c.capture(named("B"))
+        assert names(0) == "A"
+        assert names(1) == "B"
+        c.shutdown()
+    }
+}
+
+test "retries can be turned off and are capped at ten" {
+    let down = http.StubReply.Err { kind: .Timeout { phase: .Header } }
+    for (retries, attempts) in [(0u64, 1u64), (2, 3), (500, 11)] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([down.clone() for _ in 0..20]) } {
+            let c = Client.new("phc_test", Config { request_capture_max_retries: retries, ..config() })
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == attempts
+            assert Recorded.losses() == ["Exhausted 0 A:timeout"]
+        }
+    }
+}
+
+test "a request that cannot succeed is sent once" {
+    for (kind, reason) in [
+        (http.RequestError.Insecure, "http_not_allowed"), (.InvalidUrl { detail: "x" }, "invalid_host"),
+        (.PrivateAddress { host: "h", addr: "a" }, "private_address_not_allowed"),
+    ] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: kind.clone() }]) } {
+            let c = Client.new("phc_test", config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 1
+            assert Recorded.losses() == ["Failed 0 A:$reason"]
+        }
+    }
+}
+
+test "a token that cannot be a header is reported" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_a\nb", config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert Recorded.losses() == ["Failed 0 A:invalid_project_token"]
+    }
+}
+
+test "the queue accepts events again after it drains" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { max_queue_size: 2, ..config() })
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+        c.flush()
+        assert c.capture(named("D")).is_some()
+        for name in ["E", "F"] { let _ = c.capture(named(name)) }
+        c.shutdown()
+        assert names(0) == "A,B"
+        assert names(1) == "D,E"
+        assert Recorded.warnings().len() == 2
+    }
+}
+
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+test "events are sent without system randomness" {
+    provide { Recording, BeforeSend.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+        let c = Client.new("phc_test", config())
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let a = c.capture(named("A")) ?? ""
+        let b = c.capture(named("B")) ?? ""
+        c.shutdown()
+        assert canonical_uuid(a).is_some() && canonical_uuid(b).is_some() && a != b
+        assert http.ClientStubCtrl.request_count() == 2
+        assert Recorded.losses().is_empty()
+    }
+}
+
+test "the default reporter writes one line per loss to stderr" {
+    provide {
+        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
+        http.Client.Stub(.empty()), Script([reply(401, "")]),
+    } {
+        let c = Client.new("phc_test", config())
+        for _ in 0..2 { let _ = c.capture(named("Secret").with("key", "value")) }
+        c.shutdown()
+        Client.new("phx_secret").shutdown()
+        assert std.sys.Stdio.Capture.stderr_text()? == "posthog: 2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events\nposthog: this is a personal API key, not a project token; the client is disabled\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "reaching flush_at wakes the background flush before its interval" {
+    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 60_000, ..config() })
+        let left = c.with_background_flush() {
+            for name in ["A", "B"] { let _ = c.capture(named(name)) }
+            let waited: u64 = 0
+            while c.pending() > 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
+            c.pending()
+        }
+        c.shutdown()
+        assert left == 0
+        assert names(0) == "A,B"
+    }
+}
+
+@derive(Copy)
+priv struct Stopped {}
+
+priv fn background_work(c: Client) -> u64 needs { Services, std.tasks.Tasks } fails { Stopped } {
+    c.with_background_flush() {
+        let _ = c.capture(named("A"))
+        fail Stopped {}
+    }
+}
+
+test "a background flush delivers and passes on a failure of its body" {
+    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([reply(400, "")]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_interval_ms: 60_000, ..config() })
+        let stopped = try { background_work(c)? == 0 } catch { Stopped { .. } => true }
+        assert stopped
+        assert c.pending() == 0
+        assert names(0) == "A"
+        assert Recorded.losses() == ["Failed 400 A:http_400"]
+        // The client still works on its own afterwards.
+        let _ = c.capture(named("B"))
+        c.shutdown()
+        assert names(1) == "B"
     }
 }

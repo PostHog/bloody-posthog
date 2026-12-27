@@ -1,0 +1,87 @@
+namespace posthog
+
+test "timestamps are UTC with at least three fractional digits" {
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05Z")?) == "2025-01-02T03:04:05.000Z"
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05.1Z")?) == "2025-01-02T03:04:05.100Z"
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T08:34:05.123456+05:30")?) == "2025-01-02T03:04:05.123456Z"
+}
+
+test "waits double with jitter and honor Retry-After up to the ceiling" {
+    assert backoff_ms(1, 1000, .None) == 100
+    assert backoff_ms(2, 750, .None) == 150
+    assert backoff_ms(3, 1250, .None) == 500
+    assert backoff_ms(11, 1250, .None) == 30_000
+    assert backoff_ms(1, 1250, .Some(3)) == 3_000
+    assert backoff_ms(1, 1000, .Some(0)) == 100
+    assert backoff_ms(1, 1000, .Some(std.u64.MAX)) == 30_000
+}
+
+test "every common uuid form becomes canonical" {
+    let want = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04"
+    for form in [
+        "0199C3E8-4C7B-7E2E-9F21-2B6D5A1C9E04", "0199c3e84c7b7e2e9f212b6d5a1c9e04",
+        "{0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04}", "urn:uuid:0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04",
+    ] { assert (canonical_uuid(form) ?? "") == want }
+    for bad in ["", "nope", "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e0", "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e0g", "0199c3e8x4c7b-7e2e-9f21-2b6d5a1c9e04"] {
+        assert canonical_uuid(bad).is_none()
+    }
+}
+
+test "the documented defaults" {
+    let c = Config {}
+    assert c.host == "https://us.i.posthog.com"
+    assert c.flush_at == 100
+    assert c.flush_interval_ms == 5_000
+    assert c.max_batch_size == 100
+    assert c.max_queue_size == 10_000
+    assert c.request_capture_max_retries == 3
+    assert c.request_capture_timeout_ms == 15_000
+    assert c.compression == .Gzip
+    assert c.disable_geoip
+    assert !c.disabled
+    assert c.defaults.properties.is_empty() && c.defaults.options.is_empty()
+}
+
+test "a host is trimmed, and a blank one is the default" {
+    assert normalize_host(" https://eu.i.posthog.com// ") == "https://eu.i.posthog.com"
+    assert normalize_host("https://proxy.example/ingest/") == "https://proxy.example/ingest"
+    for blank_host in ["", "  ", "/"] { assert normalize_host(blank_host) == DEFAULT_HOST }
+}
+
+test "an event reads back what was set" {
+    let e = Event.new("user-1", "A").with("plan", "pro").with_option("cookieless_mode", true)
+    assert e.name() == "A"
+    assert e.distinct_id() == "user-1"
+    assert e.property("plan") == .Some(text_value("pro"))
+    assert e.option("cookieless_mode") == .Some(bool_value(true))
+    assert e.property("missing").is_none() && e.option("missing").is_none()
+    let changed = e.with_name("B").with_distinct_id("user-2").without("plan").without("missing").without_option("cookieless_mode")
+    assert changed.name() == "B"
+    assert changed.distinct_id() == "user-2"
+    assert changed.property("plan").is_none() && changed.option("cookieless_mode").is_none()
+}
+
+test "a loss is summarized without event content" {
+    let lost: Vec<LostEvent> = [
+        LostEvent { uuid: U0, event: "Secret", reason: "http_401" }, LostEvent { uuid: U1, event: "Secret", reason: "http_401" },
+    ]
+    assert Loss { kind: .Failed, status: .Some(401), events: lost.clone() }.summary()
+        == "2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events"
+    for kind in [LossKind.Local, LossKind.Dropped, LossKind.Exhausted] {
+        assert !Loss { kind, status: .None, events: lost.clone() }.summary().contains("Secret")
+    }
+}
+
+test "network errors are retried and configuration errors are not" {
+    let detail = "x"
+    for kind in [
+        http.RequestError.Connect { detail: detail.clone() }, .Dns { host: "h", detail: detail.clone() },
+        .Tls { kind: .Handshake, detail: detail.clone() }, .Timeout { phase: .Total }, .Transport { detail: detail.clone() }, .BodyRead { detail: detail.clone() },
+    ] { assert request_failure(kind) is .Unreachable { retryable: true, .. } }
+    for kind in [
+        http.RequestError.InvalidUrl { detail: detail.clone() }, .InvalidHeader { err: .EmptyName }, .Insecure,
+        .PrivateAddress { host: "h", addr: "a" }, .Downgrade { target: "t" }, .BadRedirect { detail: detail.clone() },
+        .TooManyRedirects { max: 1 },
+    ] { assert request_failure(kind) is .Unreachable { retryable: false, .. } }
+    assert request_failure(.Cancelled) is .Cancelled
+}
