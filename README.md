@@ -218,6 +218,12 @@ Only error tracking is limited on Windows:
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
 - `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported.
 
+### WebAssembly
+
+The SDK does not build for WebAssembly yet, so neither error tracking nor events and feature flags work there. It needs a clock and network access, which Blood's WebAssembly builds do not provide.
+
+Stack traces would need more than that: Blood writes no line numbers into WebAssembly files, even with `--symbols`, and PostHog cannot read WebAssembly symbols.
+
 ### Default properties
 
 `defaults` go on every event of a client:
