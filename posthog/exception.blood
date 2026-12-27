@@ -1,0 +1,167 @@
+namespace posthog
+
+@derive(Copy, Eq, Show)
+pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
+
+priv struct Exception {
+    kind: str,
+    value: str,
+    level: ExceptionLevel = .Error,
+    mechanism: str = "generic",
+    /// The hook that saw it, when the program did not report it itself.
+    source: Option<str> = .None,
+    handled: bool = true,
+    /// The stack is where the error was captured, not where it began.
+    synthetic: bool = false,
+    /// Return addresses in the program's own binary, innermost first.
+    frames: Vec<u64> = [],
+    image: Option<BinaryImage> = .None,
+}
+
+/// Properties only the SDK sets on an exception.
+priv const EXCEPTION_PROPERTIES: [str; 5] = [
+    "$$exception_list", "$$exception_level", "$$exception_source", "$$debug_images", "$$exception_fingerprint",
+]
+
+/// An error to capture, with the stack of this call. Call it where the error is caught.
+///
+///     client.capture(posthog.Event.exception(e).with_distinct_id("user-1").with("cart", 7u64))
+@inline(never)
+pub fn Event.exception<T: std.Show>(error: T) -> Event needs { StackTrace } {
+    let one = StackTrace.addresses()
+    let other = StackTrace.addresses()
+    exception_event(std.text.show(error), outer_frames(one, other))
+}
+
+/// Captures an error that the program caught. Without a `distinct_id`, the event has no person.
+@inline(never)
+pub fn Client.capture_exception<T: std.Show>(c: Client, error: T, distinct_id: str = "") -> Option<str> needs { Services } {
+    let one = StackTrace.addresses()
+    let other = StackTrace.addresses()
+    c.capture(exception_event(std.text.show(error), outer_frames(one, other)).with_distinct_id(distinct_id))
+}
+
+/// Replaces the type, which is the name of the error unless its text does not start with one.
+pub fn Event.with_exception_type(move e: Event, kind: str) -> Event {
+    if e.exception is .Some(x) { e.exception = .Some(Exception { kind: kind.clone(), ..x.clone() }) }
+    e
+}
+
+pub fn Event.with_exception_level(move e: Event, level: ExceptionLevel) -> Event {
+    if e.exception is .Some(x) { e.exception = .Some(Exception { level, ..x.clone() }) }
+    e
+}
+
+/// Groups the exception with every other that has the same fingerprint.
+pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event {
+    e.fingerprint = fingerprint.clone()
+    e
+}
+
+priv fn exception_event(text: str, addresses: Vec<u64>) -> Event needs { StackTrace } {
+    let image = StackTrace.image()
+    let frames = own_frames(addresses, image)
+    from_exception(Exception { kind: error_type(text), value: text.clone(), synthetic: !frames.is_empty(), frames, image })
+}
+
+priv fn from_exception(move x: Exception) -> Event {
+    let e = Event.new("", "$$exception")
+    e.exception = .Some(move x)
+    e
+}
+
+/// The frames that debug symbols can name: those in the program's own binary.
+priv fn own_frames(addresses: Vec<u64>, image: Option<BinaryImage>) -> Vec<u64> {
+    let .Some(i) = image else { return [] }
+    [a for a in addresses if a > i.load_address && a - i.load_address <= i.size]
+}
+
+/// The name a derived `Show` starts with: `PayError.Declined` in `PayError.Declined { code: 7 }`.
+priv fn error_type(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && is_name_byte(text.byte(end)) { end = end + 1 }
+    let rest = text[end..text.len()].clone()
+    let named = end > 0 && text.byte(0) >= 'A' && text.byte(0) <= 'Z'
+        && (rest.is_empty() || rest.starts_with(" {") || rest.starts_with("("))
+    if named { text[0..end].clone() } else { "Error" }
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn level_text(level: ExceptionLevel) -> str {
+    match level {
+        .Fatal => "fatal",
+        .Error => "error",
+        .Warning => "warning",
+        .Log => "log",
+        .Info => "info",
+        .Debug => "debug",
+    }
+}
+
+priv fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = std.bytes.Bytes.new()
+    text.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { text.push_byte(',') }
+        push_value(mut text, items[i])
+    }
+    text.push_byte(']')
+    std.json.decode_value_bytes(text, MAX_VALUE_DEPTH) ?? .Null
+}
+
+/// PostHog lists frames from the entry point inwards.
+priv fn frames_value(x: Exception, image: BinaryImage) -> std.json.Value {
+    let frames: Vec<std.json.Value> = []
+    for i in 0..x.frames.len() {
+        let frame = std.json.object()
+        frame.push("platform", text_value("native"))
+        frame.push("lang", text_value("blood"))
+        frame.push("instruction_addr", text_value(address_text(x.frames[x.frames.len() - 1 - i])))
+        frame.push("image_addr", text_value(address_text(image.load_address)))
+        frame.push("in_app", bool_value(true))
+        frame.push("client_resolved", bool_value(false))
+        frames.push(frame.finish())
+    }
+    let stack = std.json.object()
+    stack.push("type", text_value("raw"))
+    stack.push("frames", list_value(frames))
+    stack.finish()
+}
+
+priv fn image_value(image: BinaryImage) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", text_value("macho"))
+    out.push("debug_id", text_value(image.debug_id))
+    out.push("image_addr", text_value(address_text(image.load_address)))
+    out.push("image_vmaddr", text_value(address_text(image.link_address)))
+    out.push("image_size", int_value(image.size.to_i64()))
+    out.push("arch", text_value(image.arch))
+    out.finish()
+}
+
+/// Puts the exception on the event, over anything set under the same names.
+priv fn put_exception(mut properties: Vec<Entry>, x: Exception, fingerprint: str) {
+    for name in EXCEPTION_PROPERTIES { let _ = take_entry(mut properties, name) }
+    let mechanism = std.json.object()
+    mechanism.push("type", text_value(x.mechanism))
+    mechanism.push("handled", bool_value(x.handled))
+    mechanism.push("synthetic", bool_value(x.synthetic))
+    mechanism.push("exception_id", int_value(0))
+    let entry = std.json.object()
+    entry.push("type", text_value(x.kind))
+    entry.push("value", text_value(x.value))
+    entry.push("mechanism", mechanism.finish())
+    if x.image is .Some(image) {
+        if !x.frames.is_empty() {
+            entry.push("stacktrace", frames_value(x, image))
+            put_entry(mut properties, "$$debug_images", list_value([image_value(image)]))
+        }
+    }
+    put_entry(mut properties, "$$exception_list", list_value([entry.finish()]))
+    put_entry(mut properties, "$$exception_level", text_value(level_text(x.level)))
+    if x.source is .Some(source) { put_entry(mut properties, "$$exception_source", text_value(source)) }
+    if !fingerprint.is_empty() { put_entry(mut properties, "$$exception_fingerprint", text_value(fingerprint)) }
+}

@@ -301,7 +301,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide {
-        std.sys.Host, http.DnsLookup, Recorder,
+        std.sys.Host, http.DnsLookup, Recorder, posthog.StackTrace.None,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         Adapter,
     } {

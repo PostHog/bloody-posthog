@@ -1,0 +1,99 @@
+namespace posthog
+
+/// The longest report kept: the runtime prints at most 1024 frames.
+priv const MAX_REPORT_BYTES: u64 = 256 * 1024
+
+/// The last thing the Blood runtime prints about a program that did not end on its own terms.
+@derive(Eq, Show)
+priv struct CrashReport {
+    kind: str,
+    value: str,
+    mechanism: str,
+    source: str,
+    /// Return addresses, innermost first.
+    addresses: Vec<u64> = [],
+}
+
+/// Reads the report in `stderr` that explains `exit`, or `None` for an ordinary exit.
+///
+///     blood trap: bounds_check in app:app.index at main.blood:6: index 9 out of bounds for len 2
+///     blood crash: SIGSEGV (signal 11) addr=0x0
+///     blood failure: app.PayError
+priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport> {
+    match exit {
+        .Code { code: 101 } => {
+            let (line, addresses) = last_report(stderr, "blood trap: ") ?? return .None
+            let (kind, rest) = split_once(line, " in ")
+            let (place, detail) = split_once(rest, ": ")
+            let (_, location) = split_once(place, " at ")
+            let value = if detail.is_empty() { kind.clone() } else { detail.clone() }
+            if !location.is_empty() { value.push(" at $location") }
+            .Some(CrashReport { kind, value, mechanism: "trap", source: "blood.trap", addresses })
+        },
+        .Code { code: 1 } => {
+            let (line, _) = last_report(stderr, "blood failure: ") ?? return .None
+            .Some(CrashReport { kind: line.clone(), value: "uncaught $line", mechanism: "failure", source: "blood.failure" })
+        },
+        .Code { .. } | .Unknown => .None,
+        .Signal { number } => {
+            let name = crash_signal(number) ?? return .None
+            let report = CrashReport { kind: name.clone(), value: "$name (signal $number)", mechanism: "signal", source: "blood.crash" }
+            if last_report(stderr, "blood crash: ") is .Some((line, addresses)) {
+                report.value = line.clone()
+                report.addresses = addresses.clone()
+            }
+            .Some(report)
+        },
+    }
+}
+
+/// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside.
+priv fn crash_signal(number: u8) -> Option<str> {
+    match number {
+        4 => .Some("SIGILL"),
+        5 => .Some("SIGTRAP"),
+        6 => .Some("SIGABRT"),
+        8 => .Some("SIGFPE"),
+        11 => .Some("SIGSEGV"),
+        7 | 10 => .Some("SIGBUS"),
+        _ => .None,
+    }
+}
+
+/// Splits at the first `separator`. Without one, the second half is empty.
+priv fn split_once(text: str, separator: str) -> (str, str) {
+    let at = text.find(separator) ?? return (text.clone(), "")
+    (text[0..at].clone(), text[at + separator.len()..text.len()].clone())
+}
+
+/// The last line that starts with `prefix`, without it, and the backtrace that follows.
+priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<u64>)> {
+    let lines = stderr.lines()
+    let found: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].starts_with(prefix) { found = .Some(i) }
+    }
+    let .Some(start) = found else { return .None }
+    let addresses: Vec<u64> = []
+    for i in start + 1..lines.len() {
+        if lines[i].starts_with("  #") {
+            // The runtime prints the address of each call, and PostHog reads each as the one after.
+            if frame_address(lines[i]) is .Some(a) { addresses.push(a + 1) }
+        } else if !lines[i].starts_with("backtrace:") && !lines[i].starts_with("  [...") { break }
+    }
+    .Some((lines[start][prefix.len()..lines[start].len()].clone(), addresses))
+}
+
+/// The address in `  #1 app_app.main (0x100ff5e20)` or `  #3 0x19799cf8c`.
+priv fn frame_address(line: str) -> Option<u64> {
+    let (_, hex) = split_once(line, "0x")
+    let out: u64 = 0
+    let digits: u64 = 0
+    for i in 0..hex.len() {
+        let .Some(digit) = std.enc.hex_nibble(hex.byte(i)) else { break }
+        if digits == 16 { return .None }
+        out = (out << 4) | digit.to_u64()
+        digits = digits + 1
+    }
+    if digits == 0 { .None } else { .Some(out) }
+}

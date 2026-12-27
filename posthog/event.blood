@@ -17,6 +17,8 @@ pub struct Event {
     priv timestamp: Option<std.time.Timestamp> = .None,
     priv uuid: Option<str> = .None,
     priv disable_geoip: Option<bool> = .None,
+    priv exception: Option<Exception> = .None,
+    priv fingerprint: str = "",
     priv unserializable: bool = false,
     /// Why the event cannot be sent, when it was built from missing ids.
     priv invalid: str = "",
@@ -246,6 +248,7 @@ priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bo
         let _ = take_entry(mut e.properties, LEGACY_PERSON_PROPERTY)
     }
     fill_library(mut e.properties)
+    if std.mem.replace(mut e.exception, .None) is .Some(x) { put_exception(mut e.properties, x, e.fingerprint) }
     e
 }
 

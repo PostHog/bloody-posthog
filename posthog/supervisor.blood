@@ -1,0 +1,201 @@
+namespace posthog
+
+/// Set for the supervised copy of the program, and removed before its own code runs.
+priv const SUPERVISED: str = "POSTHOG_SUPERVISED"
+/// The first line the supervised copy writes to stderr, followed by its load address.
+priv const HELLO: str = "posthog-supervised "
+
+/// How long to wait for output before looking for signals and for the end of the program.
+priv const POLL_NS: u64 = 100_000_000
+
+/// What `supervise` needs besides `Services`. `Live` provides it.
+pub bundle SupervisorServices = { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, Environment }
+
+/// Changes this process's environment variables.
+@target(os: "macos", os: "linux")
+pub shareable extern service Environment {
+    fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
+}
+
+/// Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash
+/// such as a segfault, or a failure that `main` did not catch. None of these can be reported from
+/// inside. Call it first in `main`, and return its status:
+///
+///     pub fn main() -> u8 {
+///         provide { posthog.Live } {
+///             posthog.supervise(token) { run() }
+///         }
+///     }
+///
+/// Returns the status of `body`, or of the program when it did not get that far: 101 for a trap
+/// and 128 plus the signal for a crash. `body` creates a client of its own. Where the program
+/// cannot be supervised, `body` runs in this process.
+@inline
+pub fn supervise(project_token: str, move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
+    needs { Services, SupervisorServices } fails E {
+    if run_supervised(project_token, move config) is .Some(status) { return status }
+    body()?
+}
+
+/// Runs the program in a copy and returns its status, or `None` when this process is to run it.
+priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
+    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
+    if !supported { return .None }
+    if std.sys.Env.var(SUPERVISED).is_some() {
+        greet()
+        return .None
+    }
+    let child = start_copy() ?? return .None
+    let Ended { exit, stderr, load_address } = watch(move child)
+    report_exit(project_token, move config, exit, stderr, load_address)
+    .Some(match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    })
+}
+
+/// Tells the supervisor where this copy is loaded, which its stack addresses depend on.
+priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
+    let _ = Environment.unset(std.bytes.of_str("$SUPERVISED\0"))
+    let address = if StackTrace.image() is .Some(i) { i.load_address } else { 0 }
+    std.sys.Stdio.eprintln("$HELLO${address_text(address)}")
+}
+
+priv fn start_copy() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = std.os.args()
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        // Reports are only useful with their backtrace.
+        if std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
+        env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
+    }
+    env.push("$SUPERVISED=1")
+    command.env = .Some(env)
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: false,
+    })?
+}
+
+priv struct Ended {
+    exit: std.sys.Exit,
+    /// The end of what the copy wrote.
+    stderr: str,
+    /// Where the copy was loaded, if it said so.
+    load_address: Option<u64>,
+}
+
+/// Passes the copy's stderr on, and signals to it, until it ends.
+priv fn watch(move child: std.sys.IoChild) -> Ended needs { SupervisorServices } {
+    // A terminal sends Ctrl-C to the copy as well. This process only has to outlive it.
+    let signals: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Quit, .Term, .Hup, .Usr1, .Usr2])?) } catch { std.sys.IoError { .. } => .None }
+    let relay = Relay {}
+    let exit: Option<std.sys.Exit> = .None
+    let open = true
+    while exit.is_none() {
+        if open { open = read_some(mut child, mut relay) }
+        if signals is .Some(watcher) { forward(watcher, child.pid()) }
+        // Reads until the end, unless a process that the copy started keeps its stderr open.
+        exit = try { if open { child.try_wait()? } else { child.wait_within(POLL_NS)? } } catch {
+            std.sys.IoError { .. } => .Some(.Unknown),
+        }
+    }
+    relay.idle = 0
+    while open && relay.idle == 0 { open = read_some(mut child, mut relay) }
+    finish_relay(mut relay)
+    if move signals is .Some(watcher) { std.sys.Signals.close(move watcher) ?? () }
+    let ended = child.wait() ?? exit.unwrap_or(.Unknown)
+    Ended { exit: exit.unwrap_or(ended), stderr: std.text.from_utf8_lossy(relay.kept), load_address: relay.load_address }
+}
+
+/// Reports the end of the program, unless it ended as programs do.
+priv fn report_exit(project_token: str, move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>) needs { Services, std.sys.Env } {
+    let .Some(crash) = read_crash_report(stderr, exit) else { return }
+    let CrashReport { kind, value, mechanism, source, addresses } = move crash
+    let image = copy_image(load_address)
+    let client = Client.new(project_token, move config)
+    let _ = client.capture(from_exception(Exception {
+        kind, value, level: .Fatal, mechanism, source: .Some(source), handled: false,
+        frames: own_frames(addresses, image), image,
+    }))
+    client.shutdown()
+}
+
+/// The copy runs the same binary at another address, which its greeting gave.
+priv fn copy_image(loaded: Option<u64>) -> Option<BinaryImage> needs { StackTrace } {
+    let .Some(load_address) = loaded else { return .None }
+    let image = StackTrace.image() ?? return .None
+    .Some(BinaryImage { load_address, ..image })
+}
+
+priv fn forward(watcher: std.sys.SignalWatcher, pid: u32) needs { std.sys.Signals, std.sys.Process } {
+    let sent = std.sys.Signals.try_recv(watcher) ?? .None
+    let mac = std.os.target() is .MacOs
+    let number: i32 = match sent {
+        .Some(.Term) => 15,
+        .Some(.Hup) => 1,
+        .Some(.Usr1) => if mac { 30 } else { 10 },
+        .Some(.Usr2) => if mac { 31 } else { 12 },
+        .Some(.Int) | .Some(.Quit) | .None => return,
+    }
+    std.sys.Process.kill(pid.to_u64(), number) ?? ()
+}
+
+/// Copies stderr through, holding back the greeting, and keeps the end of it.
+priv struct Relay {
+    kept: std.bytes.Bytes = std.bytes.Bytes.new(),
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes held back while they may still be the greeting.
+    held: std.bytes.Bytes = std.bytes.Bytes.new(),
+    greeted: bool = false,
+    load_address: Option<u64> = .None,
+    /// Reads in a row that found nothing.
+    idle: u64 = 0,
+}
+
+/// Returns whether there may be more.
+priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { std.sys.Stdio } {
+    relay.chunk.clear()
+    let count = try { child.read_stderr_within(mut relay.chunk, POLL_NS)? } catch {
+        std.sys.IoError { kind, .. } => {
+            relay.idle = relay.idle + 1
+            return kind == .TimedOut
+        },
+    }
+    relay.idle = 0
+    if count == 0 { return false }
+    relay_chunk(mut relay)
+    true
+}
+
+priv fn relay_chunk(mut r: Relay) needs { std.sys.Stdio } {
+    if r.greeted {
+        std.sys.Stdio.write_err_bytes(r.chunk) ?? ()
+        r.kept.push_bytes(r.chunk)
+    } else {
+        r.held.push_bytes(r.chunk)
+        let end = std.bytes.find_byte(r.held, 0, r.held.len(), '\n')
+        if end < r.held.len() || !may_be_greeting(r.held) { end_greeting(mut r, end + 1) }
+    }
+    if r.kept.len() > 2 * MAX_REPORT_BYTES { r.kept.consume(r.kept.len() - MAX_REPORT_BYTES) }
+}
+
+priv fn may_be_greeting(held: [u8]) -> bool {
+    let count = std.num.min(held.len(), HELLO.len())
+    std.bytes.cmp(held[0..count], HELLO[0..count]) == .Equal
+}
+
+/// Ends the wait for the greeting: reads it, and passes on what is not it.
+priv fn end_greeting(mut r: Relay, line: u64) needs { std.sys.Stdio } {
+    r.greeted = true
+    let from = if may_be_greeting(r.held) { std.num.min(line, r.held.len()) } else { 0 }
+    r.load_address = frame_address(std.text.from_utf8_lossy(r.held.view_of()[..from]))
+    std.sys.Stdio.write_err_bytes(r.held.view_of()[from..]) ?? ()
+    r.kept.push_bytes(r.held.view_of()[from..])
+    r.held.clear()
+}
+
+priv fn finish_relay(mut r: Relay) needs { std.sys.Stdio } {
+    if !r.greeted { end_greeting(mut r, 0) }
+}

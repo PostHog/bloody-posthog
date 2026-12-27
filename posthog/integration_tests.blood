@@ -433,7 +433,7 @@ test "gzip is the default" {
 }
 
 test "a background flush sends on the interval and at flush_at" {
-    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 20, ..config() })
         let answer = c.with_background_flush() {
             let _ = c.capture(named("A"))
@@ -454,7 +454,7 @@ test "a background flush sends on the interval and at flush_at" {
 }
 
 test "tasks can capture through one client" {
-    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new("phc_test", Config { flush_at: 7, ..config() })
         let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
         std.tasks.par_for(workers, { w =>
@@ -726,7 +726,7 @@ priv layer NoRandom: std.sys.Random {
 }
 
 test "events are sent without system randomness" {
-    provide { Recording, BeforeSend.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new("phc_test", config())
         std.sys.Clock.Test.set_step(std.time.millis(1))
         let a = c.capture(named("A")) ?? ""
@@ -740,7 +740,7 @@ test "events are sent without system randomness" {
 
 test "the default reporter writes one line per loss to stderr" {
     provide {
-        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
+        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
         http.Client.Stub(.empty()), Script([reply(401, "")]),
     } {
         let c = Client.new("phc_test", config())
@@ -753,7 +753,7 @@ test "the default reporter writes one line per loss to stderr" {
 }
 
 test "reaching flush_at wakes the background flush before its interval" {
-    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 60_000, ..config() })
         let left = c.with_background_flush() {
             for name in ["A", "B"] { let _ = c.capture(named(name)) }
@@ -778,7 +778,7 @@ priv fn background_work(c: Client) -> u64 needs { Services, std.tasks.Tasks } fa
 }
 
 test "a background flush delivers and passes on a failure of its body" {
-    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([reply(400, "")]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([reply(400, "")]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new("phc_test", Config { flush_interval_ms: 60_000, ..config() })
         let stopped = try { background_work(c)? == 0 } catch { Stopped { .. } => true }
         assert stopped

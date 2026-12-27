@@ -1,0 +1,103 @@
+namespace posthog
+
+priv const MAX_FRAMES: u64 = 128
+
+/// The running program's own binary, as its debug symbols identify it.
+@derive(Eq)
+pub struct BinaryImage {
+    pub debug_id: str,
+    pub load_address: u64,
+    /// The address the binary was linked for.
+    pub link_address: u64,
+    pub size: u64,
+    pub arch: str,
+}
+
+/// Reads the call stack. `Live` can on macOS only for now, and has no frames elsewhere.
+pub shareable service StackTrace default StackTrace.Live {
+    /// Return addresses, innermost first.
+    fn addresses() -> Vec<u64>;
+    fn image() -> Option<BinaryImage>;
+}
+
+pub layer StackTrace.None: StackTrace {
+    fn addresses() -> Vec<u64> { [] }
+    fn image() -> Option<BinaryImage> { .None }
+}
+
+/// The macOS calls behind `StackTrace.Live`.
+@target(os: "macos")
+pub shareable extern service Dyld {
+    fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "backtrace";
+    fn image_header(index: u32) -> u64 = "_dyld_get_image_header";
+    fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
+}
+
+pub layer StackTrace.Live: StackTrace needs { Dyld } {
+    fn addresses() -> Vec<u64> {
+        if std.os.target() is .MacOs { macos_addresses() } else { [] }
+    }
+    fn image() -> Option<BinaryImage> {
+        if std.os.target() is .MacOs { macos_image() } else { .None }
+    }
+}
+
+priv fn macos_addresses() -> Vec<u64> needs { Dyld } {
+    let found = Vec.filled<u64>(MAX_FRAMES, 0)
+    let count = Dyld.backtrace(mut found.view_of_mut(), MAX_FRAMES.to_i32())
+    found.truncate(std.num.max(count, 0).to_u64())
+    found
+}
+
+priv fn macos_image() -> Option<BinaryImage> needs { Dyld } {
+    let base = Dyld.image_header(0)
+    if base == 0 { return .None }
+    let header = Vec.filled<u8>(32, 0)
+    let _ = Dyld.copy(mut header.view_of_mut(), base, 32)
+    let commands = Vec.filled<u8>(std.bytes.load_u32_le(header, 20).to_u64(), 0)
+    let length = commands.len()
+    let _ = Dyld.copy(mut commands.view_of_mut(), base + 32, length)
+    read_mach_o(header, commands, base)
+}
+
+/// The frames outside the function that took both traces, each from its own call. That function
+/// is the first frame where they differ, however much of the SDK was inlined into it.
+priv fn outer_frames(one: Vec<u64>, other: Vec<u64>) -> Vec<u64> {
+    for i in 0..std.num.min(one.len(), other.len()) {
+        if one[i] != other[i] { return one.view_of()[i + 1..].to_vec() }
+    }
+    []
+}
+
+/// Reads the UUID and the `__TEXT` segment from a 64-bit Mach-O's load commands.
+priv fn read_mach_o(header: [u8], commands: [u8], load_address: u64) -> Option<BinaryImage> {
+    let debug_id = ""
+    let text: Option<(u64, u64)> = .None
+    let at: u64 = 0
+    while at + 8 <= commands.len() {
+        let kind = std.bytes.load_u32_le(commands, at)
+        let size = std.bytes.load_u32_le(commands, at + 4).to_u64()
+        if size < 8 || at + size > commands.len() { break }
+        if kind == 0x1b && size >= 24 { debug_id = uuid_text(commands[at + 8..at + 24]) }
+        else if kind == 0x19 && size >= 40 && std.bytes.cmp(commands[at + 8..at + 15], b"__TEXT\0") == .Equal {
+            text = .Some((std.bytes.load_u64_le(commands, at + 24), std.bytes.load_u64_le(commands, at + 32)))
+        }
+        at = at + size
+    }
+    let .Some((link_address, size)) = text else { return .None }
+    if debug_id.is_empty() { return .None }
+    let arch = if std.bytes.load_u32_le(header, 4) == 0x0100000c { "arm64" } else { "x86_64" }
+    .Some(BinaryImage { debug_id, load_address, link_address, size, arch })
+}
+
+/// Sixteen bytes as the uppercase UUID that Apple's tools print.
+priv fn uuid_text(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        std.text.push_hex_u64_upper(mut out, bytes[i].to_u64(), 2)
+    }
+    out
+}
+
+priv fn address_text(address: u64) -> str { "0x${std.text.fmt_hex_u64(address, 1)}" }

@@ -1,0 +1,230 @@
+/// Captured errors, and the reports of a supervised program.
+namespace posthog
+
+@derive(Copy, Show)
+priv enum PayError { Declined { code: u64 }, Offline }
+
+priv fn test_image() -> BinaryImage {
+    BinaryImage { debug_id: "C4BC81E4-5403-34A0-B90B-B49D36E59BE1", load_address: 0x1000, link_address: 0x100000000, size: 0x500, arch: "arm64" }
+}
+
+/// Two SDK frames that differ per call, as they do for real, inside three of the program's.
+priv layer FakeStack: StackTrace {
+    let calls: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    fn addresses() -> Vec<u64> {
+        let call = std.sync.Shared.with(calls, { c => c.fetch_add(1, .AcqRel) })
+        [0x1001, 0x1010 + call, 0x1100, 0x1200, 0x9000]
+    }
+    fn image() -> Option<BinaryImage> { .Some(test_image()) }
+}
+
+priv bundle NoStackFakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
+
+test "a caught error is captured with the stack of the caller" {
+    provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        assert c.capture_exception(PayError.Declined { code: 51 }, "user-1").is_some()
+        c.shutdown()
+        assert names(0) == "$$exception"
+        assert at(0, "batch/0/distinct_id") == "\"user-1\""
+        assert at(0, "batch/0/options/process_person_profile") == "absent"
+        assert at(0, "batch/0/properties/$$exception_level") == "\"error\""
+        assert at(0, "batch/0/properties/$$exception_source") == "absent"
+        assert at(0, "batch/0/properties/$$exception_fingerprint") == "absent"
+        let list = "batch/0/properties/$$exception_list"
+        assert at(0, "$list/0/type") == "\"PayError.Declined\""
+        assert at(0, "$list/0/value") == "\"PayError.Declined { code: 51 }\""
+        assert at(0, "$list/0/mechanism") == r#"{"type":"generic","handled":true,"synthetic":true,"exception_id":0}"#
+        // Entry point first, without the SDK's frames or those of other binaries.
+        assert at(0, "$list/0/stacktrace") == r#"{"type":"raw","frames":[{"platform":"native","lang":"blood","instruction_addr":"0x1200","image_addr":"0x1000","in_app":true,"client_resolved":false},{"platform":"native","lang":"blood","instruction_addr":"0x1100","image_addr":"0x1000","in_app":true,"client_resolved":false}]}"#
+        assert at(0, "batch/0/properties/$$debug_images") == r#"[{"type":"macho","debug_id":"C4BC81E4-5403-34A0-B90B-B49D36E59BE1","image_addr":"0x1000","image_vmaddr":"0x100000000","image_size":1280,"arch":"arm64"}]"#
+    }
+}
+
+test "without a stack or a person, the event says neither" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture_exception("the card was declined")
+        c.shutdown()
+        assert at(0, "batch/0/options/process_person_profile") == "false"
+        assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"Error","value":"the card was declined","mechanism":{"type":"generic","handled":true,"synthetic":false,"exception_id":0}}]"#
+        assert at(0, "batch/0/properties/$$debug_images") == "absent"
+    }
+}
+
+test "an exception event takes context, and only the SDK sets its reserved properties" {
+    provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { defaults: Defaults.new().with("$$exception_source", "mine").with("region", "eu"), ..config() })
+        let _ = c.capture(Event.exception(PayError.Offline).with_distinct_id("user-1").with("cart", 7u64)
+            .with("$$exception_level", "mine").with("$$exception_list", 1u64)
+            .with_exception_level(.Warning).with_exception_type("Payment").with_fingerprint("payments"))
+        let _ = c.capture(named("A").with_exception_level(.Fatal).with_exception_type("x"))
+        c.shutdown()
+        let p = "batch/0/properties"
+        assert at(0, "$p/cart") == "7" && at(0, "$p/region") == "\"eu\""
+        assert at(0, "$p/$$exception_level") == "\"warning\""
+        assert at(0, "$p/$$exception_source") == "absent"
+        assert at(0, "$p/$$exception_fingerprint") == "\"payments\""
+        assert at(0, "$p/$$exception_list/0/type") == "\"Payment\""
+        assert at(0, "$p/$$exception_list/0/value") == "\"PayError.Offline\""
+        assert at(0, "batch/1/properties/$$exception_list") == "absent"
+    }
+}
+
+test "error types come from the text of the error" {
+    for (text, want) in [
+        ("PayError.Declined { code: 7 }", "PayError.Declined"), ("PayError.Offline", "PayError.Offline"), ("Pair(1, 2)", "Pair"),
+        ("Timeout", "Timeout"), ("open /tmp/x: not found", "Error"), ("Could not connect", "Error"), ("", "Error"), ("7", "Error"),
+    ] { assert error_type(text) == want }
+}
+
+test "every level has its name" {
+    for (level, want) in [
+        (ExceptionLevel.Fatal, "fatal"), (.Error, "error"), (.Warning, "warning"), (.Log, "log"), (.Info, "info"), (.Debug, "debug"),
+    ] { assert level_text(level) == want }
+}
+
+test "the caller's frames start after the first difference" {
+    assert outer_frames([1, 2, 3, 4], [1, 9, 3, 4]) == [3, 4]
+    assert outer_frames([1, 2], [1, 2]).is_empty()
+    assert outer_frames([], []).is_empty()
+}
+
+test "a Mach-O names its debug symbols" {
+    let header = Vec.filled<u8>(32, 0)
+    header.put_u32_le(4, 0x0100000c)
+    let commands: Vec<u8> = []
+    commands.push_u32_le(0x19)
+    commands.push_u32_le(72)
+    commands.append_copy(b"__TEXT\0\0\0\0\0\0\0\0\0\0")
+    commands.push_u64_le(0x100000000)
+    commands.push_u64_le(0x4000)
+    while commands.len() < 72 { commands.push(0) }
+    let no_uuid = commands.clone()
+    commands.push_u32_le(0x1b)
+    commands.push_u32_le(24)
+    for b in 0..16 { commands.push((b * 17).to_u8()) }
+    assert read_mach_o(header, commands, 0x2000) == .Some(BinaryImage {
+        debug_id: "00112233-4455-6677-8899-AABBCCDDEEFF", load_address: 0x2000, link_address: 0x100000000, size: 0x4000, arch: "arm64",
+    })
+    assert read_mach_o(header, no_uuid, 0x2000).is_none()
+    assert read_mach_o(header, commands.view_of()[..80], 0x2000).is_none()
+    assert read_mach_o(header, [], 0x2000).is_none()
+}
+
+priv const TRAP: str = "started\nblood trap: bounds_check in crashy:crashy.payments.price_of at crashy/payments.blood:12: index 9 out of bounds for len 2\nbacktrace:\n  #0 crashy_crashy.work_36f0 (0x104eafbe0)\n  #1 main (0x104e9aa48)\n  #2 0x19799cf8c\n"
+
+test "a trap is read from the runtime's report" {
+    let r = read_crash_report(TRAP, .Code { code: 101 }) ?? CrashReport { kind: "", value: "", mechanism: "", source: "" }
+    assert r.kind == "bounds_check"
+    assert r.value == "index 9 out of bounds for len 2 at crashy/payments.blood:12"
+    assert r.mechanism == "trap" && r.source == "blood.trap"
+    // Each is the address after the call, as PostHog expects.
+    assert r.addresses == [0x104eafbe1, 0x104e9aa49, 0x19799cf8d]
+    // The report explains only the exit it belongs to.
+    assert read_crash_report(TRAP, .Code { code: 0 }).is_none()
+    assert read_crash_report(TRAP, .Code { code: 1 }).is_none()
+    assert read_crash_report("", .Code { code: 101 }).is_none()
+    let bare = read_crash_report("blood trap: integer_overflow in a:a.f at a.blood:3\n", .Code { code: 101 })
+    assert bare == .Some(CrashReport { kind: "integer_overflow", value: "integer_overflow at a.blood:3", mechanism: "trap", source: "blood.trap" })
+}
+
+test "a crash is read from the signal and the report" {
+    let text = "blood crash: SIGSEGV (signal 11) addr=0x16cc1bfd0 (possible stack overflow)\nbacktrace:\n  #0 a_a.deep (0x10)\n  #1 a_a.deep (0x20)\n  [... 1023 frames repeated ...]\n  #1025 main (0x30)\nafter\n  #0 not_a_frame (0x40)\n"
+    let r = read_crash_report(text, .Signal { number: 11 }) ?? CrashReport { kind: "", value: "", mechanism: "", source: "" }
+    assert r.kind == "SIGSEGV"
+    assert r.value == "SIGSEGV (signal 11) addr=0x16cc1bfd0 (possible stack overflow)"
+    assert r.mechanism == "signal" && r.source == "blood.crash"
+    assert r.addresses == [0x11, 0x21, 0x31]
+    assert read_crash_report("", .Signal { number: 6 })
+        == .Some(CrashReport { kind: "SIGABRT", value: "SIGABRT (signal 6)", mechanism: "signal", source: "blood.crash" })
+    // Stopped from outside.
+    for number in [1u8, 2, 9, 15] { assert read_crash_report(text, .Signal { number }).is_none() }
+    assert read_crash_report(text, .Unknown).is_none()
+}
+
+test "an uncaught failure is read by name" {
+    assert read_crash_report("x\nblood failure: app.PayError\n", .Code { code: 1 })
+        == .Some(CrashReport { kind: "app.PayError", value: "uncaught app.PayError", mechanism: "failure", source: "blood.failure" })
+    assert read_crash_report("exit 1 on purpose\n", .Code { code: 1 }).is_none()
+}
+
+test "the end of a supervised program becomes a fatal exception" {
+    provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
+        let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.f (0x5010)\n  #1 0x99999\n"
+        report_exit("phc_test", config(), .Code { code: 101 }, text, .Some(0x5000))
+        report_exit("phc_test", config(), .Code { code: 101 }, text, .None)
+        report_exit("phc_test", config(), .Code { code: 0 }, text, .Some(0x5000))
+        assert http.ClientStubCtrl.request_count() == 2
+        let p = "batch/0/properties"
+        assert at(0, "$p/$$exception_level") == "\"fatal\""
+        assert at(0, "$p/$$exception_source") == "\"blood.trap\""
+        assert at(0, "$p/$$exception_list/0/mechanism") == r#"{"type":"trap","handled":false,"synthetic":false,"exception_id":0}"#
+        // At the address where the copy was loaded, not this process.
+        assert at(0, "$p/$$exception_list/0/stacktrace/frames/0/instruction_addr") == "\"0x5011\""
+        assert at(0, "$p/$$exception_list/0/stacktrace/frames/1") == "absent"
+        assert at(0, "$p/$$debug_images/0/image_addr") == "\"0x5000\""
+        assert at(0, "batch/0/options/process_person_profile") == "false"
+        assert at(1, "$p/$$exception_list/0/stacktrace") == "absent"
+    }
+}
+
+priv fn relay_all(chunks: Vec<str>) -> Relay needs { std.sys.Stdio } {
+    let r = Relay {}
+    for chunk in chunks {
+        r.chunk.clear()
+        r.chunk.push_str(chunk)
+        relay_chunk(mut r)
+    }
+    finish_relay(mut r)
+    r
+}
+
+test "stderr passes through without the greeting" {
+    for (chunks, shown, loaded) in [
+        (Vec<str>.new(), "", Option<u64>.None),
+        (["posthog-supervised 0x1000\n"], "", .Some(0x1000)),
+        (["posthog-sup", "ervised 0x10", "00\nhello\n", "more"], "hello\nmore", .Some(0x1000)),
+        (["pos", "sible\n", "x"], "possible\nx", .None),
+        (["posthog"], "posthog", .None),
+        (["blood trap: x\n"], "blood trap: x\n", .None),
+    ] {
+        provide { std.sys.Stdio.Capture } {
+            let r = relay_all(chunks)
+            assert std.sys.Stdio.Capture.stderr_text()? == shown
+            assert r.load_address == loaded
+            assert std.text.from_utf8_lossy(r.kept) == shown
+        }
+    }
+}
+
+test "only the end of a long stderr is kept, and all of it is shown" {
+    provide { std.sys.Stdio.Capture } {
+        let line = std.text.from_utf8_lossy(Vec.filled<u8>(100_000, 'x'))
+        let r = relay_all([line.clone(), line.clone(), line.clone(), line.clone(), line.clone(), line.clone(), "\nblood trap: end\n"])
+        assert std.sys.Stdio.Capture.stderr_bytes().len() == 600_017
+        assert r.kept.len() <= 2 * MAX_REPORT_BYTES
+        assert std.text.from_utf8_lossy(r.kept).ends_with("\nblood trap: end\n")
+    }
+}
+
+/// Reads the stack of this test for real.
+@inline(never)
+priv fn trace_twice() -> Vec<u64> needs { StackTrace } {
+    let one = StackTrace.addresses()
+    let other = StackTrace.addresses()
+    outer_frames(one, other)
+}
+
+test "the running program has a stack and an image" {
+    provide { StackTrace.Live, Dyld } {
+        if std.os.target() is .MacOs {
+            assert !trace_twice().is_empty()
+            let image = StackTrace.image() ?? test_image()
+            assert image.load_address != 0x1000 && image.size > 0
+            assert canonical_uuid(image.debug_id).is_some()
+        } else {
+            assert trace_twice().is_empty() && StackTrace.image().is_none()
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 > 🎄 A Christmas proof of concept. It is not production ready.
 
-A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`) and evaluates feature flags (`POST /flags/?v=4`). It has no local flag evaluation, AI or exception capture.
+A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) and reports errors and crashes to error tracking. It has no local flag evaluation or AI capture.
 
 ## Install
 
@@ -15,8 +15,9 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.1.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.2.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
         }
     ]
     grants: [
@@ -28,7 +29,7 @@ Package {
 }
 ```
 
-The capabilities are what sending over HTTPS needs; Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. The SDK is tested with Blood 0.0.25.
+The capabilities are what sending over HTTPS needs, and `allow_ffi` lets the SDK read stack traces through the operating system. Blood asks you to approve both. In a workspace, `grants` go in `workspace.blood`. The SDK is tested with Blood 0.0.25.
 
 ## Use
 
@@ -144,6 +145,66 @@ flags.is_enabled("new-checkout", send_feature_flag_events: false)
 | `with_device_id(id)` | the device, for flags that assign by device |
 | `with_geoip_disabled(disabled)` | whether to look up the location, instead of `disable_geoip` |
 
+### Errors
+
+Blood has no exceptions. A function fails with a value, which you capture where you catch it:
+
+```blood
+try {
+    checkout(cart)?
+} catch {
+    e => {
+        let _ = client.capture_exception(e, "user-1")
+    },
+}
+```
+
+The error needs `Show`: `@derive(Show)` gives its name and fields. The stack trace is that of the `capture_exception` call, because a Blood failure does not record where it began, so capture close to the source. Without the distinct id, the event has no person.
+
+For more context, build the event yourself:
+
+```blood
+let _ = client.capture(posthog.Event.exception(e).with_distinct_id("user-1").with("cart_size", 3u64))
+```
+
+It takes every event method, and `with_exception_level`, `with_exception_type` and `with_fingerprint`, which groups it with others of the same fingerprint.
+
+### Crashes
+
+A trap (an index out of bounds, an integer overflow, a failed `assert`) or a segfault ends the program at once, so nothing inside it can report that. Run the program under `supervise` instead:
+
+```blood
+pub fn main() -> u8 {
+    provide { posthog.Live } {
+        let token = std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? ""
+        posthog.supervise(token) {
+            run_app(token)
+            0
+        }
+    }
+}
+```
+
+`supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block.
+
+- The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
+- The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
+- The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(token, defaults: ...) { ... }`.
+- `SIGKILL`, which an out-of-memory kill uses, is not reported.
+
+### Readable stack traces
+
+PostHog needs the program's debug symbols to show functions, files and lines. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
+
+```sh
+blood build app.main --release --symbols -o app
+hog error-tracking upload app.dSYM --include-source --release-name app --release-version 1.0.0
+```
+
+`--include-source` also uploads the source files, so that PostHog shows the code around each line. Symbols belong to one exact build: release the binary that this command made.
+
+Stack traces work on macOS only for now. Elsewhere errors and crashes are reported without one, and on Windows `supervise` runs the block without supervising it.
+
 ### Default properties
 
 `defaults` go on every event of a client:
@@ -204,7 +265,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.1.0 && git push origin v0.1.0`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.2.0 && git push origin v0.2.0`. The tag is the release.
 
 ## License
 
