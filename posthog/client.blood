@@ -191,9 +191,9 @@ priv enum Trigger {
 /// Sends the queue. Returns why events were left in it, as a shutdown reports it.
 priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<str> needs { Services } {
     let losses: Vec<Loss> = []
-    // A cancelled task must not wait for another task's retries.
+    // A cancelled task must not wait for another task's retries, nor the only thread for itself.
     while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
-        if std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
+        if !has_threads() || std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
     }
     let ready = trigger is .Asked || c.state.with { mut s => std.sys.Clock.now() >= s.retry_at_ns }
     let left = if ready { drain(c, deadline, mut losses) } else { .None }
@@ -249,7 +249,7 @@ priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) 
 @inline
 pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
     needs { Services, std.tasks.Tasks } fails E {
-    c.state.with { mut s => s.background = true }
+    c.state.with { mut s => s.background = has_threads() }
     let stopped = std.sync.Semaphore.new(0)
     scope {
         let worker = fork { flush_loop(c, stopped) }
@@ -258,8 +258,16 @@ pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fa
     }
 }
 
-priv fn stop_background(c: Client, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+/// WebAssembly has one thread, on which a forked task runs to its end before the fork returns.
+priv fn has_threads() -> bool { !(std.os.target() is .Wasm) }
+
+priv fn stop_background(c: Client, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { Services, std.tasks.Tasks } {
     c.state.with { mut s => s.background = false }
+    if !has_threads() {
+        let _ = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Automatic)
+        std.tasks.Task.join_ok(move worker)
+        return
+    }
     // A full channel wakes the worker as well.
     let _ = c.wake.try_send(())
     let timeout = std.time.nanos(c.config.shutdown_timeout_ms.saturating_mul(1_000_000))
@@ -268,6 +276,7 @@ priv fn stop_background(c: Client, stopped: std.sync.Semaphore, move worker: std
 }
 
 priv fn flush_loop(c: Client, stopped: std.sync.Semaphore) needs { Services } {
+    if !has_threads() { return }
     let interval_ns = std.num.max(c.config.flush_interval_ms, 1) * 1_000_000
     while true {
         let _ = c.wake.recv_timeout(interval_ns)

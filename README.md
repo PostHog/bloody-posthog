@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.3.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.4.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -223,12 +223,6 @@ Only error tracking is limited on Windows:
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
 - `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported.
 
-### WebAssembly
-
-The SDK does not build for WebAssembly yet, so neither error tracking nor events and feature flags work there. It needs a clock and network access, which Blood's WebAssembly builds do not provide.
-
-Stack traces would need more than that: Blood writes no line numbers into WebAssembly files, even with `--symbols`, and PostHog cannot read WebAssembly symbols.
-
 ### Default properties
 
 `defaults` go on every event of a client:
@@ -271,11 +265,66 @@ The SDK writes one line to stderr when events are lost, without event content, a
 
 The queue is in memory. A process that traps or is killed loses it.
 
+## In the browser
+
+Events, feature flags and caught errors also work in Blood programs compiled to WebAssembly for the browser. Add `posthog.web` next to `posthog` in `deps`:
+
+```blood
+Dep {
+    name: "posthog.web"
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.4.0", path: "web" }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    allow_ffi: true
+}
+```
+
+The `grants` stay as they are.
+
+Provide `posthog.web.Live` instead of `posthog.Live`. The rest of the API is the same:
+
+```blood
+@export("checkout")
+pub fn checkout(token: [u8], user: [u8]) {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(std.text.from_utf8_lossy(token), disable_geoip: false)
+        defer client.shutdown()
+        let _ = client.capture(posthog.Event.new(std.text.from_utf8_lossy(user), "Checked Out"))
+    }
+}
+```
+
+Build it with Clang and `wasm-ld` from LLVM 18 or later, and copy [`web/posthog.js`](web/posthog.js) next to the result:
+
+```sh
+blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
+```
+
+Then load it in a [Web Worker](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API), with the functions from `posthog.js` as imports. [`example/web`](example/web) is a complete example.
+
+```js
+let app;
+const module = await WebAssembly.compileStreaming(fetch("app.wasm"));
+app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.memory) })).exports;
+```
+
+- It has to be a worker, because the SDK waits for each response. On a page that would freeze the page, so `posthogImports` refuses.
+- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page can close: events still in the queue are lost.
+- Set `disable_geoip: false` to look up the location, since requests come from the user's own address.
+- PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
+- Caught errors have a type and a message, but no stack trace: Blood writes no line numbers into WebAssembly files, and PostHog cannot read WebAssembly symbols. `supervise` is not available.
+
 ## Develop
 
 ```sh
 blood check && blood lint && blood test
 scripts/test-package.sh # installs the SDK from a Git tag, as a user does
+```
+
+The browser tests need Clang, `wasm-ld` and a browser:
+
+```sh
+blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o cases.wasm
+node scripts/test-web.mjs cases.wasm "$(command -v google-chrome)" # or Firefox
 ```
 
 `compliance` is the adapter for the [SDK test harness](https://github.com/PostHog/posthog-sdk-test-harness):
@@ -288,8 +337,8 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 
 ### Release
 
-1. Set the new version in `posthog/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.3.0 && git push origin v0.3.0`. The tag is the release.
+1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
+2. After merging, tag the commit: `git tag v0.4.0 && git push origin v0.4.0`. The tag is the release.
 
 ## License
 
