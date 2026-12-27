@@ -1,0 +1,43 @@
+namespace posthog
+
+pub const LIB_NAME: str = "posthog-blood"
+pub const LIB_VERSION: str = "0.1.0"
+pub const DEFAULT_HOST: str = "https://us.i.posthog.com"
+
+priv const MAX_RETRIES_LIMIT: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Gzip }
+
+pub struct Config {
+    /// The project token (`phc_...`). An empty token or a personal API key (`phx_...`) disables
+    /// the client.
+    pub project_token: str,
+    pub host: str = DEFAULT_HOST,
+    /// Queued events that trigger a flush.
+    pub flush_at: u64 = 100,
+    /// How often `Client.with_background_flush` flushes.
+    pub flush_interval_ms: u64 = 5_000,
+    pub max_batch_size: u64 = 100,
+    /// Events held in memory, including those being sent. New events are dropped beyond it.
+    pub max_queue_size: u64 = 10_000,
+    /// Resends after the first attempt, at most 10.
+    pub max_retries: u64 = 3,
+    pub request_capture_timeout_ms: u64 = 15_000,
+    pub compression: Compression = .Gzip,
+    /// Events come from your server, so its location is not looked up unless this is `false`.
+    pub disable_geoip: bool = true,
+    pub historical_migration: bool = false,
+    pub defaults: Defaults = Defaults.new(),
+    /// Accept every call and send nothing, for tests.
+    pub disabled: bool = false,
+}
+
+priv fn blank(s: str) -> bool { s.trim().is_empty() }
+
+priv fn normalize_host(host: str) -> str {
+    let trimmed = host.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' { end = end - 1 }
+    if end == 0 { DEFAULT_HOST.clone() } else { trimmed[0..end].clone() }
+}

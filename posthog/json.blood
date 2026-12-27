@@ -1,0 +1,134 @@
+namespace posthog
+
+/// PostHog's JSON parser allows 128 nested containers for the whole request, and the envelope
+/// uses four. One value past that would cost its entire batch.
+priv const MAX_VALUE_DEPTH: u64 = 120
+
+priv struct Entry { key: str, value: std.json.Value }
+
+priv fn to_value<T: std.Json>(value: T) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(std.json.encode(value), MAX_VALUE_DEPTH)?) }
+    catch { std.json.Bad { .. } => .None }
+}
+
+priv fn text_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn bool_value(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn entry_index(entries: Vec<Entry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn entry_value(entries: Vec<Entry>, key: str) -> Option<std.json.Value> {
+    if entry_index(entries, key) is .Some(i) { .Some(entries[i].value.clone()) } else { .None }
+}
+
+priv fn has_entry(entries: Vec<Entry>, key: str) -> bool { entry_index(entries, key).is_some() }
+
+priv fn put_entry(mut entries: Vec<Entry>, key: str, move value: std.json.Value) {
+    if entry_index(entries, key) is .Some(i) { entries[i].value = move value }
+    else { entries.push(Entry { key: key.clone(), value: move value }) }
+}
+
+priv fn fill_entry(mut entries: Vec<Entry>, key: str, move value: std.json.Value) {
+    if !has_entry(entries, key) { put_entry(mut entries, key, move value) }
+}
+
+priv fn take_entry(mut entries: Vec<Entry>, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let kept: Vec<Entry> = []
+    for e in move std.mem.take(mut entries) {
+        if e.key == key { found = .Some(e.value.clone()) } else { kept.push(move e) }
+    }
+    entries = move kept
+    found
+}
+
+/// Whether `entries` holds a non-null value for `key`.
+priv fn is_set(entries: Vec<Entry>, key: str) -> bool {
+    if entry_index(entries, key) is .Some(i) { !(entries[i].value is .Null) } else { false }
+}
+
+priv fn is_nonempty_text(entries: Vec<Entry>, key: str) -> bool {
+    if entry_index(entries, key) is .Some(i) {
+        if entries[i].value is .Str { value } { return !value.is_empty() }
+    }
+    false
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// A number too large for a double makes a strict parser reject the whole body.
+priv fn is_finite_number(text: str) -> bool {
+    if text.len() < 300 && !text.contains("e") && !text.contains("E") { return true }
+    let n = std.num.parse_f64(text) ?? return false
+    n - n == 0.0
+}
+
+/// Writes strict JSON: the last of a repeated key wins, and a non-finite number is `null`.
+priv fn push_value(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => {
+            if is_finite_number(value.text) { out.push_str(value.text) } else { out.push_str("null") }
+        },
+        .Str { value } => push_text(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_value(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let last: Map<str, u64> = Map.new<str, u64>()
+            for i in 0..keys.len() { last.insert(keys[i].clone(), i) }
+            let first = true
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if (last.get(keys[i]) ?? i) != i { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                push_text(mut out, keys[i])
+                out.push_byte(':')
+                push_value(mut out, values[i])
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, entries: Vec<Entry>) {
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        push_text(mut out, entries[i].key)
+        out.push_byte(':')
+        push_value(mut out, entries[i].value)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_text_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_text(mut out, key)
+    out.push_byte(':')
+    push_text(mut out, value)
+}
+
+/// RFC 3339 in UTC with at least the three fractional digits capture requires.
+priv fn wire_time(t: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(t)
+    let body = text[0..text.len() - 1].clone()
+    let dot = body.find(".") ?? body.len()
+    let digits = if dot < body.len() { body.len() - dot - 1 } else { 0 }
+    if digits == 0 { body.push(".") }
+    for _ in std.num.min(digits, 3)..3 { body.push("0") }
+    body.push("Z")
+    body
+}

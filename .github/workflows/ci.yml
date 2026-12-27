@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Lock file is current
+        run: |
+          blood pkg lock
+          git diff --exit-code package.lock
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build example.main -o "$RUNNER_TEMP/example"
+      - name: Install as a package
+        run: scripts/test-package.sh
+
+  compliance:
+    name: SDK compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    env:
+      HARNESS: ghcr.io/posthog/sdk-test-harness:1.44.0@sha256:f9af6bda6c47cb4ca3e3871ac8b6d3d2536c5f9d2707eae1a90d44ccb4ea3cf0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build the adapter
+        run: blood build compliance.main -o "$RUNNER_TEMP/adapter"
+      - name: Log in to the container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run the harness
+        run: |
+          PORT=8080 "$RUNNER_TEMP/adapter" &
+          docker run --rm --network host "$HARNESS" run \
+            --adapter-url http://127.0.0.1:8080 --mock-url http://127.0.0.1:8081 \
+            --sdk-type server --suite capture_v1

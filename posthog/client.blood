@@ -1,0 +1,198 @@
+namespace posthog
+
+/// What a function that captures or flushes needs. `Host` provides it.
+pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter }
+
+/// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
+/// own, provide it inside: `provide { posthog.Host } { provide { Redact } { ... } }`.
+pub bundle Host = { http.Client.Host, BeforeSend.None, Reporter.Stderr }
+
+priv struct State {
+    queue: std.VecDeque<Queued>,
+    in_flight: u64 = 0,
+    full_warned: bool = false,
+    background: bool = false,
+}
+
+@derive(Copy)
+priv enum Signal { Flush, Stop }
+
+/// Queues events and sends them in batches. Share it by reference between tasks. The compiler
+/// refuses a program that forgets `shutdown`.
+pub struct Client {
+    priv config: Config,
+    priv host: str,
+    priv enabled: bool,
+    priv release_id: Option<str>,
+    priv state: std.sync.Mutex<State>,
+    /// Held while sending, so requests go out one at a time and in order.
+    priv sending: std.sync.Semaphore,
+    priv signals: std.sync.Channel<Signal>,
+}
+
+/// Never fails: a missing or personal API key gives a client that sends nothing.
+pub fn Client.new(move config: Config) -> Client needs { Reporter, std.sys.Env } {
+    config.project_token = config.project_token.trim()
+    config.flush_at = std.num.max(config.flush_at, 1)
+    config.max_batch_size = std.num.max(config.max_batch_size, 1)
+    let enabled = !config.disabled
+    if enabled && config.project_token.is_empty() {
+        Reporter.warn("no project token; the client is disabled")
+        enabled = false
+    } else if enabled && config.project_token.starts_with("phx_") {
+        Reporter.warn("this is a personal API key, not a project token; the client is disabled")
+        enabled = false
+    }
+    for key in config.defaults.unserializable {
+        Reporter.warn("default `$key` cannot be written as JSON; events are sent without it")
+    }
+    let release_id = std.sys.Env.var("POSTHOG_RELEASE_ID") ?? ""
+    Client {
+        host: normalize_host(config.host),
+        config: move config,
+        enabled,
+        release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
+        state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
+        sending: std.sync.Semaphore.new(1),
+        signals: std.sync.Channel.new<Signal>(1),
+    }
+}
+
+priv fn refuse(name: str, reason: str) needs { Reporter } {
+    Reporter.lost(Loss {
+        kind: .Local,
+        status: .None,
+        events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
+    })
+}
+
+/// Reports an event that cannot be sent.
+priv fn is_refused(event: Event) -> bool needs { Reporter } {
+    if event.name.is_empty() {
+        refuse("", "missing_event_name")
+        return true
+    }
+    if event.unserializable {
+        refuse(event.name, "unserializable_property")
+        return true
+    }
+    false
+}
+
+/// Queues `event` and returns its uuid, or `None` when it was not accepted or `BeforeSend`
+/// dropped it. Never fails.
+///
+/// The event that fills the queue to `Config.flush_at` sends the queue before returning, unless
+/// `with_background_flush` is running to do it on another task.
+pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
+    if !c.enabled { return .None }
+    if is_refused(event) { return .None }
+    let uuid = new_uuid()
+    if event.uuid is .Some(raw) {
+        if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
+        else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
+    }
+    let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id)
+    let .Some(final) = BeforeSend.before_send(move assembled) else { return .None }
+    if is_refused(final) { return .None }
+    if blank(final.distinct_id) {
+        refuse(final.name, "missing_distinct_id")
+        return .None
+    }
+    if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
+    let queued = to_wire(move final, uuid)
+    let (accepted, warn, due, background) = c.state.with { mut s =>
+        if s.queue.len() + s.in_flight >= c.config.max_queue_size {
+            let first = !s.full_warned
+            s.full_warned = true
+            (false, first, false, s.background)
+        } else {
+            s.queue.push_back(move queued)
+            s.full_warned = false
+            (true, false, s.queue.len() >= c.config.flush_at, s.background)
+        }
+    }
+    if warn { Reporter.warn("the event queue is full; dropping new events") }
+    if !accepted { return .None }
+    if due {
+        if background { let _ = c.signals.try_send(.Flush) }
+        else { c.flush() }
+    }
+    .Some(uuid)
+}
+
+/// Events accepted and not yet delivered or lost.
+pub fn Client.pending(c: Client) -> u64 {
+    c.state.with { mut s => s.queue.len() + s.in_flight }
+}
+
+/// Sends every event queued before the call, and returns once each is delivered or reported
+/// lost. Never fails.
+pub fn Client.flush(c: Client) needs { Services } {
+    let losses: Vec<Loss> = []
+    c.sending.with_permit(1) { drain(c, mut losses) }
+    for loss in losses { Reporter.lost(loss) }
+}
+
+priv fn drain(c: Client, mut losses: Vec<Loss>) needs { Services } {
+    let work = c.state.with { mut s =>
+        let taken = std.mem.replace(mut s.queue, std.VecDeque.new<Queued>())
+        s.in_flight = taken.len()
+        taken
+    }
+    while !work.is_empty() {
+        match deliver(c, next_batch(mut work, c.config.max_batch_size), mut losses) {
+            .Done => c.state.with { mut s => s.in_flight = work.len() },
+            .Cancelled { events } => {
+                requeue(c, events, mut work)
+                return
+            },
+        }
+    }
+}
+
+/// Puts undelivered events back ahead of those captured since.
+priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) {
+    c.state.with { mut s =>
+        while work.pop_back() is .Some(e) { s.queue.push_front(e.clone()) }
+        for i in 0..events.len() { s.queue.push_front(events[events.len() - 1 - i].clone()) }
+        s.in_flight = 0
+    }
+}
+
+/// Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the
+/// queue reaches `Config.flush_at`, so `capture` never waits for the network. Returns after a
+/// last flush.
+@inline
+pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
+    needs { Services, std.tasks.Tasks } fails E {
+    c.state.with { mut s => s.background = true }
+    scope {
+        let worker = fork { flush_loop(c) }
+        defer stop_background(c, move worker)
+        body()?
+    }
+}
+
+priv fn stop_background(c: Client, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    c.state.with { mut s => s.background = false }
+    let _ = c.signals.send(.Stop)
+    std.tasks.Task.join_ok(move worker)
+}
+
+priv fn flush_loop(c: Client) needs { Services } {
+    let interval_ns = std.num.max(c.config.flush_interval_ms, 1) * 1_000_000
+    while true {
+        let stop = c.signals.recv_timeout(interval_ns) is .Ok(.Stop)
+        c.flush()
+        if stop { return }
+    }
+}
+
+/// Sends what is queued and releases the client.
+pub fn Client.shutdown(move c: Client) needs { Services } {
+    c.flush()
+    let Client { state, signals, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move signals)
+}

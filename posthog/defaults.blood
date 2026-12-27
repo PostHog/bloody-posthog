@@ -1,0 +1,60 @@
+namespace posthog
+
+/// Properties and options for every event of a client. They fill only what an event leaves
+/// unset, and a `null` property counts as set.
+///
+///     posthog.Defaults.new().with("region", "eu").with_option("process_person_profile", false)
+pub struct Defaults {
+    priv properties: Vec<Entry> = [],
+    priv options: Vec<Entry> = [],
+    priv unserializable: Vec<str> = [],
+}
+
+pub fn Defaults.new() -> Defaults { Defaults {} }
+
+pub fn Defaults.with<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults {
+    if to_value(value) is .Some(v) { put_entry(mut d.properties, key, v.clone()) } else { d.unserializable.push(key.clone()) }
+    d
+}
+
+pub fn Defaults.with_option<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults {
+    if to_value(value) is .Some(v) { put_entry(mut d.options, key, v.clone()) } else { d.unserializable.push(key.clone()) }
+    d
+}
+
+/// Properties whose members are merged, the event's own winning.
+priv fn is_nested(key: str) -> bool {
+    key == "$$set" || key == "$$set_once" || key == "$$groups" || key == "$$group_set"
+}
+
+priv fn object_entries(value: std.json.Value) -> Option<Vec<Entry>> {
+    let .Object { keys, values } = value else { return .None }
+    let entries: Vec<Entry> = []
+    for i in 0..keys.len() { put_entry(mut entries, keys[i], values[i].clone()) }
+    .Some(entries)
+}
+
+priv fn object_of(entries: Vec<Entry>) -> std.json.Value {
+    let object = std.json.object()
+    for e in entries { object.push(e.key, e.value) }
+    object.finish()
+}
+
+priv fn fill_defaults(mut e: Event, defaults: Defaults) {
+    for d in defaults.properties {
+        let at = entry_index(e.properties, d.key)
+        if at is .Some(i) {
+            if !is_nested(d.key) { continue }
+            let .Some(own) = object_entries(e.properties[i].value) else { continue }
+            let .Some(shared) = object_entries(d.value) else { continue }
+            for s in shared { fill_entry(mut own, s.key, s.value.clone()) }
+            e.properties[i].value = object_of(own)
+        } else {
+            put_entry(mut e.properties, d.key, d.value.clone())
+        }
+    }
+    // Unlike a property, a null option counts as unset.
+    for d in defaults.options {
+        if !is_set(e.options, d.key) { put_entry(mut e.options, d.key, d.value.clone()) }
+    }
+}

@@ -1,0 +1,56 @@
+namespace posthog
+
+@derive(Copy, Eq, Show)
+pub enum LossKind {
+    /// Never sent: the SDK could not accept or serialize it.
+    Local,
+    /// PostHog refused the event.
+    Dropped,
+    /// The request failed with an error that is not retried.
+    Failed,
+    /// Every attempt failed.
+    Exhausted,
+}
+
+@derive(Eq, Show)
+pub struct LostEvent {
+    pub uuid: str,
+    pub event: str,
+    /// PostHog's `details` tag for the event, or the SDK's own reason, such as `http_401`.
+    pub reason: str,
+}
+
+pub struct Loss {
+    pub kind: LossKind,
+    /// The HTTP status of the last response, when there was one.
+    pub status: Option<u16>,
+    pub events: Vec<LostEvent>,
+}
+
+/// Where the SDK reports what it could not deliver. The default writes one line per loss to
+/// stderr, without event content. Provide your own layer to handle losses in code.
+///
+/// Calls arrive on the task that captured or flushed, with no SDK lock held.
+pub shareable service Reporter default Reporter.Stderr {
+    fn lost(loss: Loss);
+    fn warn(message: str);
+}
+
+pub layer Reporter.Stderr: Reporter needs { std.sys.Stdio } {
+    fn lost(loss: Loss) { std.sys.Stdio.eprintln("posthog: ${loss.summary()}") }
+    fn warn(message: str) { std.sys.Stdio.eprintln("posthog: $message") }
+}
+
+pub fn Loss.summary(loss: Loss) -> str {
+    let verb = match loss.kind {
+        .Local => "not sent",
+        .Dropped => "dropped by PostHog",
+        .Failed => "lost, the request failed",
+        .Exhausted => "lost after the last attempt",
+    }
+    let reasons: Vec<str> = []
+    for e in loss.events {
+        if !reasons.contains(e.reason) { reasons.push(e.reason.clone()) }
+    }
+    "${loss.events.len()} event(s) $verb (${std.text.join(reasons, ", ")}) for $CAPTURE_PATH"
+}

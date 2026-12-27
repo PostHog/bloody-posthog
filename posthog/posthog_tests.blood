@@ -1,0 +1,713 @@
+namespace posthog
+
+priv const U0: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00"
+priv const U1: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e01"
+priv const U2: str = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e02"
+
+priv shareable service Recorded {
+    fn losses() -> Vec<str>
+    fn warnings() -> Vec<str>
+}
+
+priv struct Record { losses: Vec<str> = [], warnings: Vec<str> = [] }
+
+/// Writes a loss as `Kind status event:reason,...`.
+priv fn describe(loss: Loss) -> str {
+    let parts = ["${e.event}:${e.reason}" for e in loss.events]
+    let kind = match loss.kind { .Local => "Local", .Dropped => "Dropped", .Failed => "Failed", .Exhausted => "Exhausted" }
+    "$kind ${loss.status.unwrap_or(0)} ${std.text.join(parts, ",")}"
+}
+
+priv layer Recording: Reporter, Recorded {
+    let record: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
+    fn lost(loss: Loss) { std.sync.Shared.with_mutex(record, { mut r => r.losses.push(describe(loss)) }) }
+    fn warn(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) }
+    fn losses() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.losses.clone() }) }
+    fn warnings() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.warnings.clone() }) }
+}
+
+/// Answers successive requests with successive replies, then with an empty `results` map.
+priv layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let left: std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> = queue_of(move replies)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let next = std.sync.Shared.with_mutex(left, { mut q => q.pop_front() })
+        http.ClientStubCtrl.set_default_reply(.Some(next.unwrap_or(ok("{\"results\":{}}"))))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn queue_of(move replies: Vec<http.StubReply>) -> std.sync.Shared<std.sync.Mutex<std.VecDeque<http.StubReply>>> {
+    let q = std.VecDeque.new<http.StubReply>()
+    for r in move replies { q.push_back(move r) }
+    std.sync.Shared.new_mutex<std.VecDeque<http.StubReply>>(move q)
+}
+
+priv fn reply(status: u16, body: str) -> http.StubReply { .Ok { status, body: std.bytes.of_str(body) } }
+priv fn ok(body: str) -> http.StubReply { reply(200, body) }
+priv fn reply_with(status: u16, name: str, value: str, body: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set(name, value) ?? ()
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn config() -> Config { Config { project_token: "phc_test", disable_geoip: false, compression: .None } }
+
+priv bundle Fakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
+
+priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    match requests[i].body {
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        _ => "",
+    }
+}
+
+priv fn header(i: u64, name: str) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].headers.get(name) ?? ""
+}
+
+/// The JSON at `path` in request `i`, where a number indexes a list; `absent` when missing.
+priv fn at(i: u64, path: str) -> str needs { http.ClientStubCtrl } {
+    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
+    json_at(doc.root(), path.split("/"), 0)
+}
+
+priv fn json_at(node: std.json.DocNode, path: Vec<str>, from: u64) -> str {
+    if from == path.len() { return std.text.from_utf8_lossy(node.raw_bytes()) }
+    let next = if node.is_array() { node.at(std.num.parse_u64(path[from]) ?? 0) } else { node.get(path[from]) }
+    if next is .Some(found) { json_at(found, path, from + 1) } else { "absent" }
+}
+
+/// The names of the events in request `i`.
+priv fn names(i: u64) -> str needs { http.ClientStubCtrl } {
+    let doc = std.json.Doc.parse(sent(i)) ?? return "invalid body"
+    let out: Vec<str> = []
+    let .Some(batch) = doc.root().get("batch") else { return "no batch" }
+    for n in 0..batch.len() {
+        if batch.at(n) is .Some(e) { out.push(text_or(e, "event", "?")) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn named(name: str) -> Event { Event.new("user-1", name) }
+
+test "a capture reaches the v1 endpoint with its headers and envelope" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { host: " https://eu.i.posthog.com// ", ..config() })
+        let uuid = c.capture(named("Signed Up").with("plan", "pro").with("seats", 3u64)) ?? "none"
+        assert c.pending() == 1
+        c.shutdown()
+
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].url == "https://eu.i.posthog.com/i/v1/analytics/events"
+        assert requests[0].method == http.Method.Post
+        assert header(0, "Authorization") == "Bearer phc_test"
+        assert header(0, "Content-Type") == "application/json"
+        assert header(0, "PostHog-Sdk-Info") == "posthog-blood/$LIB_VERSION"
+        assert header(0, "User-Agent") == header(0, "PostHog-Sdk-Info")
+        assert header(0, "PostHog-Attempt") == "1"
+        assert canonical_uuid(header(0, "PostHog-Request-Id")).is_some()
+        assert header(0, "PostHog-Request-Timestamp") == "1970-01-01T00:00:00.000Z"
+        assert header(0, "Content-Encoding") == ""
+
+        assert at(0, "created_at") == "\"1970-01-01T00:00:00.000Z\""
+        assert at(0, "historical_migration") == "absent"
+        assert at(0, "api_key") == "absent"
+        assert at(0, "batch/0/event") == "\"Signed Up\""
+        assert at(0, "batch/0/uuid") == "\"$uuid\""
+        assert at(0, "batch/0/distinct_id") == "\"user-1\""
+        assert at(0, "batch/0/options") == "{}"
+        assert at(0, "batch/0/properties/plan") == "\"pro\""
+        assert at(0, "batch/0/properties/seats") == "3"
+        assert at(0, "batch/0/properties/$$is_server") == "true"
+        assert at(0, "batch/0/properties/$$lib") == "\"posthog-blood\""
+        assert at(0, "batch/0/properties/$$geoip_disable") == "absent"
+        assert Recorded.losses().is_empty()
+    }
+}
+
+test "nothing queued sends nothing" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        c.flush()
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "blank and personal tokens and the disabled setting send nothing" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        for token in ["  ", "phx_secret"] {
+            let c = Client.new(Config { project_token: token.clone(), flush_at: 1 })
+            assert c.capture(named("Ignored")).is_none()
+            c.shutdown()
+        }
+        assert Recorded.warnings().len() == 2
+        assert !std.text.join(Recorded.warnings(), " ").contains("phx_secret")
+        let c = Client.new(Config { disabled: true, ..config() })
+        assert c.capture(named("Ignored")).is_none()
+        c.shutdown()
+        assert Recorded.warnings().len() == 2
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "invalid events are dropped without failing the caller" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let deep = ""
+        for _ in 0..200 { deep.push("[") }
+        for _ in 0..200 { deep.push("]") }
+        let nested = std.json.decode_value_bytes(deep, 300)?
+        let c = Client.new(config())
+        assert c.capture(named("")).is_none()
+        assert c.capture(named("Deep").with("x", nested)).is_none()
+        assert c.capture(named("Good")).is_some()
+        c.shutdown()
+        assert names(0) == "Good"
+        assert Recorded.losses() == ["Local 0 :missing_event_name", "Local 0 Deep:unserializable_property"]
+    }
+}
+
+test "the body is strict JSON" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let zero: f64 = 0.0
+        let messy = std.json.decode_value_bytes(r#"{"a":1,"b":[null,{"c":null}],"a":2,"big":1e999}"#, 100)?
+        let c = Client.new(config())
+        let _ = c.capture(
+            named("quote \" and \u{1F600}").with("nan", zero / zero).with("messy", messy).with("k", 1u64).with("k", 2u64)
+        )
+        c.shutdown()
+        assert at(0, "batch/0/properties/nan") == "null"
+        assert at(0, "batch/0/properties/messy") == r#"{"b":[null,{"c":null}],"a":2,"big":null}"#
+        assert at(0, "batch/0/properties/k") == "2"
+        assert names(0) == "quote \" and \u{1F600}"
+    }
+}
+
+test "timestamps are UTC with at least three fractional digits" {
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05Z")?) == "2025-01-02T03:04:05.000Z"
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T03:04:05.1Z")?) == "2025-01-02T03:04:05.100Z"
+    assert wire_time(std.time.parse_rfc3339("2025-01-02T08:34:05.123456+05:30")?) == "2025-01-02T03:04:05.123456Z"
+}
+
+test "uuids are canonical, and unusable ones are replaced" {
+    let want = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04"
+    for form in [
+        "0199C3E8-4C7B-7E2E-9F21-2B6D5A1C9E04", "0199c3e84c7b7e2e9f212b6d5a1c9e04",
+        "{0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04}", "urn:uuid:0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04",
+    ] { assert (canonical_uuid(form) ?? "") == want }
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let uuid = c.capture(named("E").with_uuid("private-value")) ?? ""
+        c.shutdown()
+        assert canonical_uuid(uuid).is_some()
+        assert at(0, "batch/0/uuid") == "\"$uuid\""
+        assert Recorded.warnings().len() == 1
+        assert !Recorded.warnings()[0].contains("private-value")
+    }
+}
+
+test "options win over legacy properties, which never reach the wire" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let null = std.json.Value.Null
+        let _ = c.capture(named("A").with("$$process_person_profile", true).with("$$cookieless_mode", true)
+            .with_option("process_person_profile", "no").with_option("cookieless_mode", null).with_option("custom", 7u64))
+        c.shutdown()
+        assert at(0, "batch/0/options/process_person_profile") == "\"no\""
+        assert at(0, "batch/0/options/cookieless_mode") == "true"
+        assert at(0, "batch/0/options/custom") == "7"
+        assert at(0, "batch/0/properties/$$process_person_profile") == "absent"
+        assert at(0, "batch/0/properties/$$cookieless_mode") == "absent"
+    }
+}
+
+test "person processing defaults" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(Event.new("  ", "Anonymous"))
+        let _ = c.capture(Event.new("  ", "$$set"))
+        let _ = c.capture(named("$$set").with_set("plan", "pro"))
+        let _ = c.capture(named("$$identify").with("$$process_person_profile", false))
+        c.shutdown()
+        assert canonical_uuid(at(0, "batch/0/distinct_id").replace("\"", "")).is_some()
+        assert at(0, "batch/0/options/process_person_profile") == "false"
+        assert at(0, "batch/1/options/process_person_profile") == "false"
+        assert at(0, "batch/2/options/process_person_profile") == "true"
+        assert at(0, "batch/3/options/process_person_profile") == "false"
+    }
+}
+
+test "typed person and group values merge over the same property" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let set = std.json.decode_value_bytes(r#"{"tier":"gold","source":"property"}"#, 10)?
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with("$$set", set).with_set("source", "typed").with_set_once("first", 1u64)
+            .with_group("company", "acme"))
+        c.shutdown()
+        assert at(0, "batch/0/properties/$$set") == r#"{"tier":"gold","source":"typed"}"#
+        assert at(0, "batch/0/properties/$$set_once") == r#"{"first":1}"#
+        assert at(0, "batch/0/properties/$$groups") == r#"{"company":"acme"}"#
+        assert at(0, "batch/0/options/process_person_profile") == "absent"
+    }
+}
+
+test "an event names its own library" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with("$$lib", "custom"))
+        let _ = c.capture(named("B").with("$$lib", "").with("$$lib_version", "9.9.9"))
+        let _ = c.capture(named("C").with("$$lib", LIB_NAME))
+        c.shutdown()
+        assert at(0, "batch/0/properties/$$lib") == "\"custom\""
+        assert at(0, "batch/0/properties/$$lib_version") == "absent"
+        assert at(0, "batch/1/properties/$$lib_version") == "\"$LIB_VERSION\""
+        assert at(0, "batch/2/properties/$$lib_version") == "\"$LIB_VERSION\""
+    }
+}
+
+test "session ids are lifted only as text" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with("$$session_id", "s-1").with("$$window_id", "w-1"))
+        let _ = c.capture(named("B").with("$$session_id", 123u64))
+        c.shutdown()
+        assert at(0, "batch/0/session_id") == "\"s-1\""
+        assert at(0, "batch/0/window_id") == "\"w-1\""
+        assert at(0, "batch/0/properties/$$session_id") == "absent"
+        assert at(0, "batch/1/session_id") == "absent"
+        assert at(0, "batch/1/properties/$$session_id") == "absent"
+        let warning = Recorded.warnings()[0].clone()
+        assert warning.contains("$$session_id") && warning.contains("number") && !warning.contains("123")
+    }
+}
+
+test "GeoIP is disabled by default, per call, and by property" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { project_token: "phc_test", compression: .None })
+        let _ = c.capture(named("A"))
+        let _ = c.capture(named("B").with_geoip_disabled(false))
+        let _ = c.capture(named("C").with_geoip_disabled(true).with("$$geoip_disable", false))
+        c.shutdown()
+        assert at(0, "batch/0/properties/$$geoip_disable") == "true"
+        assert at(0, "batch/1/properties/$$geoip_disable") == "false"
+        assert at(0, "batch/2/properties/$$geoip_disable") == "false"
+    }
+}
+
+test "the release id comes from the environment unless the event has one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        std.sys.Env.Test.set("POSTHOG_RELEASE_ID", " rel-1 ")
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with_set("x", 1u64))
+        let _ = c.capture(named("B").with("$$release_id", "mine"))
+        c.shutdown()
+        assert at(0, "batch/0/properties/$$release_id") == "\"rel-1\""
+        assert at(0, "batch/0/properties/$$set") == "{\"x\":1}"
+        assert at(0, "batch/1/properties/$$release_id") == "\"mine\""
+    }
+}
+
+test "a retry keeps the batch identity and restamps the attempt" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), ok("{\"results\":{}}")]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert header(0, "PostHog-Request-Id") == header(1, "PostHog-Request-Id")
+        assert header(1, "PostHog-Attempt") == "2"
+        assert header(0, "PostHog-Request-Timestamp") != header(1, "PostHog-Request-Timestamp")
+        assert sent(0) == sent(1)
+        assert Recorded.losses().is_empty()
+    }
+}
+
+test "every retryable status is retried and every other one is final" {
+    for status in [404u16, 408, 429, 500, 502, 503, 504] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, "")]) } {
+            let c = Client.new(config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 2
+            assert Recorded.losses().is_empty()
+        }
+    }
+    for status in [301u16, 302, 400, 401, 402, 413, 415, 501] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(status, "Location", "/elsewhere", "")]) } {
+            let c = Client.new(config())
+            let _ = c.capture(named("A"))
+            let _ = c.capture(named("B"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 1
+            assert Recorded.losses() == ["Failed $status A:http_$status,B:http_$status"]
+        }
+    }
+}
+
+test "attempts are bounded and then reported" {
+    let down = http.StubReply.Err { kind: .Connect { detail: "refused" } }
+    provide { Fakes, http.Client.Stub(.empty()), Script([down.clone(), down.clone(), down.clone(), down.clone()]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.flush()
+        assert http.ClientStubCtrl.request_count() == 4
+        assert Recorded.losses() == ["Exhausted 0 A:connection_failed"]
+        assert c.pending() == 0
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "a cancelled send keeps its events in order for the next flush" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: .Cancelled }]) } {
+        let c = Client.new(Config { max_batch_size: 2, ..config() })
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+        c.flush()
+        assert c.pending() == 3
+        let _ = c.capture(named("D"))
+        c.shutdown()
+        assert names(1) == "A,B"
+        assert names(2) == "C,D"
+        assert Recorded.losses().is_empty()
+    }
+}
+
+test "only retry verdicts are resent, and drops are reported" {
+    let first = "{\"results\":{\"$U0\":{\"result\":\"ok\"},\"$U1\":{\"result\":\"drop\",\"details\":\"event_name_too_long\",\"size\":3},\"$U2\":{\"result\":\"retry\",\"details\":\"not_persisted\"}}}"
+    provide { Fakes, http.Client.Stub(.empty()), Script([ok(first)]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with_uuid(U0))
+        let _ = c.capture(named("B").with_uuid(U1))
+        let _ = c.capture(named("C").with_uuid(U2))
+        c.shutdown()
+        assert names(1) == "C"
+        assert header(1, "PostHog-Attempt") == "2"
+        assert at(0, "created_at") == at(1, "created_at")
+        assert Recorded.losses() == ["Dropped 200 B:event_name_too_long"]
+    }
+}
+
+test "an event still on retry after the last attempt is exhausted" {
+    let again = ok("{\"results\":{\"$U0\":{\"result\":\"retry\",\"details\":\"not_persisted\"}}}")
+    provide { Fakes, http.Client.Stub(.empty()), Script([again.clone(), again.clone()]) } {
+        let c = Client.new(Config { max_retries: 1, ..config() })
+        let _ = c.capture(named("A").with_uuid(U0))
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert Recorded.losses() == ["Exhausted 200 A:not_persisted"]
+    }
+}
+
+test "duplicate copies are reported and not resent" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"results\":{\"$U0\":{\"result\":\"ok\",\"duplicates_dropped\":2}}}")]) } {
+        let c = Client.new(config())
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name).with_uuid(U0)) }
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 1
+        assert Recorded.losses() == ["Dropped 200 B:duplicate_event_uuid,C:duplicate_event_uuid"]
+    }
+}
+
+test "an unknown verdict counts as delivered, an unreadable body as lost" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"results\":{\"$U0\":{\"result\":\"later\"}}}")]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with_uuid(U0))
+        c.shutdown()
+        assert Recorded.losses().is_empty()
+    }
+    for body in ["", "ok", "{}", "{\"results\":null}", "{\"results\":[]}"] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([ok(body)]) } {
+            let c = Client.new(config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 1
+            assert Recorded.losses() == ["Failed 200 A:unreadable_response"]
+        }
+    }
+}
+
+test "waits double with jitter and honor Retry-After up to the ceiling" {
+    assert backoff_ms(1, 1000, .None) == 100
+    assert backoff_ms(2, 750, .None) == 150
+    assert backoff_ms(3, 1250, .None) == 500
+    assert backoff_ms(11, 1250, .None) == 30_000
+    assert backoff_ms(1, 1250, .Some(3)) == 3_000
+    assert backoff_ms(1, 1000, .Some(0)) == 100
+    assert backoff_ms(1, 1000, .Some(std.u64.MAX)) == 30_000
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(503, "Retry-After", "3", "")]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert header(1, "PostHog-Request-Timestamp") == "1970-01-01T00:00:03.000Z"
+    }
+}
+
+test "only same-origin 307 and 308 redirects are followed, five times at most" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(308, "Location", "/moved", "")]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[1].url == "https://us.i.posthog.com/moved"
+        assert header(1, "Authorization") == "Bearer phc_test"
+        assert sent(0) == sent(1)
+    }
+    for target in ["https://other.example/x", "http://us.i.posthog.com/x", "https://us.i.posthog.com:8443/x", "//other.example/x"] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(307, "Location", target, "")]) } {
+            let c = Client.new(config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 1
+            assert Recorded.losses() == ["Failed 307 A:http_307"]
+        }
+    }
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(307, "Location", "/again", "") for _ in 0..8]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 6
+        assert Recorded.losses() == ["Failed 0 A:too_many_redirects"]
+    }
+}
+
+test "batches split by count and by bytes, in order" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { max_batch_size: 2, ..config() })
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+        c.shutdown()
+        assert names(0) == "A,B"
+        assert names(1) == "C"
+        assert header(0, "PostHog-Request-Id") != header(1, "PostHog-Request-Id")
+    }
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let filler = std.text.from_utf8_lossy(Vec.filled<u8>(6 * 1024 * 1024, 'x'))
+        let c = Client.new(config())
+        let _ = c.capture(named("before"))
+        let _ = c.capture(named("huge").with("filler", filler))
+        let _ = c.capture(named("after"))
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 3
+        assert names(0) == "before"
+        assert names(1) == "huge"
+        assert names(2) == "after"
+    }
+}
+
+test "the queue flushes at flush_at and is bounded" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { flush_at: 2, ..config() })
+        let _ = c.capture(named("A"))
+        assert http.ClientStubCtrl.request_count() == 0
+        let _ = c.capture(named("B"))
+        assert names(0) == "A,B"
+        c.shutdown()
+    }
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { max_queue_size: 1, ..config() })
+        assert c.capture(named("A")).is_some()
+        assert c.capture(named("B")).is_none()
+        assert c.capture(named("C")).is_none()
+        assert Recorded.warnings().len() == 1
+        c.shutdown()
+        assert names(0) == "A"
+    }
+}
+
+test "gzip is the default, and historical migration is declared" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { project_token: "phc_test", historical_migration: true })
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert header(0, "Content-Encoding") == "gzip"
+        let requests = http.ClientStubCtrl.requests()
+        let raw: Vec<u8> = if requests[0].body is .Bytes { data } { data.clone() } else { [] }
+        let plain: Vec<u8> = []
+        let decoder = std.compress.gzip.Decoder.new()
+        let _ = decoder.push_bounded(raw, 1_000_000, mut plain)?
+        let _ = decoder.finish(mut plain)?
+        assert std.text.from_utf8(plain)?.contains("\"historical_migration\":true,\"batch\":[{\"event\":\"A\"")
+    }
+}
+
+test "a background flush sends on the interval and at flush_at" {
+    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { flush_at: 2, flush_interval_ms: 20, ..config() })
+        let answer = c.with_background_flush() {
+            let _ = c.capture(named("A"))
+            let waited: u64 = 0
+            while c.pending() > 0 && waited < 2_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
+            assert names(0) == "A"
+            for name in ["B", "C", "D"] { let _ = c.capture(named(name)) }
+            42u64
+        }
+        assert answer == 42
+        assert c.pending() == 0
+        c.shutdown()
+        let all: Vec<str> = []
+        for i in 0..http.ClientStubCtrl.request_count() { all.push(names(i)) }
+        assert std.text.join(all, ",") == "A,B,C,D"
+        assert Recorded.losses().is_empty()
+    }
+}
+
+test "tasks can capture through one client" {
+    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { flush_at: 7, ..config() })
+        let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        std.tasks.par_for(workers, { w =>
+            for i in 0..25 { let _ = c.capture(named("$w-$i")) }
+        })
+        c.shutdown()
+        let total: u64 = 0
+        for i in 0..http.ClientStubCtrl.request_count() { total = total + names(i).split(",").len() }
+        assert total == 200
+        assert Recorded.losses().is_empty()
+    }
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.decode_value_bytes(text, 100) ?? .Null }
+
+priv layer Rewrite: BeforeSend { fn before_send(move event: Event) -> Option<Event> { rewrite(move event) } }
+priv layer DropPersonOption: BeforeSend { fn before_send(move event: Event) -> Option<Event> { drop_person_option(move event) } }
+priv layer BreakEvent: BeforeSend { fn before_send(move event: Event) -> Option<Event> { break_event(move event) } }
+
+test "defaults fill only what the event leaves unset" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        std.sys.Env.Test.set("POSTHOG_RELEASE_ID", "from-env")
+        let c = Client.new(Config {
+            project_token: "phc_test",
+            compression: .None,
+            defaults: Defaults.new().with("plan", "free").with("region", "eu").with("blocked", 1u64)
+                .with("$$is_server", false).with("$$geoip_disable", false).with("$$release_id", "from-defaults")
+                .with("$$set", json(r#"{"tier":"gold","source":"default"}"#)).with("$$groups", json(r#"{"org":"acme"}"#))
+                .with_option("cookieless_mode", true),
+        })
+        let null = std.json.Value.Null
+        let _ = c.capture(named("A").with("plan", "pro").with("blocked", null).with_set("source", "call")
+            .with_group("team", "sdk").with_option("cookieless_mode", null))
+        let _ = c.capture(named("B").with("$$set", "not an object").with_option("cookieless_mode", false))
+        c.shutdown()
+        assert at(0, "batch/0/properties/plan") == "\"pro\""
+        assert at(0, "batch/0/properties/region") == "\"eu\""
+        assert at(0, "batch/0/properties/blocked") == "null"
+        assert at(0, "batch/0/properties/$$is_server") == "false"
+        assert at(0, "batch/0/properties/$$geoip_disable") == "false"
+        assert at(0, "batch/0/properties/$$release_id") == "\"from-defaults\""
+        assert at(0, "batch/0/properties/$$set") == r#"{"source":"call","tier":"gold"}"#
+        assert at(0, "batch/0/properties/$$groups") == r#"{"team":"sdk","org":"acme"}"#
+        assert at(0, "batch/0/options/cookieless_mode") == "true"
+        assert at(0, "batch/1/properties/plan") == "\"free\""
+        assert at(0, "batch/1/properties/$$set") == "\"not an object\""
+        assert at(0, "batch/1/options/cookieless_mode") == "false"
+    }
+}
+
+test "personless defaults do not reach identify-style events" {
+    for defaults in [
+        Defaults.new().with_option("process_person_profile", false),
+        Defaults.new().with("$$process_person_profile", false),
+    ] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+            let c = Client.new(Config { defaults: defaults.clone(), ..config() })
+            let _ = c.capture(named("$$set"))
+            let _ = c.capture(named("$$identify").with("$$process_person_profile", false))
+            let _ = c.capture(named("Signed Up"))
+            c.shutdown()
+            assert at(0, "batch/0/options/process_person_profile") == "true"
+            assert at(0, "batch/1/options/process_person_profile") == "false"
+            assert at(0, "batch/2/options/process_person_profile") == "false"
+            for i in ["0", "1", "2"] { assert at(0, "batch/$i/properties/$$process_person_profile") == "absent" }
+        }
+    }
+}
+
+test "a default that is not JSON is reported and skipped" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let deep = ""
+        for _ in 0..200 { deep.push("[") }
+        for _ in 0..200 { deep.push("]") }
+        let nested = std.json.decode_value_bytes(deep, 300)?
+        let c = Client.new(Config { defaults: Defaults.new().with("deep", nested), ..config() })
+        assert c.capture(named("A")).is_some()
+        c.shutdown()
+        assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("deep")
+        assert at(0, "batch/0/properties/deep") == "absent"
+    }
+}
+
+priv fn rewrite(move e: Event) -> Option<Event> {
+    if e.name() == "Secret" { return .None }
+    let saw = e.property("plan") == .Some(text_value("free")) && e.property("$$is_server") == .Some(bool_value(true))
+    .Some(e.with("saw_filled", saw).with("plan", "hook").without("$$is_server").without("$$lib")
+        .with_set("by", "hook").with_geoip_disabled(false).with("$$session_id", "s-1").with_uuid(U0.replace("c", "C")))
+}
+
+test "before_send sees the filled event and has the last word" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        provide { Rewrite } {
+            let c = Client.new(Config { project_token: "phc_test", compression: .None, defaults: Defaults.new().with("plan", "free") })
+            assert c.capture(named("Secret")).is_none()
+            assert (c.capture(named("A").with_set("own", 1u64)) ?? "") == U0
+            c.shutdown()
+        }
+        assert names(0) == "A"
+        assert at(0, "batch/0/uuid") == "\"$U0\""
+        assert at(0, "batch/0/session_id") == "\"s-1\""
+        assert at(0, "batch/0/properties/saw_filled") == "true"
+        assert at(0, "batch/0/properties/plan") == "\"hook\""
+        assert at(0, "batch/0/properties/$$is_server") == "absent"
+        assert at(0, "batch/0/properties/$$lib") == "absent"
+        assert at(0, "batch/0/properties/$$geoip_disable") == "false"
+        assert at(0, "batch/0/properties/$$set") == r#"{"own":1,"by":"hook"}"#
+        assert Recorded.losses().is_empty()
+    }
+}
+
+priv fn drop_person_option(move e: Event) -> Option<Event> {
+    let legacy = e.property("$$process_person_profile").is_some()
+    .Some(e.with("saw_legacy", legacy).without_option("process_person_profile"))
+}
+
+test "before_send can clear the person processing option" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        provide { DropPersonOption } {
+            let c = Client.new(Config { defaults: Defaults.new().with("$$process_person_profile", false), ..config() })
+            let _ = c.capture(named("$$identify"))
+            c.shutdown()
+            assert at(0, "batch/0/options/process_person_profile") == "absent"
+            assert at(0, "batch/0/properties/saw_legacy") == "false"
+            assert at(0, "batch/0/properties/$$process_person_profile") == "absent"
+        }
+    }
+}
+
+priv fn break_event(move e: Event) -> Option<Event> {
+    match e.name() {
+        "NoName" => .Some(e.with_name("")),
+        "NoId" => .Some(e.with_distinct_id(" ")),
+        "BadUuid" => .Some(e.with_uuid("nope")),
+        _ => .Some(Event.new("other", "Replaced")),
+    }
+}
+
+test "an event the hook leaves invalid is dropped alone" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        provide { BreakEvent } {
+            let c = Client.new(config())
+            assert c.capture(named("NoName")).is_none()
+            assert c.capture(named("NoId")).is_none()
+            let kept = c.capture(named("BadUuid")) ?? ""
+            let replaced = c.capture(named("Any")) ?? ""
+            c.shutdown()
+            assert names(0) == "BadUuid,Replaced"
+            assert at(0, "batch/0/uuid") == "\"$kept\""
+            assert at(0, "batch/1/uuid") == "\"$replaced\""
+            assert at(0, "batch/1/distinct_id") == "\"other\""
+            assert at(0, "batch/1/properties") == "{}"
+            assert Recorded.losses() == ["Local 0 :missing_event_name", "Local 0 NoId:missing_distinct_id"]
+        }
+    }
+}

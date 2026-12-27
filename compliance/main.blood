@@ -1,0 +1,263 @@
+/// The adapter that lets PostHog's SDK test harness drive this SDK over HTTP. It answers one
+/// request at a time, so run the harness without `--concurrency`.
+namespace compliance
+
+@derive(std.Json)
+struct Init {
+    api_key: str,
+    host: str,
+    flush_at: Option<u64>,
+    flush_interval_ms: Option<u64>,
+    max_retries: Option<u64>,
+    enable_compression: Option<bool>,
+    disable_geoip: Option<bool>,
+    historical_migration: Option<bool>,
+    super_properties: Option<std.json.Value>,
+    before_send: Option<BeforeSend>,
+}
+
+@derive(std.Json)
+struct BeforeSend { set_properties: std.json.Value }
+
+@derive(std.Json)
+struct Capture {
+    distinct_id: str,
+    event: str,
+    properties: Option<std.json.Value>,
+    options: Option<std.json.Value>,
+    timestamp: Option<str>,
+    uuid: Option<str>,
+    pad_properties_to_bytes: Option<u64>,
+    marker: Option<str>,
+}
+
+@derive(std.Json)
+struct Drop { uuid: str, event: str, details: str }
+
+@derive(std.Json)
+struct Health { sdk_name: str, sdk_version: str, adapter_version: str, capabilities: Vec<str> }
+
+@derive(std.Json)
+struct Done { success: bool, uuid: Option<str>, events_flushed: u64 }
+
+@derive(std.Json)
+struct Report {
+    pending_events: u64,
+    total_events_captured: u64,
+    total_events_sent: u64,
+    total_retries: u64,
+    last_error: Option<str>,
+    reported_drops: Vec<Drop>,
+    log_lines: Vec<str>,
+}
+
+shareable service Ledger {
+    fn drops() -> Vec<Drop>
+    fn lines() -> Vec<str>
+    /// Drops what was recorded, and makes `BeforeSend` set each member of `set_properties`.
+    fn restart(set_properties: std.json.Value)
+}
+
+struct Entries { drops: Vec<Drop> = [], lines: Vec<str> = [], set_properties: std.json.Value = .Null }
+
+layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
+    let entries: std.sync.Shared<std.sync.Mutex<Entries>> = std.sync.Shared.new_mutex<Entries>(Entries {})
+    fn lost(loss: posthog.Loss) {
+        std.sync.Shared.with_mutex(entries, { mut s =>
+            s.lines.push(loss.summary())
+            for e in loss.events {
+                s.drops.push(Drop { uuid: e.uuid.clone(), event: e.event.clone(), details: e.reason.clone() })
+            }
+        })
+    }
+    fn warn(message: str) { std.sync.Shared.with_mutex(entries, { mut s => s.lines.push(message.clone()) }) }
+    fn drops() -> Vec<Drop> { std.sync.Shared.with_mutex(entries, { mut s => s.drops.clone() }) }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(entries, { mut s => s.lines.clone() }) }
+    fn restart(set_properties: std.json.Value) {
+        std.sync.Shared.with_mutex(entries, { mut s => s = Entries { set_properties: set_properties.clone() } })
+    }
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
+        let set = std.sync.Shared.with_mutex(entries, { mut s => s.set_properties.clone() })
+        if set is .Object { keys, values } {
+            for i in 0..keys.len() { event = event.with(keys[i], values[i]) }
+        }
+        .Some(event)
+    }
+}
+
+struct Session { client: Option<posthog.Client>, captured: u64 = 0 }
+
+fn new_session() -> std.sync.Mutex<Session> { std.sync.Mutex.new(Session { client: .None }) }
+
+fn close_client(move client: Option<posthog.Client>) needs { posthog.Services } {
+    match move client {
+        .Some(c) => c.shutdown(),
+        .None => {},
+    }
+}
+
+fn end_session(move session: std.sync.Mutex<Session>) needs { posthog.Services } {
+    let Session { client, .. } = std.sync.Mutex.into_inner(move session)
+    close_client(move client)
+}
+
+/// Lends the session's client to `body`, or returns `missing` without one.
+@inline
+fn with_client<R>(mut s: Session, move missing: R, body: posthog.Client -> R from { body }) -> R {
+    match move s.client {
+        .Some(c) => {
+            let out = body(c)
+            s.client = .Some(move c)
+            out
+        },
+        .None => {
+            s.client = .None
+            missing
+        },
+    }
+}
+
+fn done() -> http.Response { http.Response.json(200, Done { success: true, uuid: .None, events_flushed: 0 }) }
+fn bad(message: str) -> http.Response { http.Response.error_json(400, "bad_request", message) }
+
+fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services, std.sys.Env, Ledger } {
+    let req = std.json.decode_bytes<Init>(body) ?? return bad("invalid /init body")
+    session.with { mut s =>
+        close_client(std.mem.replace(mut s.client, .None))
+        Ledger.restart(if req.before_send is .Some(hook) { hook.set_properties.clone() } else { .Null })
+        let shared = posthog.Defaults.new()
+        if req.super_properties.unwrap_or(.Null) is .Object { keys, values } {
+            for i in 0..keys.len() { shared = shared.with(keys[i], values[i]) }
+        }
+        let defaults = posthog.Config { project_token: req.api_key.clone() }
+        s.captured = 0
+        close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(posthog.Config {
+            host: req.host.clone(),
+            flush_at: req.flush_at ?? defaults.flush_at,
+            flush_interval_ms: req.flush_interval_ms ?? defaults.flush_interval_ms,
+            max_retries: req.max_retries ?? defaults.max_retries,
+            compression: if req.enable_compression ?? false { .Gzip } else { .None },
+            disable_geoip: req.disable_geoip ?? false,
+            historical_migration: req.historical_migration ?? false,
+            defaults: shared,
+            ..defaults
+        }))))
+    }
+    done()
+}
+
+/// Text that makes the compact JSON of `properties` exactly `size` bytes once added.
+fn padding(properties: std.json.Value, size: u64, marker: str) -> str {
+    let have = std.json.encode(properties).len()
+    let member = "\"$$test_padding\":\"$marker\"".len() + (if have > 2 { 1 } else { 0 })
+    let text = marker.clone()
+    text.push(std.text.from_utf8_lossy(Vec.filled<u8>(size - have - member, 'x')))
+    text
+}
+
+fn capture(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services } {
+    let req = std.json.decode_bytes<Capture>(body) ?? return bad("invalid /capture body")
+    let event = posthog.Event.new(req.distinct_id, req.event)
+    let properties = req.properties.unwrap_or(std.json.object().finish())
+    if req.pad_properties_to_bytes is .Some(size) {
+        event = event.with("$$test_padding", padding(properties, size, req.marker ?? ""))
+    }
+    if properties is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with(keys[i], values[i]) }
+    }
+    if req.options is .Some(options) {
+        if options is .Object { keys, values } {
+            for i in 0..keys.len() { event = event.with_option(keys[i], values[i]) }
+        }
+    }
+    if req.timestamp is .Some(text) {
+        event = event.with_timestamp(std.time.parse_rfc3339(text) ?? return bad("invalid timestamp"))
+    }
+    if req.uuid is .Some(uuid) { event = event.with_uuid(uuid) }
+    let uuid = session.with { mut s =>
+        s.captured = s.captured + 1
+        with_client(mut s, Option<str>.None, { c => c.capture(move event) })
+    }
+    http.Response.json(200, Done { success: true, uuid, events_flushed: 0 })
+}
+
+fn flush(session: view std.sync.Mutex<Session>) -> http.Response needs { posthog.Services } {
+    let flushed = session.with { mut s =>
+        with_client(mut s, 0u64, { c =>
+            let before = c.pending()
+            c.flush()
+            before - c.pending()
+        })
+    }
+    http.Response.json(200, Done { success: true, uuid: .None, events_flushed: flushed })
+}
+
+fn report(session: view std.sync.Mutex<Session>) -> http.Response needs { Ledger } {
+    let (pending, captured) = session.with { mut s =>
+        (with_client(mut s, 0u64, { c => c.pending() }), s.captured)
+    }
+    let drops = Ledger.drops()
+    http.Response.json(200, Report {
+        pending_events: pending,
+        total_events_captured: captured,
+        total_events_sent: captured - std.num.min(captured, pending + drops.len()),
+        total_retries: 0,
+        last_error: .None,
+        reported_drops: drops,
+        log_lines: Ledger.lines(),
+    })
+}
+
+layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
+    let session: std.sync.Mutex<Session> = new_session()
+    defer end_session(move session)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/init", 1)?
+        b.add(.Post, "/capture", 2)?
+        b.add(.Post, "/flush", 3)?
+        b.add(.Get, "/state", 4)?
+        b.add(.Post, "/reset", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.json(200, Health {
+                sdk_name: posthog.LIB_NAME,
+                sdk_version: posthog.LIB_VERSION,
+                adapter_version: "1.0.0",
+                capabilities: [
+                    "capture_v1", "event_options", "event_uuid_override", "bounded_retries", "disable_geoip",
+                    "historical_migration", "reported_drops", "log_capture", "generated_payloads", "fail_open", "property_layers",
+                    "encoding_gzip",
+                ],
+            }),
+            1 => init(session, req.body_bytes()),
+            2 => capture(session, req.body_bytes()),
+            3 => flush(session),
+            4 => report(session),
+            _ => {
+                session.with { mut s =>
+                    close_client(std.mem.replace(mut s.client, .None))
+                    s.captured = 0
+                }
+                Ledger.restart(.Null)
+                done()
+            },
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host, http.DnsLookup, Recorder,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        Adapter,
+    } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+        std.sys.Stdio.eprintln("posthog-blood adapter on port $port")
+        http.serve(port.to_u16())?
+    }
+}

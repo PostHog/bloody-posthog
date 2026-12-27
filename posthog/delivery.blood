@@ -1,0 +1,249 @@
+namespace posthog
+
+pub const CAPTURE_PATH: str = "/i/v1/analytics/events"
+
+priv const BATCH_BYTES_TARGET: u64 = 5 * 1024 * 1024
+priv const BACKOFF_BASE_MS: u64 = 100
+priv const BACKOFF_CEILING_MS: u64 = 30_000
+priv const MAX_REDIRECTS: u64 = 5
+
+priv enum Delivery {
+    Done,
+    /// The surrounding task was cancelled: these events were not delivered.
+    Cancelled { events: Vec<Queued> },
+}
+
+priv enum Reply {
+    Response { response: http.ClientResponse },
+    Unreachable { reason: str, retryable: bool },
+    Cancelled,
+}
+
+priv struct Verdict { result: str, details: str, duplicates_dropped: u64 }
+
+priv fn lost_event(e: Queued, reason: str) -> LostEvent {
+    LostEvent { uuid: e.uuid.clone(), event: e.name.clone(), reason: reason.clone() }
+}
+
+priv fn whole_batch(kind: LossKind, status: Option<u16>, events: Vec<Queued>, reason: str) -> Loss {
+    Loss { kind, status, events: [lost_event(e, reason) for e in events] }
+}
+
+priv fn envelope(events: Vec<Queued>, created_at: str, historical_migration: bool) -> std.bytes.Bytes {
+    let size: u64 = 128
+    for e in events { size = size + e.json.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte('{')
+    push_text_field(mut out, "created_at", created_at)
+    if historical_migration { out.push_str(",\"historical_migration\":true") }
+    out.push_str(",\"batch\":[")
+    for i in 0..events.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(events[i].json)
+    }
+    out.push_str("]}")
+    out
+}
+
+/// Splits off the next request's events: at most `max_batch_size`, and under the byte target
+/// unless a single event is larger.
+priv fn next_batch(mut queue: std.VecDeque<Queued>, max_batch_size: u64) -> Vec<Queued> {
+    let batch: Vec<Queued> = []
+    let bytes: u64 = 0
+    while batch.len() < max_batch_size {
+        let size = if queue.front() is .Some(e) { e.json.len() + 1 } else { break }
+        if !batch.is_empty() && bytes + size > BATCH_BYTES_TARGET { break }
+        if queue.pop_front() is .Some(e) { batch.push(e.clone()) }
+        bytes = bytes + size
+    }
+    batch
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 404 || status == 408 || status == 429 || status == 500
+        || status == 502 || status == 503 || status == 504
+}
+
+priv fn request_failure(kind: http.RequestError) -> Reply {
+    match kind {
+        .Cancelled => .Cancelled,
+        .Connect { .. } => .Unreachable { reason: "connection_failed", retryable: true },
+        .Dns { .. } => .Unreachable { reason: "dns_failed", retryable: true },
+        .Tls { .. } => .Unreachable { reason: "tls_failed", retryable: true },
+        .Timeout { .. } => .Unreachable { reason: "timeout", retryable: true },
+        .Transport { .. } | .BodyRead { .. } => .Unreachable { reason: "network_error", retryable: true },
+        .InvalidUrl { .. } => .Unreachable { reason: "invalid_host", retryable: false },
+        .InvalidHeader { .. } => .Unreachable { reason: "invalid_project_token", retryable: false },
+        .Insecure => .Unreachable { reason: "http_not_allowed", retryable: false },
+        .PrivateAddress { .. } => .Unreachable { reason: "private_address_not_allowed", retryable: false },
+        .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
+            .Unreachable { reason: "bad_redirect", retryable: false },
+    }
+}
+
+priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64) -> Reply needs { Services } {
+    let sdk = "$LIB_NAME/$LIB_VERSION"
+    try {
+        let request = http.ClientRequest.post(url)
+            .with_header("Authorization", "Bearer ${c.config.project_token}")?
+            .with_header("Content-Type", "application/json")?
+            .with_header("User-Agent", sdk)?
+            .with_header("PostHog-Sdk-Info", sdk)?
+            .with_header("PostHog-Request-Id", request_id)?
+            .with_header("PostHog-Attempt", "$attempt")?
+            .with_header("PostHog-Request-Timestamp", wire_time(std.sys.Clock.wall()))?
+            .with_bytes_body(body.to_vec())
+            .with_timeout(http.ClientTimeout {
+                connect_ms: c.config.request_capture_timeout_ms,
+                headers_ms: c.config.request_capture_timeout_ms,
+                total_ms: c.config.request_capture_timeout_ms,
+                idle_ms: c.config.request_capture_timeout_ms,
+            })
+        if c.config.compression is .Gzip { request = request.with_header("Content-Encoding", "gzip")? }
+        .Response { response: http.Client.execute(request)? }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Unreachable { reason: "invalid_project_token", retryable: false },
+        http.ClientError.Request { kind, .. } => request_failure(kind),
+        http.ClientError.Response { .. } => .Unreachable { reason: "unreadable_response", retryable: false },
+    }
+}
+
+/// The target of a redirect the SDK may follow: a 307 or 308 within the same origin.
+priv fn redirect_target(url: str, response: http.ClientResponse) -> Option<str> {
+    if response.status != 307 && response.status != 308 { return .None }
+    let .Some(location) = response.header("Location") else { return .None }
+    try {
+        let from = std.url.parse(url)?
+        let to = std.url.resolve(url, location)?
+        if from.origin() == to.origin() { .Some(to.text) } else { .None }
+    } catch { std.Malformed { .. } => .None }
+}
+
+priv fn send(c: Client, body: [u8], request_id: str, attempt: u64) -> Reply needs { Services } {
+    let url = "${c.host}$CAPTURE_PATH"
+    for hop in 0..=MAX_REDIRECTS {
+        let reply = send_once(c, url, body, request_id, attempt)
+        let next: Option<str> = if reply is .Response { response } { redirect_target(url, response) } else { .None }
+        let .Some(target) = next else { return reply }
+        if hop == MAX_REDIRECTS { return .Unreachable { reason: "too_many_redirects", retryable: false } }
+        url = target
+    }
+    .Unreachable { reason: "too_many_redirects", retryable: false }
+}
+
+priv fn text_or(node: std.json.DocNode, key: str, fallback: str) -> str {
+    if node.get(key) is .Some(found) { found.as_str() ?? fallback.clone() } else { fallback.clone() }
+}
+
+/// The verdicts of a 2xx response by event uuid, or `None` when the body cannot be read.
+priv fn read_verdicts(body: [u8]) -> Option<Map<str, Verdict>> {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(results) = doc.root().get("results") else { return .None }
+    if !results.is_object() { return .None }
+    let verdicts: Map<str, Verdict> = Map.new<str, Verdict>()
+    let fields = results.fields()
+    while fields.next(results) is .Some(field) {
+        let entry = field.value
+        let copies: u64 = if entry.get("duplicates_dropped") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        verdicts.insert(field.key_str(), Verdict {
+            result: text_or(entry, "result", ""),
+            details: text_or(entry, "details", ""),
+            duplicates_dropped: copies,
+        })
+    }
+    .Some(verdicts)
+}
+
+/// Splits a delivered batch into the events to resend, adding refused ones to `dropped`.
+priv fn apply_verdicts(
+    move events: Vec<Queued>,
+    verdicts: Map<str, Verdict>,
+    mut dropped: Vec<LostEvent>,
+    mut retry_reasons: Vec<str>,
+) -> Vec<Queued> {
+    let retry: Vec<Queued> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    retry_reasons.clear()
+    for e in move events {
+        let copy = seen.get(e.uuid) ?? 0
+        seen.insert(e.uuid.clone(), copy + 1)
+        let .Some(verdict) = verdicts.get_view(e.uuid) else { continue }
+        if copy > 0 && copy <= verdict.duplicates_dropped {
+            dropped.push(lost_event(e, "duplicate_event_uuid"))
+        } else if verdict.result == "drop" {
+            dropped.push(lost_event(e, if verdict.details.is_empty() { "dropped" } else { verdict.details.clone() }))
+        } else if verdict.result == "retry" {
+            retry_reasons.push(if verdict.details.is_empty() { "retry" } else { verdict.details.clone() })
+            retry.push(move e)
+        }
+    }
+    retry
+}
+
+/// The wait before the attempt after `attempt`: doubling with jitter, and never below what the
+/// server asked for.
+priv fn backoff_ms(attempt: u64, jitter_permille: u64, retry_after_secs: Option<u64>) -> u64 {
+    let doubled = std.num.min(BACKOFF_BASE_MS << std.num.min(attempt - 1, 10), BACKOFF_CEILING_MS)
+    let jittered = std.num.min(doubled * jitter_permille / 1000, BACKOFF_CEILING_MS)
+    let floor = std.num.min(retry_after_secs.unwrap_or(0), BACKOFF_CEILING_MS / 1000) * 1000
+    std.num.max(jittered, floor)
+}
+
+/// Sends one batch until every event has a final outcome. Losses are added to `losses`, not
+/// reported, because the caller still holds the send permit.
+priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> Delivery needs { Services } {
+    let pending = move batch
+    let created_at = wire_time(std.sys.Clock.wall())
+    let request_id = new_uuid()
+    let attempts = std.num.min(c.config.max_retries, MAX_RETRIES_LIMIT) + 1
+    let reasons: Vec<str> = []
+    loop (attempt: u64 = 1) {
+        let plain = envelope(pending, created_at, c.config.historical_migration)
+        let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
+        let retry_after: Option<u64> = .None
+        let status: Option<u16> = .None
+        match send(c, body, request_id, attempt) {
+            .Cancelled => return .Cancelled { events: pending },
+            .Unreachable { reason, retryable } => {
+                if !retryable {
+                    losses.push(whole_batch(.Failed, .None, pending, reason))
+                    return .Done
+                }
+                reasons = [reason.clone() for _ in pending]
+            },
+            .Response { response } => {
+                status = .Some(response.status)
+                retry_after = response.retry_after_secs()
+                if response.status >= 200 && response.status < 300 {
+                    let .Some(verdicts) = read_verdicts(response.body) else {
+                        losses.push(whole_batch(.Failed, status, pending, "unreadable_response"))
+                        return .Done
+                    }
+                    let dropped: Vec<LostEvent> = []
+                    pending = apply_verdicts(move pending, verdicts, mut dropped, mut reasons)
+                    if !dropped.is_empty() { losses.push(Loss { kind: .Dropped, status, events: move dropped }) }
+                } else {
+                    let reason = "http_${response.status}"
+                    if !is_retryable_status(response.status) {
+                        losses.push(whole_batch(.Failed, status, pending, reason))
+                        return .Done
+                    }
+                    reasons = [reason.clone() for _ in pending]
+                }
+            },
+        }
+        if pending.is_empty() { return .Done }
+        if attempt == attempts {
+            losses.push(Loss {
+                kind: .Exhausted,
+                status,
+                events: [lost_event(pending[i], reasons[i]) for i in 0..pending.len()],
+            })
+            return .Done
+        }
+        let jitter: u64 = 750 + (std.rand.below(501) ?? 250)
+        std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt, jitter, retry_after).to_i64()))
+        continue(attempt + 1)
+    }
+}

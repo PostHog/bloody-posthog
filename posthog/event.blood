@@ -1,0 +1,263 @@
+namespace posthog
+
+/// One analytics event. Properties take any `std.Json` value: text, numbers, booleans, lists,
+/// derived structs or a `std.json.Value`.
+///
+///     posthog.Event.new("user-1", "Signed Up").with("plan", "pro").with("seats", 3u64)
+pub struct Event {
+    priv distinct_id: str,
+    priv name: str,
+    priv properties: Vec<Entry> = [],
+    priv options: Vec<Entry> = [],
+    priv set: Vec<Entry> = [],
+    priv set_once: Vec<Entry> = [],
+    priv groups: Vec<Entry> = [],
+    priv timestamp: Option<std.time.Timestamp> = .None,
+    priv uuid: Option<str> = .None,
+    priv disable_geoip: Option<bool> = .None,
+    priv unserializable: bool = false,
+}
+
+/// A blank `distinct_id` sends the event without a person profile, under a generated id.
+pub fn Event.new(distinct_id: str, name: str) -> Event {
+    Event { distinct_id: distinct_id.clone(), name: name.clone() }
+}
+
+pub fn Event.with<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+    if to_value(value) is .Some(v) { put_entry(mut e.properties, key, v.clone()) } else { e.unserializable = true }
+    e
+}
+
+/// Sets a person property.
+pub fn Event.with_set<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+    if to_value(value) is .Some(v) { put_entry(mut e.set, key, v.clone()) } else { e.unserializable = true }
+    e
+}
+
+/// Sets a person property unless the person already has it.
+pub fn Event.with_set_once<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+    if to_value(value) is .Some(v) { put_entry(mut e.set_once, key, v.clone()) } else { e.unserializable = true }
+    e
+}
+
+pub fn Event.with_group(move e: Event, group_type: str, group_key: str) -> Event {
+    put_entry(mut e.groups, group_type, text_value(group_key))
+    e
+}
+
+/// Sets a capture option, such as `process_person_profile`. Sent as given.
+pub fn Event.with_option<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+    if to_value(value) is .Some(v) { put_entry(mut e.options, key, v.clone()) } else { e.unserializable = true }
+    e
+}
+
+/// When the event happened. The default is when it is captured.
+pub fn Event.with_timestamp(move e: Event, at: std.time.Timestamp) -> Event {
+    e.timestamp = .Some(at)
+    e
+}
+
+/// The event's UUID in any common form. A generated one replaces text that is not a UUID.
+pub fn Event.with_uuid(move e: Event, uuid: str) -> Event {
+    e.uuid = .Some(uuid.clone())
+    e
+}
+
+/// Overrides `Config.disable_geoip` for this event.
+pub fn Event.with_geoip_disabled(move e: Event, disabled: bool) -> Event {
+    e.disable_geoip = .Some(disabled)
+    e
+}
+
+pub fn Event.with_name(move e: Event, name: str) -> Event {
+    e.name = name.clone()
+    e
+}
+
+pub fn Event.with_distinct_id(move e: Event, distinct_id: str) -> Event {
+    e.distinct_id = distinct_id.clone()
+    e
+}
+
+pub fn Event.without(move e: Event, key: str) -> Event {
+    let _ = take_entry(mut e.properties, key)
+    e
+}
+
+pub fn Event.without_option(move e: Event, key: str) -> Event {
+    let _ = take_entry(mut e.options, key)
+    e
+}
+
+pub fn Event.name(e: Event) -> str { e.name.clone() }
+pub fn Event.distinct_id(e: Event) -> str { e.distinct_id.clone() }
+
+/// A property's value. In `BeforeSend`, person properties and groups are under `$set`,
+/// `$set_once` and `$groups`.
+pub fn Event.property(e: Event, key: str) -> Option<std.json.Value> { entry_value(e.properties, key) }
+pub fn Event.option(e: Event, key: str) -> Option<std.json.Value> { entry_value(e.options, key) }
+
+priv struct Queued { uuid: str, name: str, json: std.bytes.Bytes }
+
+/// Settings legacy capture read from properties, and the options that replaced them.
+priv const LEGACY_OPTIONS: [(str, str); 4] = [
+    ("$$process_person_profile", "process_person_profile"),
+    ("$$cookieless_mode", "cookieless_mode"),
+    ("$$ignore_sent_at", "disable_skew_correction"),
+    ("$$product_tour_id", "product_tour_id"),
+]
+
+priv const LEGACY_PERSON_PROPERTY: str = "$$process_person_profile"
+priv const PERSON_OPTION: str = "process_person_profile"
+
+/// Events that only take effect with person processing on.
+priv fn is_identify_style(name: str) -> bool {
+    name == "$$identify" || name == "$$create_alias" || name == "$$merge_dangerously"
+        || name == "$$groupidentify" || name == "$$set" || name == "$$set_once"
+}
+
+/// Merges typed values over an object property of the same name.
+priv fn merge_typed(mut properties: Vec<Entry>, key: str, move typed: Vec<Entry>) {
+    if typed.is_empty() { return }
+    let merged: Vec<Entry> = []
+    if take_entry(mut properties, key) is .Some(existing) {
+        if object_entries(existing) is .Some(own) { merged = own.clone() }
+    }
+    for e in typed { put_entry(mut merged, e.key, e.value.clone()) }
+    put_entry(mut properties, key, object_of(merged))
+}
+
+priv fn merge_all_typed(mut e: Event) {
+    merge_typed(mut e.properties, "$$set", std.mem.take(mut e.set))
+    merge_typed(mut e.properties, "$$set_once", std.mem.take(mut e.set_once))
+    merge_typed(mut e.properties, "$$groups", std.mem.take(mut e.groups))
+}
+
+/// Takes `$session_id` or `$window_id` out of the properties. Capture rejects the whole request
+/// when either is not a string.
+priv fn lift_id(mut properties: Vec<Entry>, key: str) -> Option<str> needs { Reporter } {
+    let .Some(value) = take_entry(mut properties, key) else { return .None }
+    let kind = match value {
+        .Str { value: text } => return .Some(text.clone()),
+        .Null => return .None,
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+    Reporter.warn("$key must be a string, not JSON type $kind; the event is sent without it")
+    .None
+}
+
+priv fn new_uuid() -> str needs { std.sys.Clock, std.sys.Random } {
+    let id = try { std.Uuid.v7()? } catch {
+        std.os.Errno { .. } => {
+            // No system randomness: unique enough to keep the event.
+            let wall = std.sys.Clock.wall().ns.to_u64()
+            let rng = std.rand.seeded(wall ^ std.sys.Clock.now())
+            std.Uuid.v7_from(wall / 1_000_000, rng.below(0x1000), rng.next() & std.uuid.LOW_BITS)
+        },
+    }
+    id.text()
+}
+
+priv fn canonical_uuid(raw: str) -> Option<str> {
+    let hex = ""
+    let text = raw.trim()
+    let lower = std.text.ascii_lower_str(text)
+    let body = if lower.starts_with("urn:uuid:") { lower[9..].clone() }
+        else if lower.starts_with("{") && lower.ends_with("}") { lower[1..lower.len() - 1].clone() }
+        else { move lower }
+    let hyphenated = body.len() == 36
+    if !hyphenated && body.len() != 32 { return .None }
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if hyphenated && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if b != '-' { return .None }
+        } else if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') {
+            hex.push_byte(b)
+        } else { return .None }
+    }
+    .Some("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}")
+}
+
+/// Fills in everything the event leaves unset: the client's defaults, then the SDK's own values.
+priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bool, release_id: Option<str>) -> Event
+    needs { std.sys.Clock, std.sys.Random } {
+    let personless = blank(e.distinct_id)
+    if personless { e.distinct_id = new_uuid() }
+    e.uuid = .Some(uuid.clone())
+    e.timestamp = .Some(e.timestamp.unwrap_or(std.sys.Clock.wall()))
+    merge_all_typed(mut e)
+    if std.mem.replace(mut e.disable_geoip, .None) is .Some(disabled) {
+        fill_entry(mut e.properties, "$$geoip_disable", bool_value(disabled))
+    }
+
+    // Decided from the call alone: with person processing off by default, PostHog would ignore
+    // these events.
+    let identify_style = is_identify_style(e.name)
+    if identify_style && !is_set(e.options, PERSON_OPTION) {
+        if is_set(e.properties, LEGACY_PERSON_PROPERTY) {
+            put_entry(mut e.options, PERSON_OPTION, take_entry(mut e.properties, LEGACY_PERSON_PROPERTY).unwrap_or(.Null))
+        } else if !personless { put_entry(mut e.options, PERSON_OPTION, bool_value(true)) }
+    }
+
+    fill_defaults(mut e, defaults)
+
+    fill_entry(mut e.properties, "$$is_server", bool_value(true))
+    if disable_geoip { fill_entry(mut e.properties, "$$geoip_disable", bool_value(true)) }
+    if release_id is .Some(id) { fill_entry(mut e.properties, "$$release_id", text_value(id)) }
+    if personless && !is_set(e.options, PERSON_OPTION) && !is_set(e.properties, LEGACY_PERSON_PROPERTY) {
+        put_entry(mut e.options, PERSON_OPTION, bool_value(false))
+    }
+    if identify_style && is_set(e.options, PERSON_OPTION) {
+        let _ = take_entry(mut e.properties, LEGACY_PERSON_PROPERTY)
+    }
+    fill_library(mut e.properties)
+    e
+}
+
+/// `$lib` and `$lib_version` are a pair: another library never gets this SDK's version.
+priv fn fill_library(mut properties: Vec<Entry>) {
+    if !is_nonempty_text(properties, "$$lib") {
+        put_entry(mut properties, "$$lib", text_value(LIB_NAME))
+        put_entry(mut properties, "$$lib_version", text_value(LIB_VERSION))
+    } else if !is_nonempty_text(properties, "$$lib_version") {
+        let own = if entry_value(properties, "$$lib") is .Some(lib) { lib == text_value(LIB_NAME) } else { false }
+        if own { put_entry(mut properties, "$$lib_version", text_value(LIB_VERSION)) }
+    }
+}
+
+/// Serializes the event as `BeforeSend` left it. Later attempts resend the same bytes.
+priv fn to_wire(move e: Event, uuid: str) -> Queued needs { std.sys.Clock, Reporter } {
+    merge_all_typed(mut e)
+    let Event { distinct_id, name, properties, options, timestamp, disable_geoip, .. } = move e
+    if disable_geoip is .Some(disabled) { put_entry(mut properties, "$$geoip_disable", bool_value(disabled)) }
+    for i in 0..LEGACY_OPTIONS.len() {
+        let (legacy, option) = LEGACY_OPTIONS[i]
+        if take_entry(mut properties, legacy) is .Some(value) {
+            if !is_set(options, option) { put_entry(mut options, option, value.clone()) }
+        }
+    }
+    let session_id = lift_id(mut properties, "$$session_id")
+    let window_id = lift_id(mut properties, "$$window_id")
+
+    let at = timestamp.unwrap_or(std.sys.Clock.wall())
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    push_text_field(mut out, "event", name)
+    out.push_byte(',')
+    push_text_field(mut out, "uuid", uuid)
+    out.push_byte(',')
+    push_text_field(mut out, "distinct_id", distinct_id)
+    out.push_byte(',')
+    push_text_field(mut out, "timestamp", wire_time(at))
+    if session_id is .Some(id) { out.push_byte(','); push_text_field(mut out, "session_id", id) }
+    if window_id is .Some(id) { out.push_byte(','); push_text_field(mut out, "window_id", id) }
+    out.push_str(",\"options\":")
+    push_entries(mut out, options)
+    out.push_str(",\"properties\":")
+    push_entries(mut out, properties)
+    out.push_byte('}')
+    Queued { uuid: uuid.clone(), name, json: out }
+}

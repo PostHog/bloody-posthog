@@ -1,0 +1,14 @@
+namespace posthog
+
+/// Sees each event before it is queued, with the defaults and the SDK's own values filled in.
+/// Return the event, changed or not, or `None` to drop it. Nothing is added afterwards.
+///
+/// Runs on the task that captured, with no SDK lock held.
+pub shareable service BeforeSend default BeforeSend.None {
+    fn before_send(move event: Event) -> Option<Event>;
+}
+
+/// Sends every event as it is.
+pub layer BeforeSend.None: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event) }
+}
