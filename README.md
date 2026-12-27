@@ -2,8 +2,6 @@
 
 A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events and sends them through capture v1 (`POST /i/v1/analytics/events`). It has no feature flags, AI or exception capture.
 
-> **Warning:** HTTPS comes from Blood's own TLS, which its authors call early, unaudited and not for production.
-
 ## Install
 
 Blood installs packages from Git. Add the SDK to `package.blood`, then run `blood pkg lock`:
@@ -28,7 +26,7 @@ Package {
 }
 ```
 
-In Blood the package is named `posthog`, because package names cannot have hyphens. The capabilities are what sending over HTTPS needs; Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. The SDK is tested with Blood 0.0.25.
+The capabilities are what sending over HTTPS needs; Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. The SDK is tested with Blood 0.0.25.
 
 ## Use
 
@@ -143,7 +141,6 @@ The queue is in memory. A process that traps or is killed loses it.
 ```sh
 blood check && blood lint && blood test
 scripts/test-package.sh # installs the SDK from a Git tag, as a user does
-POSTHOG_PROJECT_TOKEN=phc_... blood run example.main
 ```
 
 `compliance` is the adapter for the [SDK test harness](https://github.com/PostHog/posthog-sdk-test-harness):

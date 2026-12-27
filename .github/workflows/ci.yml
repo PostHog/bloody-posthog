@@ -34,7 +34,6 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - run: blood build example.main -o "$RUNNER_TEMP/example"
       - name: Install as a package
         run: scripts/test-package.sh
 

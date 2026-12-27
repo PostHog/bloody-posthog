@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the SDK from a Git tag the way a user does, with the README's manifest and first
-# example, and builds the result.
+# example, and builds the result. Builds example/main.blood the same way.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,11 +24,13 @@ git -C "$work/sdk" -c tag.gpgsign=false tag "v$version"
 block() { awk -v want="$1" '/^```blood$/ { n++; on = 1; next } /^```$/ { on = 0 } on && n == want' "$root/README.md"; }
 block 1 | sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" > "$work/app/package.blood"
 block 2 > "$work/app/main.blood"
+cp "$root/example/main.blood" "$work/app/example.blood"
 
 cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1
 blood pkg lock
 blood check
 blood build app.main -o "$work/out"
+blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"
 echo "installed and ran v$version"
