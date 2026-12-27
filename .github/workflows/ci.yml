@@ -64,4 +64,4 @@ jobs:
           PORT=8080 "$RUNNER_TEMP/adapter" &
           docker run --rm --network host "$HARNESS" run \
             --adapter-url http://127.0.0.1:8080 --mock-url http://127.0.0.1:8081 \
-            --sdk-type server --suite capture_v1
+            --sdk-type server

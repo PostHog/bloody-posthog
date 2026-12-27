@@ -1,0 +1,167 @@
+namespace posthog
+
+/// Reads remembered per client and event. The oldest are forgotten first.
+priv const MAX_REMEMBERED_READS: u64 = 50_000
+
+/// What a minimal `$feature_flag_called` keeps.
+priv const MINIMAL_PROPERTIES: [str; 27] = [
+    "$$feature_flag", "$$feature_flag_response", "$$feature_flag_has_experiment", "$$feature_flag_id",
+    "$$feature_flag_version", "$$feature_flag_reason", "$$feature_flag_request_id", "$$feature_flag_evaluated_at",
+    "$$feature_flag_error", "locally_evaluated", "$$groups", "$$process_person_profile", "$$cookieless_mode",
+    "$$ignore_sent_at", "$$product_tour_id", "$$session_id", "$$window_id", "$$lib", "$$lib_version", "$$is_server",
+    "$$release_id", "$$geoip_disable", "$$ip", "$$raw_user_agent", "$$host", "$$timezone", "$$cookieless_extra",
+]
+
+priv const ATTRIBUTION_PROPERTIES: [str; 5] = [
+    "$$feature_flag_config_version", "$$feature_flag_reason_code", "$$feature_flag_rule_id",
+    "$$feature_flag_rule_type", "$$feature_flag_variant_key",
+]
+
+/// What `$experiment_exposure` never carries, not even from the client's defaults.
+priv const EXPOSURE_FORBIDDEN: [str; 6] = [
+    "$$feature_flag_config_version", "$$feature_flag_reason_code", "$$feature_flag_rule_type",
+    "$$experiment_exposure_source", "$$feature_flag_experiment_id", "$$feature_flag_forced_variant",
+]
+
+/// How an SDK event is trimmed once the client's defaults are filled in.
+priv struct Shape {
+    /// Keep only these properties.
+    allowed: Option<Vec<str>> = .None,
+    forbidden: Vec<str> = [],
+}
+
+priv fn trim(mut e: Event, shape: Shape) {
+    if shape.allowed is .None && shape.forbidden.is_empty() { return }
+    let kept: Vec<Entry> = []
+    for p in move std.mem.take(mut e.properties) {
+        let allowed = if shape.allowed is .Some(keys) { keys.contains(p.key) } else { true }
+        if allowed && !shape.forbidden.contains(p.key) { kept.push(move p) }
+    }
+    e.properties = move kept
+}
+
+/// The reads already reported, oldest first.
+priv struct Remembered {
+    keys: Set<str> = Set.new<str>(),
+    order: std.VecDeque<str> = std.VecDeque.new<str>(),
+}
+
+/// Remembers `key`, or returns `false` when it already is.
+priv fn remember(mut r: Remembered, key: str) -> bool {
+    if !r.keys.insert(key.clone()) { return false }
+    r.order.push_back(key.clone())
+    // Forgotten keys leave their place in `order`, which is dropped here in turn.
+    while r.order.len() > MAX_REMEMBERED_READS {
+        if r.order.pop_front() is .Some(oldest) { let _ = r.keys.remove(oldest) }
+    }
+    true
+}
+
+/// Sends `event` unless `key` was reported before. The key is held while capturing, so that
+/// concurrent reads send one event, and given back when the event was not accepted.
+priv fn capture_once(c: Client, key: str, move event: Event, shape: Shape) needs { Services } {
+    if !c.reported.with({ mut r => remember(mut r, key) }) { return }
+    if submit(c, move event, shape) is .Refused {
+        c.reported.with { mut r => let _ = r.keys.remove(key) }
+    }
+}
+
+/// A key no other combination of parts can produce.
+priv fn read_key(event: str, parts: Vec<std.json.Value>, groups: Vec<Entry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_text(mut out, event)
+    for p in parts { push_value(mut out, p) }
+    let sorted = copy_entries(groups)
+    sorted.sort_by({ (a: Entry, b: Entry) -> Ordering => a.key.cmp(b.key) })
+    push_entries(mut out, sorted)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn optional_text(value: Option<str>) -> std.json.Value {
+    if value is .Some(text) { text_value(text) } else { .Null }
+}
+
+priv fn int_value(n: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+/// The event both kinds of report start from: who read the flag, and in which evaluation.
+priv fn read_event(f: FeatureFlagEvaluations, name: str, key: str, response: std.json.Value, record: Option<u64>) -> Event {
+    let e = Event.new(f.distinct_id, name).with("$$feature_flag", key).with("$$feature_flag_response", response)
+        .with("locally_evaluated", false)
+    e.groups = copy_entries(f.groups)
+    e.disable_geoip = f.disable_geoip
+    if record is .Some(i) {
+        if f.records[i].id is .Some(id) { e = e.with("$$feature_flag_id", id) }
+        if f.records[i].version is .Some(version) { e = e.with("$$feature_flag_version", version) }
+    }
+    if f.request_id is .Some(id) { e = e.with("$$feature_flag_request_id", id) }
+    if f.evaluated_at is .Some(at) { e = e.with("$$feature_flag_evaluated_at", at) }
+    e
+}
+
+/// Reports the read of `key`, whose record is at `record`.
+priv fn report_read(f: FeatureFlagEvaluations, key: str, record: Option<u64>) needs { Services } {
+    let response = std.json.Value.Null
+    let errors = f.errors.clone()
+    let attribution: Option<Attribution> = .None
+    let has_experiment: Option<bool> = .None
+    let reason: Option<str> = .None
+    if record is .Some(i) {
+        if f.records[i].value is .Some(value) { response = flag_json(value) } else { errors.push("evaluation_failed") }
+        attribution = f.records[i].attribution.clone()
+        has_experiment = f.records[i].has_experiment
+        reason = f.records[i].reason.clone()
+    } else { errors.push("flag_missing") }
+
+    let called = read_event(f, "$$feature_flag_called", key, response, record).with("$$feature/$key", response)
+    if !errors.is_empty() { called = called.with("$$feature_flag_error", std.text.join(errors, ",")) }
+    if reason is .Some(text) { called = called.with("$$feature_flag_reason", text) }
+    if has_experiment is .Some(linked) { called = called.with("$$feature_flag_has_experiment", linked) }
+
+    let parts: Vec<std.json.Value> = [text_value(f.distinct_id), text_value(key), response.clone()]
+    let shape = Shape {}
+    // Only an explicit `false` allows trimming: an experiment needs the full event.
+    let minimal = f.minimal_events && has_experiment == .Some(false)
+    if minimal { shape.allowed = .Some([p.clone() for p in MINIMAL_PROPERTIES]) }
+
+    if attribution is .Some(a) {
+        called = called.with("$$feature_flag_config_version", 2u64)
+        parts.push(int_value(2))
+        parts.push(optional_text(a.reason_code))
+        if a.reason_code is .Some(code) { called = called.with("$$feature_flag_reason_code", code) }
+        if a.rule is .Some(rule) {
+            called = called.with("$$feature_flag_rule_id", rule.0).with("$$feature_flag_rule_type", rule.1)
+            parts.push(text_value(rule.0))
+            parts.push(text_value(rule.1))
+        }
+        parts.push(optional_text(a.variant_key))
+        if a.variant_key is .Some(variant) { called = called.with("$$feature_flag_variant_key", variant) }
+        for p in ATTRIBUTION_PROPERTIES {
+            if !has_entry(called.properties, p) { shape.forbidden.push(p.clone()) }
+        }
+        for p in ["$$feature_flag_reason", "$$feature_flag_forced_variant", "$$feature_flag_experiment_id"] {
+            shape.forbidden.push(p.clone())
+        }
+        if shape.allowed is .Some(allowed) {
+            let wider = allowed.clone()
+            for p in ATTRIBUTION_PROPERTIES { wider.push(p.clone()) }
+            shape.allowed = .Some(move wider)
+        }
+    }
+    capture_once(f.client, read_key("$$feature_flag_called", parts, f.groups), move called, shape)
+
+    if attribution is .Some(a) {
+        if a.rule is .Some(rule) {
+            if a.variant_key is .Some(variant) { report_exposure(f, key, response, record, rule.0, variant) }
+        }
+    }
+}
+
+/// Reports that an experiment assigned `variant`. Remembered by assignment alone, so the same
+/// assignment is one exposure whatever the value or the request.
+priv fn report_exposure(f: FeatureFlagEvaluations, key: str, response: std.json.Value, record: Option<u64>, rule_id: str, variant: str) needs { Services } {
+    let exposure = read_event(f, "$$experiment_exposure", key, response, record)
+        .with("$$feature_flag_variant_key", variant).with("$$feature_flag_rule_id", rule_id)
+    let parts: Vec<std.json.Value> = [text_value(f.distinct_id), text_value(key), int_value(2), text_value(rule_id), text_value(variant)]
+    capture_once(f.client, read_key("$$experiment_exposure", parts, f.groups), move exposure,
+        Shape { forbidden: [p.clone() for p in EXPOSURE_FORBIDDEN] })
+}

@@ -1,0 +1,213 @@
+namespace posthog
+
+@derive(Eq, Show)
+pub enum FlagValue {
+    Bool { value: bool },
+    /// The variant of a multivariate flag.
+    Variant { key: str },
+}
+
+/// The rule behind a config version 2 result, as its events report it.
+@derive(Eq)
+priv struct Attribution {
+    reason_code: Option<str> = .None,
+    /// The rule's id and type, reported together or not at all.
+    rule: Option<(str, str)> = .None,
+    /// Set only for a complete experiment split, the one outcome that is an exposure.
+    variant_key: Option<str> = .None,
+}
+
+priv struct FlagRecord {
+    key: str,
+    /// `None` when PostHog could not evaluate the flag.
+    value: Option<FlagValue>,
+    payload: Option<std.json.Value> = .None,
+    id: Option<i64> = .None,
+    version: Option<i64> = .None,
+    /// The reason in words. Config version 2 events carry its code instead.
+    reason: Option<str> = .None,
+    has_experiment: Option<bool> = .None,
+    /// Set only for a config version 2 record.
+    attribution: Option<Attribution> = .None,
+}
+
+priv struct FlagsResponse {
+    records: Vec<FlagRecord> = [],
+    request_id: Option<str> = .None,
+    evaluated_at: Option<std.json.Value> = .None,
+    /// Errors that apply to every read, as `$feature_flag_error` names them.
+    errors: Vec<str> = [],
+    minimal_events: bool = false,
+}
+
+/// A known field has the wrong JSON type.
+@derive(Copy)
+priv struct Unreadable {}
+
+/// The member `key`, where `null` reads as absent.
+priv fn member(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } {
+    let .Some(found) = node.get(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn read_text(node: std.json.DocNode, key: str) -> Option<str> fails { Unreadable } {
+    let .Some(found) = member(node, key) else { return .None }
+    if !found.is_str() { fail Unreadable {} }
+    found.as_str()
+}
+
+priv fn read_bool(node: std.json.DocNode, key: str) -> Option<bool> fails { Unreadable } {
+    let .Some(found) = member(node, key) else { return .None }
+    if !found.is_bool() { fail Unreadable {} }
+    found.as_bool()
+}
+
+/// JSON has one number type, so `2.0` is an integer too.
+priv fn read_int(node: std.json.DocNode, key: str) -> Option<i64> fails { Unreadable } {
+    let .Some(found) = member(node, key) else { return .None }
+    if !found.is_number() { fail Unreadable {} }
+    if found.as_i64() is .Some(n) { return .Some(n) }
+    let n = found.as_f64() ?? fail Unreadable {}
+    if n != n.to_i64().to_f64() { fail Unreadable {} }
+    .Some(n.to_i64())
+}
+
+priv fn read_object(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } fails { Unreadable } {
+    let .Some(found) = member(node, key) else { return .None }
+    if !found.is_object() { fail Unreadable {} }
+    .Some(found)
+}
+
+/// A payload arrives as JSON inside a string. One that is not valid JSON reads as no payload.
+priv fn decode_payload(node: std.json.DocNode) -> Option<std.json.Value> {
+    if !node.is_str() { return .Some(node.to_value()) }
+    let text = node.as_str() ?? return .None
+    try { .Some(std.json.decode_value_bytes(text, MAX_VALUE_DEPTH)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads one flag. A field of the wrong type makes only this flag unreadable, and it then reads
+/// as disabled.
+priv fn read_record(key: str, node: std.json.DocNode) -> FlagRecord {
+    try { parse_record(key, node)? } catch {
+        Unreadable { .. } => FlagRecord { key: key.clone(), value: .Some(.Bool { value: false }) },
+    }
+}
+
+priv fn parse_record(key: str, node: std.json.DocNode) -> FlagRecord fails { Unreadable } {
+    if !node.is_object() { fail Unreadable {} }
+    let _ = read_text(node, "key")?
+    let failed = read_bool(node, "failed")?.unwrap_or(false)
+    let record = FlagRecord { key: key.clone(), value: .None }
+    let payload: Option<std.json.Value> = .None
+
+    // Servers before v4 send `enabled` and `variant` instead of a typed `value`.
+    let typed = node.get("value")
+    if typed is .Some(value) {
+        if value.is_array() { fail Unreadable {} }
+        if value.is_str() { record.value = .Some(.Variant { key: value.as_str() ?? "" }) }
+        else if value.is_number() || value.is_object() {
+            // Older readers see a number or an object as an enabled flag with a payload.
+            record.value = .Some(.Bool { value: true })
+            payload = .Some(value.to_value())
+        } else { record.value = .Some(.Bool { value: value.as_bool() ?? false }) }
+    } else {
+        let enabled = read_bool(node, "enabled")?.unwrap_or(false)
+        let variant = read_text(node, "variant")?
+        record.value = .Some(match variant {
+            .Some(name) if enabled => FlagValue.Variant { key: name.clone() },
+            _ => FlagValue.Bool { value: enabled },
+        })
+    }
+
+    let reason_code: Option<str> = .None
+    if read_object(node, "reason")? is .Some(reason) {
+        reason_code = read_text(reason, "code")?
+        let _ = read_int(reason, "condition_index")?
+        record.reason = read_text(reason, "description")?
+    }
+    if read_object(node, "metadata")? is .Some(metadata) {
+        record.id = read_int(metadata, "id")?
+        record.version = read_int(metadata, "version")?
+        record.has_experiment = read_bool(metadata, "has_experiment")?
+        let _ = read_text(metadata, "description")?
+        if payload.is_none() {
+            if member(metadata, "payload") is .Some(raw) { payload = decode_payload(raw) }
+        }
+        if typed.is_some() {
+            let config_version = read_int(metadata, "config_version")?
+            let rule_type = read_text(metadata, "rule_type")?
+            let rule_id = read_text(metadata, "rule_id")?
+            let variant_key = read_text(metadata, "variant_key")?
+            let _ = read_int(metadata, "experiment_id")?
+            let _ = read_bool(metadata, "forced_variant")?
+            if config_version == .Some(2) {
+                record.attribution = .Some(attribute(failed, reason_code, rule_id, rule_type, variant_key))
+            }
+        }
+    }
+    // A failed record has no value, whatever it carries.
+    if failed { record.value = .None } else { record.payload = payload.clone() }
+    record
+}
+
+priv fn allows_rule(reason_code: str, rule_type: str) -> bool {
+    match reason_code {
+        "targeting_match" => rule_type == "targeted_release" || rule_type == "percentage_rollout",
+        "rollout_miss" => rule_type == "percentage_rollout" || rule_type == "experiment",
+        "experiment_split" | "experiment_paused" | "holdout" => rule_type == "experiment",
+        _ => false,
+    }
+}
+
+/// A rule that does not fit its reason is left out whole, never guessed or sent in part.
+priv fn attribute(failed: bool, reason_code: Option<str>, rule_id: Option<str>, rule_type: Option<str>, variant_key: Option<str>) -> Attribution {
+    let bare = Attribution { reason_code: reason_code.clone() }
+    if failed { return bare }
+    match (reason_code, rule_id, rule_type) {
+        (.Some(code), .Some(id), .Some(kind)) => {
+            if !allows_rule(code, kind) || id.len() != 36 || canonical_uuid(id).is_none() { return bare }
+            let split = code == "experiment_split"
+            if split && variant_key.is_none() { return bare }
+            Attribution {
+                reason_code: .Some(code.clone()),
+                rule: .Some((id.clone(), kind.clone())),
+                variant_key: if split { variant_key.clone() } else { .None },
+            }
+        },
+        _ => bare,
+    }
+}
+
+/// Reads a `/flags` response, or `None` when the body is not one. Flags outside `wanted` are
+/// left out.
+priv fn read_flags(body: [u8], wanted: Option<Vec<str>>) -> Option<FlagsResponse> {
+    let doc = try { std.json.Doc.parse_bytes(body)? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let response = FlagsResponse {}
+    if member(root, "requestId") is .Some(id) { response.request_id = id.as_str() }
+    if member(root, "evaluatedAt") is .Some(at) { response.evaluated_at = .Some(at.to_value()) }
+    if member(root, "minimalFlagCalledEvents") is .Some(on) { response.minimal_events = on.as_bool() ?? false }
+    if member(root, "errorsWhileComputingFlags") is .Some(bad) {
+        if bad.as_bool() ?? false { response.errors.push("errors_while_computing_flags") }
+    }
+    if member(root, "quotaLimited") is .Some(limited) {
+        for i in 0..limited.len() {
+            if limited.at(i) is .Some(name) {
+                if (name.as_str() ?? "") == "feature_flags" {
+                    response.errors.push("quota_limited")
+                    return .Some(response)
+                }
+            }
+        }
+    }
+    let .Some(flags) = member(root, "flags") else { return .Some(response) }
+    if !flags.is_object() { return .None }
+    let fields = flags.fields()
+    while fields.next(flags) is .Some(field) {
+        let key = field.key_str()
+        let keep = if wanted is .Some(keys) { keys.contains(key) } else { true }
+        if keep { response.records.push(read_record(key, field.value)) }
+    }
+    .Some(response)
+}

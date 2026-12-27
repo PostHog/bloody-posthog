@@ -1,0 +1,105 @@
+namespace posthog
+
+/// Who and what to evaluate feature flags for.
+///
+///     posthog.FlagContext.new("user-1").with_person_property("plan", "pro").with_group("company", "acme")
+pub struct FlagContext {
+    priv distinct_id: str,
+    priv person_properties: Vec<Entry> = [],
+    priv groups: Vec<Entry> = [],
+    priv group_properties: Vec<GroupProperties> = [],
+    priv flag_keys: Option<Vec<str>> = .None,
+    priv device_id: Option<str> = .None,
+    priv disable_geoip: Option<bool> = .None,
+    priv unserializable: Vec<str> = [],
+}
+
+priv struct GroupProperties { group_type: str, properties: Vec<Entry> }
+
+pub fn FlagContext.new(distinct_id: str) -> FlagContext { FlagContext { distinct_id: distinct_id.clone() } }
+
+/// A person property to evaluate with. It is not stored on the person.
+pub fn FlagContext.with_person_property<T: std.Json>(move c: FlagContext, key: str, value: T) -> FlagContext {
+    if to_value(value) is .Some(v) { put_entry(mut c.person_properties, key, v.clone()) } else { c.unserializable.push(key.clone()) }
+    c
+}
+
+pub fn FlagContext.with_group(move c: FlagContext, group_type: str, group_key: str) -> FlagContext {
+    put_entry(mut c.groups, group_type, text_value(group_key))
+    c
+}
+
+/// A property of the group of `group_type` to evaluate with. It is not stored on the group.
+pub fn FlagContext.with_group_property<T: std.Json>(move c: FlagContext, group_type: str, key: str, value: T) -> FlagContext {
+    let .Some(v) = to_value(value) else {
+        c.unserializable.push(key.clone())
+        return c
+    }
+    let at = c.group_properties.len()
+    for i in 0..c.group_properties.len() {
+        if c.group_properties[i].group_type == group_type { at = i }
+    }
+    if at == c.group_properties.len() {
+        c.group_properties.push(GroupProperties { group_type: group_type.clone(), properties: [] })
+    }
+    put_entry(mut c.group_properties[at].properties, key, v.clone())
+    c
+}
+
+/// Evaluates only these flags. An empty list evaluates none and sends no request.
+pub fn FlagContext.with_flag_keys(move c: FlagContext, keys: Vec<str>) -> FlagContext {
+    c.flag_keys = .Some(keys.clone())
+    c
+}
+
+/// For flags that assign by device instead of by person.
+pub fn FlagContext.with_device_id(move c: FlagContext, device_id: str) -> FlagContext {
+    c.device_id = .Some(device_id.clone())
+    c
+}
+
+/// Overrides `Config.disable_geoip` for this evaluation and the events its reads send.
+pub fn FlagContext.with_geoip_disabled(move c: FlagContext, disabled: bool) -> FlagContext {
+    c.disable_geoip = .Some(disabled)
+    c
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    push_text(mut out, key)
+    out.push_byte(':')
+}
+
+/// The body of a `/flags` request.
+priv fn flags_body(c: FlagContext, token: str, disable_geoip: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_text_field(mut out, "token", token)
+    out.push_byte(',')
+    push_text_field(mut out, "distinct_id", c.distinct_id)
+    out.push_str(",\"groups\":")
+    push_entries(mut out, c.groups)
+    out.push_str(",\"person_properties\":")
+    push_entries(mut out, c.person_properties)
+    out.push_str(",\"group_properties\":{")
+    for i in 0..c.group_properties.len() {
+        if i > 0 { out.push_byte(',') }
+        push_key(mut out, c.group_properties[i].group_type)
+        push_entries(mut out, c.group_properties[i].properties)
+    }
+    out.push_str("},\"geoip_disable\":")
+    out.push_str(if c.disable_geoip.unwrap_or(disable_geoip) { "true" } else { "false" })
+    if c.device_id is .Some(id) {
+        out.push_byte(',')
+        push_text_field(mut out, "device_id", id)
+    }
+    if c.flag_keys is .Some(keys) {
+        out.push_str(",\"flag_keys_to_evaluate\":[")
+        for i in 0..keys.len() {
+            if i > 0 { out.push_byte(',') }
+            push_text(mut out, keys[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out
+}

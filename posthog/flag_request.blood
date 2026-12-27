@@ -1,0 +1,67 @@
+namespace posthog
+
+pub const FLAGS_PATH: str = "/flags/?v=4"
+
+priv const FLAGS_BACKOFF_BASE_MS: u64 = 300
+
+priv enum FlagsReply {
+    Ok { response: FlagsResponse },
+    /// `error` is the name `$feature_flag_error` reports.
+    Failed { error: str, retryable: bool },
+}
+
+priv fn flags_request_failure(kind: http.RequestError) -> FlagsReply {
+    match kind {
+        // A server that actively refuses is not a passing problem.
+        .Connect { detail } => .Failed { error: "connection_error", retryable: !detail.contains("refused") },
+        .Dns { .. } | .Tls { .. } | .Transport { .. } | .BodyRead { .. } => .Failed { error: "connection_error", retryable: true },
+        .Timeout { .. } => .Failed { error: "timeout", retryable: true },
+        .Cancelled | .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. }
+            | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
+            .Failed { error: "connection_error", retryable: false },
+    }
+}
+
+priv fn send_flags_once(c: Client, body: [u8], wanted: Option<Vec<str>>) -> FlagsReply needs { Services } {
+    let timeout = c.config.request_flags_timeout_ms
+    try {
+        let request = http.ClientRequest.post("${c.host}$FLAGS_PATH")
+            .with_header("Content-Type", "application/json")?
+            .with_header("User-Agent", "$LIB_NAME/$LIB_VERSION")?
+            .with_bytes_body(body.to_vec())
+            .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
+        let response = http.Client.execute(request)?
+        if response.status < 200 || response.status > 299 {
+            return .Failed { error: "api_error_${response.status}", retryable: response.status == 502 || response.status == 504 }
+        }
+        match read_flags(response.body, wanted) {
+            .Some(flags) => .Ok { response: flags },
+            .None => .Failed { error: "unknown_error", retryable: false },
+        }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            .Failed { error: "unknown_error", retryable: false },
+        http.ClientError.Request { kind, .. } => flags_request_failure(kind),
+        http.ClientError.Response { .. } => .Failed { error: "unknown_error", retryable: false },
+    }
+}
+
+/// Requests the flags, resending after a passing failure. A final failure is reported once and
+/// gives a response without flags.
+priv fn request_flags(c: Client, body: [u8], wanted: Option<Vec<str>>) -> FlagsResponse needs { Services } {
+    let retries = std.num.min(c.config.request_flags_max_retries, MAX_RETRIES_LIMIT)
+    loop (attempt: u64 = 0) {
+        match send_flags_once(c, body, wanted) {
+            .Ok { response } => return response,
+            .Failed { error, retryable } => {
+                if !retryable || attempt == retries {
+                    Reporter.warn("the feature flags request failed ($error); its flags read as missing")
+                    return FlagsResponse { errors: [error.clone()] }
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis((FLAGS_BACKOFF_BASE_MS << attempt).to_i64()))
+        continue(attempt + 1)
+    }
+}

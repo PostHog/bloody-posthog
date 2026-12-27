@@ -2,7 +2,7 @@
 
 > 🎄 A Christmas proof of concept. It is not production ready.
 
-A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events and sends them through capture v1 (`POST /i/v1/analytics/events`). It has no feature flags, AI or exception capture.
+A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`) and evaluates feature flags (`POST /flags/?v=4`). It has no local flag evaluation, AI or exception capture.
 
 ## Install
 
@@ -92,12 +92,49 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `max_queue_size` | 10000 | new events are dropped beyond it |
 | `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | |
-| `compression` | `.Gzip` | or `.None` |
+| `request_flags_max_retries` | 1 | at most 10 |
+| `request_flags_timeout_ms` | 3000 | for each attempt |
+| `compression` | `.Gzip` | or `.None`, for events only |
 | `disable_geoip` | `true` | |
 | `defaults` | none | see [Default properties](#default-properties) |
 | `disabled` | `false` | for tests |
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
+
+### Feature flags
+
+Evaluate the flags once for a person, then read them as often as you like:
+
+```blood
+let flags = client.evaluate_flags(posthog.FlagContext.new("user-1").with_person_property("plan", "pro"))
+if flags.is_enabled("new-checkout") {
+    // ...
+}
+match flags.get_flag("button-color") {
+    .Some(.Variant { key }) => use_color(key),
+    .Some(.Bool { .. }) | .None => use_color("default"),
+}
+let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(flags))
+```
+
+- `evaluate_flags` sends one request and waits for it. It never fails: if the request does, every flag reads as missing.
+- `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
+- `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
+
+`is_enabled` and `get_flag` send a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also send `$experiment_exposure`. For a read that should not count, pass `send_feature_flag_events: false`:
+
+```blood
+flags.is_enabled("new-checkout", send_feature_flag_events: false)
+```
+
+| `FlagContext` method | Sets |
+| --- | --- |
+| `with_person_property(key, value)` | a person property to evaluate with, which is not stored |
+| `with_group(type, key)` | a group, for flags that target groups |
+| `with_group_property(type, key, value)` | a group property to evaluate with, which is not stored |
+| `with_flag_keys(keys)` | the only flags to evaluate |
+| `with_device_id(id)` | the device, for flags that assign by device |
+| `with_geoip_disabled(disabled)` | whether to look up the location, instead of `disable_geoip` |
 
 ### Default properties
 
@@ -153,7 +190,7 @@ scripts/test-package.sh # installs the SDK from a Git tag, as a user does
 ```sh
 PORT=8080 blood run compliance.main
 # in a checkout of posthog-sdk-test-harness
-uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url http://127.0.0.1:8081 --sdk-type server --suite capture_v1
+uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url http://127.0.0.1:8081 --sdk-type server
 ```
 
 ### Release

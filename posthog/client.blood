@@ -26,6 +26,8 @@ pub struct Client {
     priv enabled: bool,
     priv release_id: Option<str>,
     priv state: std.sync.Mutex<State>,
+    /// Flag reads already reported.
+    priv reported: std.sync.Mutex<Remembered>,
     /// Held while sending, so requests go out one at a time and in order.
     priv sending: std.sync.Semaphore,
     priv signals: std.sync.Channel<Signal>,
@@ -58,6 +60,7 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
+        reported: std.sync.Mutex.new(Remembered {}),
         sending: std.sync.Semaphore.new(1),
         signals: std.sync.Channel.new<Signal>(1),
     }
@@ -90,19 +93,32 @@ priv fn is_refused(event: Event) -> bool needs { Reporter } {
 /// The event that fills the queue to `Config.flush_at` sends the queue before returning, unless
 /// `with_background_flush` is running to do it on another task.
 pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
-    if !c.enabled { return .None }
-    if is_refused(event) { return .None }
+    if submit(c, move event, Shape {}) is .Queued { uuid } { .Some(uuid.clone()) } else { .None }
+}
+
+priv enum Submitted {
+    Queued { uuid: str },
+    /// `BeforeSend` dropped it.
+    Discarded,
+    Refused,
+}
+
+/// Queues `event`, trimmed to `shape` before `BeforeSend` sees it.
+priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { Services } {
+    if !c.enabled { return .Refused }
+    if is_refused(event) { return .Refused }
     let uuid = new_uuid()
     if event.uuid is .Some(raw) {
         if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
         else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
     }
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id)
-    let .Some(final) = BeforeSend.before_send(move assembled) else { return .None }
-    if is_refused(final) { return .None }
+    trim(mut assembled, shape)
+    let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
+    if is_refused(final) { return .Refused }
     if blank(final.distinct_id) {
         refuse(final.name, "missing_distinct_id")
-        return .None
+        return .Refused
     }
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
     let queued = to_wire(move final, uuid)
@@ -118,12 +134,12 @@ pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Servi
         }
     }
     if warn { Reporter.warn("the event queue is full; dropping new events") }
-    if !accepted { return .None }
+    if !accepted { return .Refused }
     if due {
         if background { let _ = c.signals.try_send(.Flush) }
         else { c.flush() }
     }
-    .Some(uuid)
+    .Queued { uuid }
 }
 
 /// Events accepted and not yet delivered or lost.
@@ -197,7 +213,8 @@ priv fn flush_loop(c: Client) needs { Services } {
 /// Sends what is queued and releases the client.
 pub fn Client.shutdown(move c: Client) needs { Services } {
     c.flush()
-    let Client { state, signals, .. } = move c
+    let Client { state, reported, signals, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move reported)
     std.sync.Channel.release(move signals)
 }

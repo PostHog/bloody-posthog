@@ -31,6 +31,19 @@ struct Capture {
 }
 
 @derive(std.Json)
+struct ReadFlag {
+    key: str,
+    distinct_id: str,
+    person_properties: Option<std.json.Value>,
+    groups: Option<Map<str, str>>,
+    group_properties: Option<Map<str, std.json.Value>>,
+    disable_geoip: Option<bool>,
+}
+
+@derive(std.Json)
+struct Answer { success: bool, value: std.json.Value }
+
+@derive(std.Json)
 struct Drop { uuid: str, event: str, details: str }
 
 @derive(std.Json)
@@ -190,6 +203,40 @@ fn flush(session: view std.sync.Mutex<Session>) -> http.Response needs { posthog
     http.Response.json(200, Done { success: true, uuid: .None, events_flushed: flushed })
 }
 
+/// Reads one flag's value, or its payload, with a request of its own.
+fn read_flag(session: view std.sync.Mutex<Session>, body: [u8], payload: bool) -> http.Response needs { posthog.Services } {
+    let req = std.json.decode_bytes<ReadFlag>(body) ?? return bad("invalid flag request")
+    let context = posthog.FlagContext.new(req.distinct_id).with_flag_keys([req.key.clone()])
+    if req.person_properties.unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { context = context.with_person_property(keys[i], values[i]) }
+    }
+    if req.groups is .Some(groups) {
+        for g in groups.entries() { context = context.with_group(g.0, g.1) }
+    }
+    if req.group_properties is .Some(groups) {
+        for g in groups.entries() {
+            if g.1 is .Object { keys, values } {
+                for i in 0..keys.len() { context = context.with_group_property(g.0, keys[i], values[i]) }
+            }
+        }
+    }
+    if req.disable_geoip is .Some(disabled) { context = context.with_geoip_disabled(disabled) }
+    let value = session.with { mut s =>
+        with_client(mut s, std.json.Value.Null, { c =>
+            let flags = c.evaluate_flags(context)
+            if payload { flags.get_flag_payload(req.key).unwrap_or(.Null) }
+            else {
+                match flags.get_flag(req.key) {
+                    .Some(.Bool { value }) => std.json.Value.Bool { value },
+                    .Some(.Variant { key }) => std.json.Value.Str { value: key },
+                    .None => std.json.Value.Null,
+                }
+            }
+        })
+    }
+    http.Response.json(200, Answer { success: true, value })
+}
+
 fn report(session: view std.sync.Mutex<Session>) -> http.Response needs { Ledger } {
     let (pending, captured) = session.with { mut s =>
         (with_client(mut s, 0u64, { c => c.pending() }), s.captured)
@@ -217,6 +264,8 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
         b.add(.Post, "/flush", 3)?
         b.add(.Get, "/state", 4)?
         b.add(.Post, "/reset", 5)?
+        b.add(.Post, "/get_feature_flag", 6)?
+        b.add(.Post, "/get_feature_flag_payload", 7)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -229,13 +278,15 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
                 capabilities: [
                     "capture_v1", "event_options", "event_uuid_override", "bounded_retries", "disable_geoip",
                     "reported_drops", "log_capture", "generated_payloads", "fail_open", "property_layers",
-                    "encoding_gzip",
+                    "encoding_gzip", "flags_response_v4", "feature_flag_payloads",
                 ],
             }),
             1 => init(session, req.body_bytes()),
             2 => capture(session, req.body_bytes()),
             3 => flush(session),
             4 => report(session),
+            6 => read_flag(session, req.body_bytes(), false),
+            7 => read_flag(session, req.body_bytes(), true),
             _ => {
                 session.with { mut s =>
                     close_client(std.mem.replace(mut s.client, .None))

@@ -12,6 +12,7 @@ pub struct Event {
     priv set: Vec<Entry> = [],
     priv set_once: Vec<Entry> = [],
     priv groups: Vec<Entry> = [],
+    priv flags: Vec<Entry> = [],
     priv timestamp: Option<std.time.Timestamp> = .None,
     priv uuid: Option<str> = .None,
     priv disable_geoip: Option<bool> = .None,
@@ -203,6 +204,7 @@ priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bo
     }
 
     fill_defaults(mut e, defaults)
+    for flag in std.mem.take(mut e.flags) { fill_entry(mut e.properties, flag.key, flag.value.clone()) }
 
     fill_entry(mut e.properties, "$$is_server", bool_value(true))
     if disable_geoip { fill_entry(mut e.properties, "$$geoip_disable", bool_value(true)) }
@@ -231,6 +233,7 @@ priv fn fill_library(mut properties: Vec<Entry>) {
 /// Serializes the event as `BeforeSend` left it. Later attempts resend the same bytes.
 priv fn to_wire(move e: Event, uuid: str) -> Queued needs { std.sys.Clock, Reporter } {
     merge_all_typed(mut e)
+    for flag in std.mem.take(mut e.flags) { put_entry(mut e.properties, flag.key, flag.value.clone()) }
     let Event { distinct_id, name, properties, options, timestamp, disable_geoip, .. } = move e
     if disable_geoip is .Some(disabled) { put_entry(mut properties, "$$geoip_disable", bool_value(disabled)) }
     for i in 0..LEGACY_OPTIONS.len() {

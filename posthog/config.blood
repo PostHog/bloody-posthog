@@ -21,6 +21,9 @@ pub struct Config {
     /// Resends after the first attempt, at most 10.
     pub request_capture_max_retries: u64 = 3,
     pub request_capture_timeout_ms: u64 = 15_000,
+    /// Resends of a feature flags request after the first attempt, at most 10.
+    pub request_flags_max_retries: u64 = 1,
+    pub request_flags_timeout_ms: u64 = 3_000,
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
