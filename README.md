@@ -211,11 +211,11 @@ Without `--symbols`, Linux builds have no id to match symbols by, so their error
 
 Stack traces work on macOS and on Linux with glibc.
 
-### Windows
+### Error tracking on Windows
 
-Events, feature flags and caught errors work, with these limits:
+Only error tracking is limited on Windows:
 
-- Caught errors have a type and a message, but no stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
+- Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
 - `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported.
 
 ### Default properties
