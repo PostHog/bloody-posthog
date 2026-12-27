@@ -5,7 +5,7 @@ namespace posthog
 priv enum PayError { Declined { code: u64 }, Offline }
 
 priv fn test_image() -> BinaryImage {
-    BinaryImage { debug_id: "C4BC81E4-5403-34A0-B90B-B49D36E59BE1", load_address: 0x1000, link_address: 0x100000000, size: 0x500, arch: "arm64" }
+    BinaryImage { format: "macho", debug_id: "C4BC81E4-5403-34A0-B90B-B49D36E59BE1", load_address: 0x1000, link_address: 0x100000000, size: 0x500, arch: "arm64" }
 }
 
 /// Two SDK frames that differ per call, as they do for real, inside three of the program's.
@@ -105,11 +105,46 @@ test "a Mach-O names its debug symbols" {
     commands.push_u32_le(24)
     for b in 0..16 { commands.push((b * 17).to_u8()) }
     assert read_mach_o(header, commands, 0x2000) == .Some(BinaryImage {
-        debug_id: "00112233-4455-6677-8899-AABBCCDDEEFF", load_address: 0x2000, link_address: 0x100000000, size: 0x4000, arch: "arm64",
+        format: "macho", debug_id: "00112233-4455-6677-8899-AABBCCDDEEFF", load_address: 0x2000, link_address: 0x100000000, size: 0x4000, arch: "arm64",
     })
     assert read_mach_o(header, no_uuid, 0x2000).is_none()
     assert read_mach_o(header, commands.view_of()[..80], 0x2000).is_none()
     assert read_mach_o(header, [], 0x2000).is_none()
+}
+
+priv fn push_segment(mut out: Vec<u8>, kind: u32, address: u64, size: u64) {
+    out.push_u32_le(kind)
+    out.push_u32_le(0)
+    for value in [0u64, address, address, size, size, 8] { out.push_u64_le(value) }
+}
+
+test "an ELF names its debug symbols" {
+    let headers: Vec<u8> = []
+    push_segment(mut headers, PT_PHDR, 0x40, 0x230)
+    push_segment(mut headers, PT_LOAD, 0, 0x1bd24)
+    push_segment(mut headers, PT_LOAD, 0x2fc20, 0x890)
+    push_segment(mut headers, PT_NOTE, 0x28c, 0x44)
+    let segments = read_segments(headers)
+    assert segments.len() == 4
+    assert load_bias(segments, 0xaaaa0040) == .Some(0xaaaa0000)
+    assert loaded_range(segments) == .Some((0, 0x304b0))
+    assert load_bias([], 0xaaaa0040).is_none() && loaded_range([]).is_none()
+
+    // Another note first, then the build id that `readelf -n` shows as 754076525be43aee...
+    let build_id = b"\x75\x40\x76\x52\x5b\xe4\x3a\xee\xb0\xce\xf3\xa4\x0d\xb3\xb7\x4c\x59\x15\x4a\xec"
+    let notes: Vec<u8> = []
+    for (kind, data) in [(1u32, b"abcde".to_vec()), (3, build_id.to_vec())] {
+        notes.push_u32_le(4)
+        notes.push_u32_le(data.len().to_u32())
+        notes.push_u32_le(kind)
+        notes.append_copy(b"GNU\0")
+        notes.append_copy(data)
+        while notes.len() % 4 != 0 { notes.push(0) }
+    }
+    assert read_build_id(notes) == build_id.to_vec()
+    assert elf_debug_id(build_id) == "52764075-e45b-ee3a-b0ce-f3a40db3b74c"
+    assert read_build_id(notes.view_of()[..notes.len() - 4]).is_empty()
+    assert read_build_id([]).is_empty()
 }
 
 priv const TRAP: str = "started\nblood trap: bounds_check in crashy:crashy.payments.price_of at crashy/payments.blood:12: index 9 out of bounds for len 2\nbacktrace:\n  #0 crashy_crashy.work_36f0 (0x104eafbe0)\n  #1 main (0x104e9aa48)\n  #2 0x19799cf8c\n"
@@ -217,8 +252,10 @@ priv fn trace_twice() -> Vec<u64> needs { StackTrace } {
 }
 
 test "the running program has a stack and an image" {
-    provide { StackTrace.Live, Dyld } {
-        if std.os.target() is .MacOs {
+    provide { StackTrace.Live, Dyld, Glibc } {
+        // A Linux test binary has no unwind tables and no build id.
+        if std.os.target() is .Linux { assert !StackTrace.addresses().is_empty() }
+        else if std.os.target() is .MacOs {
             assert !trace_twice().is_empty()
             let image = StackTrace.image() ?? test_image()
             assert image.load_address != 0x1000 && image.size > 0

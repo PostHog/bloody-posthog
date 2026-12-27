@@ -5,7 +5,7 @@ pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, 
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
 /// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
-pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.Live, Dyld, Environment }
+pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.Live, Dyld, Glibc, Environment }
 
 priv struct State {
     queue: std.VecDeque<Queued>,

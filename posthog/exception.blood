@@ -133,7 +133,7 @@ priv fn frames_value(x: Exception, image: BinaryImage) -> std.json.Value {
 
 priv fn image_value(image: BinaryImage) -> std.json.Value {
     let out = std.json.object()
-    out.push("type", text_value("macho"))
+    out.push("type", text_value(image.format))
     out.push("debug_id", text_value(image.debug_id))
     out.push("image_addr", text_value(address_text(image.load_address)))
     out.push("image_vmaddr", text_value(address_text(image.link_address)))
