@@ -281,6 +281,173 @@ test "a cancelled send keeps its events in order for the next flush" {
     }
 }
 
+priv fn slow_down(seconds: str) -> http.StubReply { reply_with(429, "Retry-After", seconds, "") }
+
+/// Every event a loss names, in order.
+priv fn lost_names() -> str needs { Recorded } {
+    let out: Vec<str> = []
+    for loss in Recorded.losses() {
+        for part in loss.split(" ")[2].split(",") { out.push(part.split(":")[0].clone()) }
+    }
+    std.text.join(out, ",")
+}
+
+test "an outage costs one batch and keeps the rest queued" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([slow_down("30") for _ in 0..40]) } {
+        let c = Client.new("phc_test", Config { flush_at: 2_000, ..config() })
+        for i in 0..1_000 { let _ = c.capture(named("$i")) }
+        c.flush()
+        assert http.ClientStubCtrl.request_count() == 4
+        assert std.sys.Clock.Test.reading() == 90_000_000_000
+        assert c.pending() == 900
+        assert Recorded.losses().len() == 1
+        assert lost_names() == names(0)
+        c.shutdown()
+    }
+}
+
+test "a stopped flush keeps the order and the queue limit" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+        let c = Client.new("phc_test", Config { max_batch_size: 2, max_queue_size: 5, request_capture_max_retries: 0, ..config() })
+        for name in ["A", "B", "C", "D", "E"] { let _ = c.capture(named(name)) }
+        c.flush()
+        assert Recorded.losses() == ["Exhausted 503 A:http_503,B:http_503"]
+        for name in ["F", "G"] { assert c.capture(named(name)).is_some() }
+        assert c.capture(named("H")).is_none()
+        assert c.pending() == 5
+        c.shutdown()
+        assert names(1) == "C,D"
+        assert names(2) == "E,F"
+        assert names(3) == "G"
+        assert Recorded.losses().len() == 1
+    }
+}
+
+test "a refused batch or an unfinished verdict does not stop the flush" {
+    let again = ok("{\"results\":{\"$U0\":{\"result\":\"retry\"}}}")
+    for (first, loss) in [(reply(400, ""), "Failed 400 A:http_400"), (again, "Exhausted 200 A:retry")] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([first.clone()]) } {
+            let c = Client.new("phc_test", Config { max_batch_size: 1, request_capture_max_retries: 0, ..config() })
+            let _ = c.capture(named("A").with_uuid(U0))
+            let _ = c.capture(named("B"))
+            c.flush()
+            assert names(1) == "B"
+            assert c.pending() == 0
+            assert Recorded.losses() == [loss.clone()]
+            c.shutdown()
+        }
+    }
+}
+
+test "captures stay off the network until the cooldown ends" {
+    let down = http.StubReply.Err { kind: .Connect { detail: "refused" } }
+    for (failure, cooldown_ms) in [(down, 30_000i64), (slow_down("5"), 5_000), (slow_down("3600"), 30_000)] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([failure.clone()]) } {
+            let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 0, ..config() })
+            for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+            std.sys.Clock.Test.advance(std.time.millis(cooldown_ms - 1))
+            let _ = c.capture(named("D"))
+            assert http.ClientStubCtrl.request_count() == 1
+            let _ = c.evaluate_flags(FlagContext.new("user-1"))
+            assert http.ClientStubCtrl.request_count() == 2
+            assert http.ClientStubCtrl.requests()[1].url.ends_with(FLAGS_PATH)
+            assert c.pending() == 3
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let _ = c.capture(named("E"))
+            assert c.pending() == 0
+            assert "${names(2)},${names(3)},${names(4)},${names(5)}" == "B,C,D,E"
+            assert lost_names() == "A"
+            c.shutdown()
+        }
+    }
+}
+
+test "an explicit flush ignores the cooldown and ends it" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+        let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 0, ..config() })
+        for name in ["A", "B"] { let _ = c.capture(named(name)) }
+        assert c.pending() == 1
+        c.flush()
+        assert names(1) == "B"
+        for name in ["C", "D"] { let _ = c.capture(named(name)) }
+        assert c.pending() == 0
+        c.shutdown()
+    }
+}
+
+/// Every request takes `ms`, or its own timeout when that is shorter.
+priv layer Slow(ms: u64): http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let late = ms > req.timeout.total_ms
+        std.sys.Clock.sleep(std.time.millis(std.num.min(ms, req.timeout.total_ms).to_i64()))
+        http.ClientStubCtrl.set_default_reply(.Some(if late { .Err { kind: .Timeout { phase: .Header } } } else { ok("{\"results\":{}}") }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "shutdown bounds its waits and reports every event once" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([slow_down("20") for _ in 0..40]) } {
+        let c = Client.new("phc_test", Config { flush_at: 2_000, ..config() })
+        let all: Vec<str> = []
+        for i in 0..1_000 { let _ = c.capture(named("$i")); all.push("$i") }
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.requests()[1].timeout.total_ms == 10_000
+        assert std.sys.Clock.Test.reading() == 20_000_000_000
+        assert lost_names() == std.text.join(all, ",")
+        let losses = Recorded.losses()
+        assert losses.len() == 2
+        assert losses[0].starts_with("Exhausted 429 0:shutdown_timeout,")
+        assert losses[1].starts_with("Local 0 100:shutdown_timeout,")
+    }
+}
+
+test "shutdown bounds the requests it makes" {
+    provide { Fakes, http.Client.Stub(.empty()), Slow(60_000) } {
+        let c = Client.new("phc_test", Config { max_batch_size: 1, ..config() })
+        for name in ["A", "B"] { let _ = c.capture(named(name)) }
+        c.shutdown()
+        assert std.sys.Clock.Test.reading() / 1_000_000 == 30_000
+        assert Recorded.losses() == ["Exhausted 0 A:shutdown_timeout", "Local 0 B:shutdown_timeout"]
+    }
+    // A server that answers slowly still gets what fits.
+    provide { Fakes, http.Client.Stub(.empty()), Slow(400) } {
+        let c = Client.new("phc_test", Config { max_batch_size: 1, shutdown_timeout_ms: 800, ..config() })
+        for name in ["A", "B", "C", "D"] { let _ = c.capture(named(name)) }
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert Recorded.losses() == ["Local 0 C:shutdown_timeout,D:shutdown_timeout"]
+    }
+}
+
+test "shutdown reports what an outage or a cancellation leaves" {
+    for (failure, losses) in [
+        (http.StubReply.Err { kind: .Dns { host: "h", detail: "x" } }, "Exhausted 0 A:dns_failed; Local 0 B:shutdown_outage"),
+        (.Err { kind: .Cancelled }, "Local 0 A:shutdown_cancelled,B:shutdown_cancelled"),
+    ] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([failure.clone()]) } {
+            let c = Client.new("phc_test", Config { max_batch_size: 1, request_capture_max_retries: 0, ..config() })
+            for name in ["A", "B"] { let _ = c.capture(named(name)) }
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == 1
+            assert std.text.join(Recorded.losses(), "; ") == losses
+        }
+    }
+}
+
+test "a shutdown timeout can be zero or endless" {
+    for (timeout_ms, requests, losses) in [(0u64, 0u64, 1u64), (std.u64.MAX, 1, 0)] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+            let c = Client.new("phc_test", Config { shutdown_timeout_ms: timeout_ms, ..config() })
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert http.ClientStubCtrl.request_count() == requests
+            assert Recorded.losses().len() == losses
+        }
+    }
+}
+
 test "only retry verdicts are resent, and drops are reported" {
     let first = "{\"results\":{\"$U0\":{\"result\":\"ok\"},\"$U1\":{\"result\":\"drop\",\"details\":\"event_name_too_long\",\"size\":3},\"$U2\":{\"result\":\"retry\",\"details\":\"not_persisted\"}}}"
     provide { Fakes, http.Client.Stub(.empty()), Script([ok(first)]) } {
@@ -675,6 +842,7 @@ test "retries can be turned off and are capped at ten" {
         provide { Fakes, http.Client.Stub(.empty()), Script([down.clone() for _ in 0..20]) } {
             let c = Client.new("phc_test", Config { request_capture_max_retries: retries, ..config() })
             let _ = c.capture(named("A"))
+            c.flush()
             c.shutdown()
             assert http.ClientStubCtrl.request_count() == attempts
             assert Recorded.losses() == ["Exhausted 0 A:timeout"]
@@ -764,6 +932,45 @@ test "reaching flush_at wakes the background flush before its interval" {
         c.shutdown()
         assert left == 0
         assert names(0) == "A,B"
+    }
+}
+
+test "a background flush in an outage waits out the cooldown" {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([reply(503, "")]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 10, max_batch_size: 1, request_capture_max_retries: 0, shutdown_timeout_ms: std.u64.MAX, ..config() })
+        let requests = c.with_background_flush() {
+            let _ = c.capture(named("A"))
+            let waited: u64 = 0
+            while c.pending() > 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
+            for name in ["B", "C", "D"] { let _ = c.capture(named(name)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            http.ClientStubCtrl.request_count()
+        }
+        assert requests == 1
+        assert c.pending() == 3
+        c.shutdown()
+        assert "${names(1)},${names(2)},${names(3)}" == "B,C,D"
+        assert Recorded.losses() == ["Exhausted 503 A:http_503"]
+    }
+}
+
+test "the last background flush gives up a retry in progress" {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([slow_down("30")]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 60_000, shutdown_timeout_ms: 100, ..config() })
+        let timer = std.time.Timer.start()
+        c.with_background_flush() {
+            for name in ["A", "B"] { let _ = c.capture(named(name)) }
+            let waited: u64 = 0
+            while http.ClientStubCtrl.request_count() == 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
+            // Wakes the flush again while it waits to retry.
+            for name in ["C", "D"] { let _ = c.capture(named(name)) }
+        }
+        assert timer.elapsed_ms() < 5_000
+        assert c.pending() == 4
+        assert Recorded.losses().is_empty()
+        c.shutdown()
+        assert names(1) == "A,B,C,D"
+        assert Recorded.losses().is_empty()
     }
 }
 

@@ -6,11 +6,29 @@ priv const BATCH_BYTES_TARGET: u64 = 5 * 1024 * 1024
 priv const BACKOFF_BASE_MS: u64 = 100
 priv const BACKOFF_CEILING_MS: u64 = 30_000
 priv const MAX_REDIRECTS: u64 = 5
+/// How soon a wait notices that its task was cancelled.
+priv const CANCEL_POLL_MS: u64 = 100
+
+/// When `Client.shutdown` gives up. A `timeout_ms` of `std.u64.MAX` never does.
+@derive(Copy)
+priv struct Deadline { timer: std.time.Timer, timeout_ms: u64 }
+
+priv fn deadline_in(timeout_ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { timer: std.time.Timer.start(), timeout_ms }
+}
+
+priv fn left_ms(d: Deadline) -> u64 needs { std.sys.Clock } {
+    let elapsed = d.timer.elapsed_ms()
+    std.num.max(d.timeout_ms, elapsed) - elapsed
+}
 
 priv enum Delivery {
     Done,
     /// The surrounding task was cancelled: these events were not delivered.
     Cancelled { events: Vec<Queued> },
+    /// The batch was lost because its requests kept failing, so the next batch would be too.
+    /// `reason` is what a shutdown reports for the events it leaves.
+    Outage { reason: str, cooldown_ms: u64 },
 }
 
 priv enum Reply {
@@ -80,7 +98,12 @@ priv fn request_failure(kind: http.RequestError) -> Reply {
     }
 }
 
-priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64) -> Reply needs { Services } {
+priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
+    let left = left_ms(deadline)
+    // The HTTP client takes a timeout of 0 for none.
+    if left == 0 { return .Unreachable { reason: "timeout", retryable: true } }
+    let configured = c.config.request_capture_timeout_ms
+    let timeout = if configured == 0 && deadline.timeout_ms != std.u64.MAX { left } else { std.num.min(configured, left) }
     let sdk = "$LIB_NAME/$LIB_VERSION"
     try {
         let request = http.ClientRequest.post(url)
@@ -92,12 +115,7 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
             .with_header("PostHog-Attempt", "$attempt")?
             .with_header("PostHog-Request-Timestamp", wire_time(std.sys.Clock.wall()))?
             .with_bytes_body(body.to_vec())
-            .with_timeout(http.ClientTimeout {
-                connect_ms: c.config.request_capture_timeout_ms,
-                headers_ms: c.config.request_capture_timeout_ms,
-                total_ms: c.config.request_capture_timeout_ms,
-                idle_ms: c.config.request_capture_timeout_ms,
-            })
+            .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
         if c.config.compression is .Gzip { request = request.with_header("Content-Encoding", "gzip")? }
         .Response { response: http.Client.execute(request)? }
     } catch {
@@ -119,10 +137,10 @@ priv fn redirect_target(url: str, response: http.ClientResponse) -> Option<str> 
     } catch { std.Malformed { .. } => .None }
 }
 
-priv fn send(c: Client, body: [u8], request_id: str, attempt: u64) -> Reply needs { Services } {
+priv fn send(c: Client, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
     let url = "${c.host}$CAPTURE_PATH"
     for hop in 0..=MAX_REDIRECTS {
-        let reply = send_once(c, url, body, request_id, attempt)
+        let reply = send_once(c, url, body, request_id, attempt, deadline)
         let next: Option<str> = if reply is .Response { response } { redirect_target(url, response) } else { .None }
         let .Some(target) = next else { return reply }
         if hop == MAX_REDIRECTS { return .Unreachable { reason: "too_many_redirects", retryable: false } }
@@ -189,9 +207,20 @@ priv fn backoff_ms(attempt: u64, jitter_permille: u64, retry_after_secs: Option<
     std.num.max(jittered, floor)
 }
 
-/// Sends one batch until every event has a final outcome. Losses are added to `losses`, not
-/// reported, because the caller still holds the send permit.
-priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> Delivery needs { Services } {
+/// Waits, and returns whether the task was cancelled. `Clock.sleep` does not end for that.
+priv fn pause(ms: u64) -> bool needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !std.tasks.scope_cancelled() {
+        let slice = std.num.min(left, CANCEL_POLL_MS)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left = left - slice
+    }
+    std.tasks.scope_cancelled()
+}
+
+/// Sends one batch until every event has a final outcome or `deadline` passes. Losses are added
+/// to `losses`, not reported, because the caller still holds the send permit.
+priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>) -> Delivery needs { Services } {
     let pending = move batch
     let created_at = wire_time(std.sys.Clock.wall())
     let request_id = new_uuid()
@@ -202,7 +231,8 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> De
         let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
         let retry_after: Option<u64> = .None
         let status: Option<u16> = .None
-        match send(c, body, request_id, attempt) {
+        let answered = false
+        match send(c, body, request_id, attempt, deadline) {
             .Cancelled => return .Cancelled { events: pending },
             .Unreachable { reason, retryable } => {
                 if !retryable {
@@ -215,6 +245,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> De
                 status = .Some(response.status)
                 retry_after = response.retry_after_secs()
                 if response.status >= 200 && response.status < 300 {
+                    answered = true
                     let .Some(verdicts) = read_verdicts(response.body) else {
                         losses.push(whole_batch(.Failed, status, pending, "unreadable_response"))
                         return .Done
@@ -233,16 +264,24 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> De
             },
         }
         if pending.is_empty() { return .Done }
-        if attempt == attempts {
+        let jitter: u64 = 750 + (std.rand.below(501) ?? 250)
+        let last = attempt == attempts
+        let wait = if last { 0 } else { backoff_ms(attempt, jitter, retry_after) }
+        let late = left_ms(deadline) <= wait
+        if last || late {
+            if late { reasons = ["shutdown_timeout" for _ in pending] }
             losses.push(Loss {
                 kind: .Exhausted,
                 status,
                 events: [lost_event(pending[i], reasons[i]) for i in 0..pending.len()],
             })
-            return .Done
+            if answered { return .Done }
+            return .Outage {
+                reason: if late { "shutdown_timeout" } else { "shutdown_outage" },
+                cooldown_ms: backoff_ms(attempt, jitter, .Some(retry_after ?? BACKOFF_CEILING_MS / 1000)),
+            }
         }
-        let jitter: u64 = 750 + (std.rand.below(501) ?? 250)
-        std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt, jitter, retry_after).to_i64()))
+        if pause(wait) { return .Cancelled { events: pending } }
         continue(attempt + 1)
     }
 }

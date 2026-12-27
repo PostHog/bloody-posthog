@@ -48,16 +48,20 @@ pub fn main() {
 ```
 
 - `capture` queues the event and returns its uuid, or `None` when it was not accepted. It never fails.
-- `flush` sends the queue and waits for the result. `shutdown` does the same and releases the client. The compiler refuses a program that can skip `shutdown`.
+- `flush` sends the queue and waits for the result. `shutdown` does the same within `shutdown_timeout_ms` and releases the client. The compiler refuses a program that can skip `shutdown`.
 - Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
 
-The capture that fills the queue to `flush_at` sends it before returning. During an outage that takes until the retries run out, up to a minute with the default settings. To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
+The capture that fills the queue to `flush_at` sends it before returning. During an outage that takes until the retries of one batch run out: about a minute with the default settings when requests time out, and up to two and a half when PostHog also asks for long waits with `Retry-After`. The flush then stops. That batch is lost, and the other events stay queued. Captures do not try again for 30 seconds, or for the time in `Retry-After` if that is shorter. `flush` always tries.
+
+To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
 
 ```blood
 client.with_background_flush() {
     run_server(client)
 }
 ```
+
+It ends with a last flush, unless an outage stopped one just before, and cancels it after `shutdown_timeout_ms`. Events that were not sent stay queued for `shutdown`.
 
 ### Events
 
@@ -101,6 +105,7 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `max_queue_size` | 10000 | new events are dropped beyond it |
 | `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | |
+| `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
 | `compression` | `.Gzip` | or `.None`, for events only |
@@ -256,7 +261,7 @@ The hook sees the event with the defaults and the SDK's properties filled in, an
 
 ### Lost events and failed flag requests
 
-The SDK writes one line to stderr when events are lost, without event content, and one when a flags request fails. To handle these in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. A failed flags request loses no events: its flags read as missing, and the reads say why in `$feature_flag_error`.
+The SDK writes one line to stderr when events are lost, without event content, and one when a flags request fails. To handle these in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`. Events that `shutdown` could not send have the reason `shutdown_timeout`, `shutdown_outage` when it stopped because PostHog could not be reached, or `shutdown_cancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. A failed flags request loses no events: its flags read as missing, and the reads say why in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 
