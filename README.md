@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.1", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -109,6 +109,8 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `disabled` | `false` | for tests |
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
+
+PostHog can limit a flag to servers or to clients. The SDK asks for server flags, or for client flags in a browser. Set `POSTHOG_RUNTIME=client` for a program that runs on a person's own device, such as a desktop app.
 
 ### Feature flags
 
@@ -267,7 +269,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.1", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -295,6 +297,8 @@ blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.w
 ```
 
 Then load it with one of the two files in [`web`](web), copied next to the result:
+
+Take the files from the same version as the package.
 
 | File | Runs in | Needs |
 | --- | --- | --- |
@@ -356,7 +360,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.5.0 && git push origin v0.5.0`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.5.1 && git push origin v0.5.1`. The tag is the release.
 
 ## License
 

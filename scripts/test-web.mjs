@@ -162,6 +162,9 @@ check("events are gzipped and keep their text", attempts[0]?.headers["content-en
 check("requests carry the token and SDK version", attempts[0]?.headers.authorization === "Bearer phc_test"
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
+const browser = host === "worker" || host === "page";
+check("PostHog learns whether this is a browser", sentTo("/flags-up/flags/?v=4")[0]?.body.evaluation_runtime === (browser ? "client" : "server")
+  && attempts[0]?.body.batch[0].properties.$is_server === !browser);
 check("flag reads are reported", events(`/flags-up${CAPTURE}`).join() === "$feature_flag_called,$feature_flag_called,$feature_flag_called");
 
 for (const [name, result] of Object.entries(results)) console.log(`${result === "ok" ? "✓" : "✗"} ${name}${result === "ok" ? "" : `: ${result}`}`);

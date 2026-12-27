@@ -5,6 +5,9 @@ export const FAILED = -1;
 export const FAILED_TIMEOUT = -2;
 export const FAILED_URL = -3;
 
+// Browsers have XMLHttpRequest in pages and workers. Node, Bun, Deno and Cloudflare do not.
+export const inBrowser = typeof XMLHttpRequest !== "undefined";
+
 /** Reads the module's memory, which may grow between calls and then detaches older views. */
 export function access(memory) {
   const view = (pointer, length) => new Uint8Array(memory().buffer, pointer >>> 0, length >>> 0);
@@ -38,6 +41,7 @@ export function sharedImports(memory, response) {
       }
     },
     posthog_web_warn: (pointer, length) => console.warn(text(pointer, length)),
+    posthog_web_in_browser: () => Number(inBrowser),
     posthog_web_response_headers_len: () => response.headers.length,
     posthog_web_response_headers: (pointer, length) => view(pointer, length).set(response.headers),
     posthog_web_response_body_len: () => response.body.length,
@@ -50,7 +54,7 @@ export function sharedImports(memory, response) {
  * @param {() => WebAssembly.Memory} memory returns the module's exported memory
  */
 export function posthogImports(memory) {
-  if (typeof WorkerGlobalScope === "undefined" || typeof XMLHttpRequest === "undefined") {
+  if (typeof WorkerGlobalScope === "undefined" || !inBrowser) {
     throw new Error("posthog.js has to run in a browser's Web Worker; use posthog-async.js elsewhere");
   }
 

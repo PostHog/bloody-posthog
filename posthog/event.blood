@@ -215,7 +215,7 @@ priv fn canonical_uuid(raw: str) -> Option<str> {
 }
 
 /// Fills in everything the event leaves unset: the client's defaults, then the SDK's own values.
-priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bool, release_id: Option<str>) -> Event
+priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bool, release_id: Option<str>, on_server: bool) -> Event
     needs { std.sys.Clock, std.sys.Random } {
     let personless = blank(e.distinct_id)
     if personless { e.distinct_id = new_uuid() }
@@ -238,7 +238,7 @@ priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bo
     fill_defaults(mut e, defaults)
     for flag in std.mem.take(mut e.flags) { fill_entry(mut e.properties, flag.key, flag.value.clone()) }
 
-    fill_entry(mut e.properties, "$$is_server", bool_value(true))
+    fill_entry(mut e.properties, "$$is_server", bool_value(on_server))
     if disable_geoip { fill_entry(mut e.properties, "$$geoip_disable", bool_value(true)) }
     if release_id is .Some(id) { fill_entry(mut e.properties, "$$release_id", text_value(id)) }
     if personless && !is_set(e.options, PERSON_OPTION) && !is_set(e.properties, LEGACY_PERSON_PROPERTY) {
