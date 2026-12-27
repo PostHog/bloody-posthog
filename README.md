@@ -247,7 +247,7 @@ POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-su
 - Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
 - The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
 - Reports have no stack trace, only the file and line of a trap. They carry the program's file name as `program`, and not its arguments or environment.
-- A program that calls `supervise` itself reports its own crashes, so each is reported once.
+- A program that calls `supervise` itself, or is another `posthog-supervise`, reports the crash instead, so it is reported once.
 
 ### Readable stack traces
 

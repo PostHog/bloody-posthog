@@ -30,3 +30,36 @@ test "the program's own status is returned, with or without a token" {
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+/// Runs a shell script whose status and last words are those of a trap. Returns how many reports it led to.
+priv fn reports_of(script: str) -> u64 needs { posthog.Services, posthog.SupervisorServices, std.sys.Env.TestControl, http.ClientStubCtrl } {
+    std.sys.Env.Test.set("POSTHOG_PROJECT_TOKEN", "phc_test")
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str("{\"results\":{}}") }))
+    let before = http.ClientStubCtrl.request_count()
+    assert run(["/bin/sh", "-c", "$script; echo 'blood trap: overflow in a:a.f at a.blood:3' >&2; exit 101"]) == 101
+    http.ClientStubCtrl.request_count() - before
+}
+
+test "only the program itself can take over its report" {
+    if std.os.target() is .Windows { return }
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        assert reports_of("true") == 1
+        assert reports_of("printf 'posthog-supervised 0x%x\\n' $$$$ >&2") == 0
+        // From a program that it started, with the same stderr.
+        assert reports_of("sh -c 'printf \"posthog-supervised 0x%x\\n\" $$$$ >&2'") == 1
+    }
+}
+
+test "a wrapper inside another takes over the report" {
+    if std.os.target() is .Windows { return }
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("POSTHOG_WRAPPED", "1")
+        assert reports_of("true") == 1
+        let greeting = "posthog-supervised 0x${std.text.fmt_hex_u64(std.sys.Process.pid().to_u64(), 1)}\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with(greeting)
+        // Nothing to take over: the program never ran.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["/no/such/program"]) == 127
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("posthog-supervised")
+    }
+}
