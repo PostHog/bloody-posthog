@@ -18,6 +18,7 @@ pub fn run_case(name: [u8], host: [u8]) -> bool {
             "queue" => queue(base),
             "flags" => flags(base),
             "flags down" => flags_down(base),
+            "log" => provide { std.Log.Null } { log_feedback(base) },
             _ => false,
         }
     }
@@ -99,4 +100,28 @@ fn flags_down(base: str) -> bool needs { posthog.Services, std.sys.Env } {
     let client = posthog.Client.new("phc_test", host: "$base/down")
     defer client.shutdown()
     client.evaluate_flags(posthog.FlagContext.new("user-1")).get_flag("beta", send_feature_flag_events: false).is_none()
+}
+
+layer LoudHttp: http.Client needs { http.Client, std.Log } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.Log.error("sending")
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// The program's error is sent, and what the HTTP client logs meanwhile is not.
+fn log_feedback(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Log, std.tasks.Tasks } {
+    let client = posthog.Client.new("phc_test", host: "$base/log")
+    defer client.shutdown()
+    log_loudly(client)
+    client.pending() == 0
+}
+
+fn log_loudly(client: posthog.Client) needs { posthog.Services, std.Log, std.tasks.Tasks } {
+    provide { posthog.Log(client) } {
+        provide { LoudHttp } {
+            client.with_background_flush() { std.Log.error("first") }
+        }
+    }
 }

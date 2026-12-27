@@ -23,6 +23,8 @@ pub layer Log(client: Client): std.Log needs { std.Log, Services } {
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
         if !client.enabled || level < .Info { return }
+        // Logged by the HTTP client or `Reporter`: see `call_out`.
+        if client.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
         if level == .Error {
             let one = StackTrace.addresses()
             let other = StackTrace.addresses()

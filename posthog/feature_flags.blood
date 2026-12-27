@@ -35,11 +35,11 @@ pub struct FlagRead {
 pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEvaluations from { c } needs { Services } {
     let nothing_wanted = if context.flag_keys is .Some(keys) { keys.is_empty() } else { false }
     let anonymous = blank(context.distinct_id)
-    if c.enabled && anonymous { Reporter.warn("feature flags need a distinct id; every flag reads as missing") }
+    if c.enabled && anonymous { report_warning(c, "feature flags need a distinct id; every flag reads as missing") }
     let evaluated = c.enabled && !anonymous && !nothing_wanted
     let response = if evaluated {
         for key in context.unserializable {
-            Reporter.warn("flag property `$key` cannot be written as JSON; flags are evaluated without it")
+            report_warning(c, "flag property `$key` cannot be written as JSON; flags are evaluated without it")
         }
         send_if_due(c)
         request_flags(c, flags_body(context, c.project_token, c.config.disable_geoip), context.flag_keys)
@@ -130,7 +130,7 @@ priv fn keep_records(client: Client, f: FeatureFlagEvaluations, kept: Vec<u64>) 
 pub fn FeatureFlagEvaluations.only(f: FeatureFlagEvaluations, keys: Vec<str>) -> FeatureFlagEvaluations from { f } needs { Reporter } {
     let evaluated = f.keys()
     let unknown = [k.clone() for k in keys if !evaluated.contains(k)]
-    if !unknown.is_empty() { Reporter.warn("`only` leaves out flags that were not evaluated: ${std.text.join(unknown, ", ")}") }
+    if !unknown.is_empty() { report_warning(f.client, "`only` leaves out flags that were not evaluated: ${std.text.join(unknown, ", ")}") }
     keep_records(f.client, f, [i for i in 0..f.records.len() if keys.contains(f.records[i].key)])
 }
 

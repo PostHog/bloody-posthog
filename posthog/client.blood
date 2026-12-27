@@ -12,6 +12,8 @@ priv struct State {
     in_flight: u64 = 0,
     full_warned: bool = false,
     background: bool = false,
+    /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
+    outside: Vec<u64> = [],
 }
 
 @derive(Copy)
@@ -69,26 +71,46 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
     }
 }
 
-priv fn refuse(name: str, reason: str) needs { Reporter } {
-    Reporter.lost(Loss {
-        kind: .Local,
-        status: .None,
-        events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
-    })
+/// Runs the HTTP client or `Reporter`. `Log` captures nothing that this task logs meanwhile:
+/// an error about sending would become an event to send, without end.
+@inline
+priv fn call_out<R>(c: Client, body: || -> R from { body } fails E) -> R fails E {
+    c.state.with { mut s => s.outside.push(std.tasks.job_id()) }
+    defer come_back(c)
+    body()?
+}
+
+priv fn come_back(c: Client) {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        if s.outside.find_index({ id => id == job }) is .Some(i) { let _ = s.outside.try_remove(i) }
+    }
+}
+
+priv fn report_warning(c: Client, message: str) needs { Reporter } { call_out(c) { Reporter.warn(message) } }
+
+priv fn refuse(c: Client, name: str, reason: str) needs { Reporter } {
+    call_out(c) {
+        Reporter.lost(Loss {
+            kind: .Local,
+            status: .None,
+            events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
+        })
+    }
 }
 
 /// Reports an event that cannot be sent.
-priv fn is_refused(event: Event) -> bool needs { Reporter } {
+priv fn is_refused(c: Client, event: Event) -> bool needs { Reporter } {
     if event.name.is_empty() {
-        refuse("", "missing_event_name")
+        refuse(c, "", "missing_event_name")
         return true
     }
     if !event.invalid.is_empty() {
-        refuse(event.name, event.invalid)
+        refuse(c, event.name, event.invalid)
         return true
     }
     if event.unserializable {
-        refuse(event.name, "unserializable_property")
+        refuse(c, event.name, "unserializable_property")
         return true
     }
     false
@@ -129,23 +151,23 @@ priv fn wake_background(c: Client) -> bool {
 /// Queues `event`, trimmed to `shape` before `BeforeSend` sees it.
 priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { Services } {
     if !c.enabled { return .Refused }
-    if is_refused(event) { return .Refused }
+    if is_refused(c, event) { return .Refused }
     let uuid = new_uuid()
     if event.uuid is .Some(raw) {
         if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
-        else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
+        else { report_warning(c, "an event's uuid is not a valid UUID; sending it with a generated one") }
     }
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id)
     attach_steps(c, mut assembled)
     trim(mut assembled, shape)
     let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
-    if is_refused(final) { return .Refused }
+    if is_refused(c, final) { return .Refused }
     if blank(final.distinct_id) {
-        refuse(final.name, "missing_distinct_id")
+        refuse(c, final.name, "missing_distinct_id")
         return .Refused
     }
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
-    let queued = to_wire(move final, uuid)
+    let queued = call_out(c) { to_wire(move final, uuid) }
     let (accepted, warn) = c.state.with { mut s =>
         if s.queue.len() + s.in_flight >= c.config.max_queue_size {
             let first = !s.full_warned
@@ -157,7 +179,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
             (true, false)
         }
     }
-    if warn { Reporter.warn("the event queue is full; dropping new events") }
+    if warn { report_warning(c, "the event queue is full; dropping new events") }
     if !accepted { return .Refused }
     .Queued { uuid }
 }
@@ -172,7 +194,7 @@ pub fn Client.pending(c: Client) -> u64 {
 pub fn Client.flush(c: Client) needs { Services } {
     let losses: Vec<Loss> = []
     c.sending.with_permit(1) { drain(c, mut losses) }
-    for loss in losses { Reporter.lost(loss) }
+    call_out(c) { for loss in losses { Reporter.lost(loss) } }
 }
 
 priv fn drain(c: Client, mut losses: Vec<Loss>) needs { Services } {

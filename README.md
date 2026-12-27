@@ -197,7 +197,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `log.Stderr` is from Blood's own `log` package. Without a log of your own, `std.Log.Null` is enough.
 
-The fields of an error become properties of its event, and its target becomes `log_target`. Fields whose name starts with `$` are left out. Keep the message constant and put what varies in fields, so that PostHog groups the errors. Logging never waits for the network: the event goes out with the next `capture` or `flush`, or from `with_background_flush`.
+The fields of an error become properties of its event, and its target becomes `log_target`. Fields whose name starts with `$` are left out. Keep the message constant and put what varies in fields, so that PostHog groups the errors. What your own `Reporter` or HTTP client logs while the SDK runs it is not captured, unless it logs from a task it started. Logging never waits for the network: the event goes out with the next `capture` or `flush`, or from `with_background_flush`.
 
 **Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided in `main` around `run_app`:
 

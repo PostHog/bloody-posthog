@@ -150,24 +150,102 @@ priv layer LoudHttp: http.Client needs { http.Client, std.Log } {
     ..
 }
 
-priv fn log_from_inside(client: Client) needs { std.Log, Services } {
+/// Logs an error of the program, then makes the SDK send and report in every way.
+priv fn use_loudly(client: Client) needs { std.Log, Services } {
     provide { Log(client) } {
         provide { LoudReporter, LoudHttp } {
             std.Log.error("first")
             client.flush()
-            let _ = client.capture(Event.new("user-1", ""))
+            let _ = client.capture(named("A"))
+            let _ = client.capture(named(""))
+            let _ = client.capture(named("B").with_uuid("nope").with("$$session_id", 7u64))
+            let flags = client.evaluate_flags(FlagContext.new("user-1"))
+            let _ = flags.only(["missing"])
+            let _ = client.evaluate_flags(FlagContext.new(""))
         }
     }
 }
 
-test "the SDK's own parts can log without recursion or deadlock" {
-    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([reply(401, "")]) } {
+test "what the SDK's own parts log is passed on and not captured" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([reply(401, ""), ok("{\"results\":{}}"), ok("{\"results\":{}}"), reply(500, "")]) } {
         let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
-        log_from_inside(c)
-        assert http.ClientStubCtrl.request_count() == 1
-        // "sending", "events lost" and "sdk", or the refused event.
-        assert c.pending() == 3
+        use_loudly(c)
+        assert c.pending() == 0
+        assert http.ClientStubCtrl.request_count() == 4
+        assert names(0) == "$$exception" && names(1) == "A" && names(2) == "B"
+        let lines = Logged.lines()
+        assert lines.filter({ l => l == "error  sending 0" }).len() == 4
+        assert lines.filter({ l => l == "error  events lost 0" }).len() == 2
+        assert lines.filter({ l => l.starts_with("error  sdk: ") }).len() == 5
+        // The program's own errors still count.
+        log_checkout(c)
+        assert c.pending() == 1
         c.shutdown()
+    }
+}
+
+/// Logs one error with a background flush running, and leaves it time to feed itself.
+priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Log(client) } {
+        provide { LoudReporter, LoudHttp } {
+            client.with_background_flush() {
+                std.Log.error("first")
+                std.sys.Clock.sleep(std.time.millis(200))
+            }
+        }
+    }
+}
+
+test "a background flush goes idle although its reporter and HTTP client log errors" {
+    let refusals = [reply(401, "") for _ in 0..100u64]
+    provide { Recording, BeforeSend.None, StackTrace.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_at: 1, flush_interval_ms: 20, ..config() })
+        log_in_background(c)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.pending() == 0
+        c.shutdown()
+    }
+}
+
+/// Holds a request until another task has logged.
+priv layer SlowHttp(sending: std.sync.Channel<bool>, logged: std.sync.Channel<bool>): http.Client needs { http.Client, std.Log } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.Log.error("sending")
+        let _ = sending.send(true)
+        let _ = logged.recv_timeout(5_000_000_000)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged: std.sync.Channel<bool>) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Log(client) } {
+        provide { SlowHttp(sending, logged) } {
+            scope {
+                let sender = fork { client.flush() }
+                let _ = sending.recv_timeout(5_000_000_000)
+                std.Log.error("elsewhere")
+                let _ = logged.send(true)
+                std.tasks.Task.join_ok(move sender)
+            }
+        }
+    }
+}
+
+test "an error that another task logs during a send is captured" {
+    provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(named("A"))
+        let sending = std.sync.Channel.new<bool>(1)
+        let logged = std.sync.Channel.new<bool>(1)
+        log_during_send(c, sending, logged)
+        std.sync.Channel.release(move sending)
+        std.sync.Channel.release(move logged)
+        assert names(0) == "A"
+        assert Logged.lines() == ["error  sending 0", "error  elsewhere 0"]
+        assert c.pending() == 1
+        c.shutdown()
+        assert at(1, "batch/0/properties/$$exception_list/0/value") == "\"elsewhere\""
     }
 }
 
