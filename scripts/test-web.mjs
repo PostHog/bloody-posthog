@@ -163,6 +163,9 @@ check("requests carry the token and SDK version", attempts[0]?.headers.authoriza
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
 check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One Two");
+const browser = host === "worker" || host === "page";
+check("PostHog learns whether this is a browser", sentTo("/flags-up/flags/?v=4")[0]?.body.evaluation_runtime === (browser ? "client" : "server")
+  && attempts[0]?.body.batch[0].properties.$is_server === !browser);
 check("flag reads are reported", events(`/flags-up${CAPTURE}`).join() === "$feature_flag_called,$feature_flag_called,$feature_flag_called");
 
 for (const [name, result] of Object.entries(results)) console.log(`${result === "ok" ? "✓" : "✗"} ${name}${result === "ok" ? "" : `: ${result}`}`);

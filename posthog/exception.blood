@@ -13,9 +13,22 @@ priv struct Exception {
     handled: bool = true,
     /// The stack is where the error was captured, not where it began.
     synthetic: bool = false,
-    /// Return addresses in the program's own binary, innermost first.
-    frames: Vec<u64> = [],
+    /// Innermost first.
+    frames: Vec<StackFrame> = [],
     image: Option<BinaryImage> = .None,
+}
+
+@derive(Eq, Show)
+priv struct StackFrame {
+    /// The return address in the program's own binary, or 0 when that is not known.
+    address: u64,
+    /// The names and the line are what the program knows itself. Debug symbols win over them.
+    function: str = "",
+    filename: str = "",
+    line: u64 = 0,
+    /// Inlined into the frame after it, which has the same address.
+    inline: bool = false,
+    in_app: bool = true,
 }
 
 /// Properties only the SDK sets on an exception.
@@ -60,7 +73,7 @@ pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event {
 
 priv fn exception_event(text: str, addresses: Vec<u64>) -> Event needs { StackTrace } {
     let image = StackTrace.image()
-    let frames = own_frames(addresses, image)
+    let frames = own_frames([StackFrame { address: a } for a in addresses], image)
     from_exception(Exception { kind: error_type(text), value: text.clone(), synthetic: !frames.is_empty(), frames, image })
 }
 
@@ -70,10 +83,14 @@ priv fn from_exception(move x: Exception) -> Event {
     e
 }
 
-/// The frames that debug symbols can name: those in the program's own binary.
-priv fn own_frames(addresses: Vec<u64>, image: Option<BinaryImage>) -> Vec<u64> {
-    let .Some(i) = image else { return [] }
-    [a for a in addresses if a > i.load_address && a - i.load_address <= i.size]
+/// The frames that debug symbols can name: those in the program's own binary. Without any, the
+/// frames that have a name already.
+priv fn own_frames(frames: Vec<StackFrame>, image: Option<BinaryImage>) -> Vec<StackFrame> {
+    if image is .Some(i) {
+        let own = [f.clone() for f in frames if f.address > i.load_address && f.address - i.load_address <= i.size]
+        if !own.is_empty() { return own }
+    }
+    [StackFrame { address: 0, inline: false, ..f.clone() } for f in frames if !f.function.is_empty()]
 }
 
 /// The name a derived `Show` starts with: `PayError.Declined` in `PayError.Declined { code: 7 }`.
@@ -113,16 +130,23 @@ priv fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
 }
 
 /// PostHog lists frames from the entry point inwards.
-priv fn frames_value(x: Exception, image: BinaryImage) -> std.json.Value {
+priv fn frames_value(x: Exception) -> std.json.Value {
     let frames: Vec<std.json.Value> = []
     for i in 0..x.frames.len() {
+        let f = x.frames[x.frames.len() - 1 - i].clone()
         let frame = std.json.object()
         frame.push("platform", text_value("native"))
         frame.push("lang", text_value("blood"))
-        frame.push("instruction_addr", text_value(address_text(x.frames[x.frames.len() - 1 - i])))
-        frame.push("image_addr", text_value(address_text(image.load_address)))
-        frame.push("in_app", bool_value(true))
-        frame.push("client_resolved", bool_value(false))
+        if f.address != 0 {
+            frame.push("instruction_addr", text_value(address_text(f.address)))
+            if x.image is .Some(image) { frame.push("image_addr", text_value(address_text(image.load_address))) }
+        }
+        if !f.function.is_empty() { frame.push("function", text_value(f.function)) }
+        if !f.filename.is_empty() { frame.push("filename", text_value(f.filename)) }
+        if f.line != 0 { frame.push("lineno", int_value(f.line.to_i64())) }
+        frame.push("in_app", bool_value(f.in_app))
+        frame.push("client_resolved", bool_value(!f.function.is_empty()))
+        if f.inline { frame.push("inline", bool_value(true)) }
         frames.push(frame.finish())
     }
     let stack = std.json.object()
@@ -154,9 +178,10 @@ priv fn put_exception(mut properties: Vec<Entry>, x: Exception, fingerprint: str
     entry.push("type", text_value(x.kind))
     entry.push("value", text_value(x.value))
     entry.push("mechanism", mechanism.finish())
-    if x.image is .Some(image) {
-        if !x.frames.is_empty() {
-            entry.push("stacktrace", frames_value(x, image))
+    if !x.frames.is_empty() {
+        entry.push("stacktrace", frames_value(x))
+        // Either all frames have an address or none has.
+        if x.image is .Some(image) && x.frames[0].address != 0 {
             put_entry(mut properties, "$$debug_images", list_value([image_value(image)]))
         }
     }

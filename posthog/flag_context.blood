@@ -70,7 +70,7 @@ priv fn push_key(mut out: std.bytes.Bytes, key: str) {
 }
 
 /// The body of a `/flags` request.
-priv fn flags_body(c: FlagContext, token: str, disable_geoip: bool) -> std.bytes.Bytes {
+priv fn flags_body(c: FlagContext, token: str, disable_geoip: bool, on_server: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_byte('{')
     push_text_field(mut out, "token", token)
@@ -88,6 +88,8 @@ priv fn flags_body(c: FlagContext, token: str, disable_geoip: bool) -> std.bytes
     }
     out.push_str("},\"geoip_disable\":")
     out.push_str(if c.disable_geoip.unwrap_or(disable_geoip) { "true" } else { "false" })
+    // PostHog cannot tell from this SDK's requests, and then leaves out flags limited to either.
+    out.push_str(if on_server { ",\"evaluation_runtime\":\"server\"" } else { ",\"evaluation_runtime\":\"client\"" })
     if c.device_id is .Some(id) {
         out.push_byte(',')
         push_text_field(mut out, "device_id", id)

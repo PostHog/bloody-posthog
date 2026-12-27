@@ -8,6 +8,8 @@ pub shareable extern service Browser {
     fn sleep_ms(ms: u32) = "posthog_web_sleep_ms"
     fn random(mut into: [u8]) = "posthog_web_random"
     fn warn(message: [u8]) = "posthog_web_warn"
+    /// 1 in a browser, 0 in a runtime such as Node.
+    fn in_browser() -> u32 = "posthog_web_in_browser"
     /// Sends a request and waits for its response, which the calls below read. Returns the status,
     /// or a negative `FAILED_*`. `headers` has a `name: value` line for each header.
     fn request(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u32) -> i32 = "posthog_web_request"
@@ -42,9 +44,12 @@ pub layer Random: std.sys.Random needs { Browser } {
     }
 }
 
-/// A browser has no environment variables or arguments.
-pub layer Env: std.sys.Env {
-    fn var(_name: str) -> Option<str> { .None }
+/// Has only `POSTHOG_RUNTIME`, which says whether this is a browser.
+pub layer Env: std.sys.Env needs { Browser } {
+    fn var(name: str) -> Option<str> {
+        if name != "POSTHOG_RUNTIME" { return .None }
+        .Some(if Browser.in_browser() == 1 { "client" } else { "server" })
+    }
     fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(_i: u64) -> Option<str> { .None }

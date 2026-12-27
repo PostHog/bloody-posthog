@@ -57,8 +57,8 @@ test "a flags request carries the token and the whole context" {
         assert header(0, "Content-Type") == "application/json"
         assert header(0, "User-Agent") == "posthog-blood/$LIB_VERSION"
         assert header(0, "Authorization") == ""
-        assert sent(0) == r#"{"token":"phc_test","distinct_id":"user-1","groups":{"company":"acme"},"person_properties":{"plan":"free","attempt":0},"group_properties":{"company":{"active":false,"tier":"team"},"team":{"size":3}},"geoip_disable":false,"device_id":"device-1","flag_keys_to_evaluate":["on","color"]}"#
-        assert sent(1) == r#"{"token":"phc_test","distinct_id":"user-1","groups":{},"person_properties":{},"group_properties":{},"geoip_disable":true}"#
+        assert sent(0) == r#"{"token":"phc_test","distinct_id":"user-1","groups":{"company":"acme"},"person_properties":{"plan":"free","attempt":0},"group_properties":{"company":{"active":false,"tier":"team"},"team":{"size":3}},"geoip_disable":false,"evaluation_runtime":"server","device_id":"device-1","flag_keys_to_evaluate":["on","color"]}"#
+        assert sent(1) == r#"{"token":"phc_test","distinct_id":"user-1","groups":{},"person_properties":{},"group_properties":{},"geoip_disable":true,"evaluation_runtime":"server"}"#
         for (i, want) in [(0u64, 3_000u64), (1, 3_000)] {
             let t = requests[i].timeout
             assert t.connect_ms == want && t.headers_ms == want && t.total_ms == want && t.idle_ms == want
@@ -478,5 +478,19 @@ test "a background flush sends the events of flag reads" {
         }
         c.shutdown()
         assert left == 0
+    }
+}
+
+test "POSTHOG_RUNTIME tells PostHog that the program runs on a person's device" {
+    for (value, expected, is_server) in [("client", "\"client\"", "false"), (" client ", "\"client\"", "false"), ("server", "\"server\"", "true"), ("other", "\"server\"", "true")] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"flags\":{}}")]) } {
+            std.sys.Env.Test.set("POSTHOG_RUNTIME", value)
+            let c = Client.new("phc_test", config())
+            let _ = c.evaluate_flags(FlagContext.new("user-1"))
+            let _ = c.capture(named("A"))
+            c.shutdown()
+            assert at(0, "evaluation_runtime") == expected
+            assert at(1, "batch/0/properties/$$is_server") == is_server
+        }
     }
 }

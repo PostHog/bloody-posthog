@@ -24,6 +24,8 @@ pub struct Client {
     priv host: str,
     priv enabled: bool,
     priv release_id: Option<str>,
+    /// Whether this runs on a server, rather than on the device of the person it tracks.
+    priv on_server: bool,
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
@@ -53,12 +55,14 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
         Reporter.warn("default `$key` cannot be written as JSON; events are sent without it")
     }
     let release_id = std.sys.Env.var("POSTHOG_RELEASE_ID") ?? ""
+    let runtime = std.sys.Env.var("POSTHOG_RUNTIME") ?? ""
     Client {
         project_token: token,
         host: normalize_host(config.host),
         config: move config,
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
+        on_server: runtime.trim() != "client",
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
         sending: std.sync.Semaphore.new(1),
@@ -142,7 +146,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
         if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
         else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
     }
-    let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id)
+    let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id, c.on_server)
     trim(mut assembled, shape)
     let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
     if is_refused(final) { return .Refused }
