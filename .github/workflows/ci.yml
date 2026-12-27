@@ -40,6 +40,26 @@ jobs:
       - name: Install as a package
         run: scripts/test-package.sh
 
+  web:
+    name: WebAssembly in browsers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Install the linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
+      - name: Build
+        run: |
+          blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/cases.wasm"
+          blood build webapp --release --emit cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/app.wasm"
+      - name: Test in Chrome
+        run: node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" "$(command -v google-chrome)"
+      - name: Test in Firefox
+        run: node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" "$(command -v firefox)"
+
   compliance:
     name: SDK compliance
     runs-on: ubuntu-latest

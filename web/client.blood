@@ -1,0 +1,106 @@
+namespace posthog.web
+
+priv struct OpenBody { data: Vec<u8>, read: u64 = 0 }
+
+priv struct Bodies {
+    issuer: http.BodyMintCap,
+    last: u32 = 0,
+    open: Map<u32, OpenBody> = Map.new(),
+}
+
+priv struct Answer { status: u16, headers: http.ClientHeaders, body: Vec<u8> }
+
+/// An `http.Client` over the browser's network.
+pub layer Client: http.Client needs { Browser } {
+    let bodies: std.sync.Shared<std.sync.Mutex<Bodies>> = std.sync.Shared.new_mutex<Bodies>(Bodies { issuer: http.next_client_issuer() })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let Answer { status, headers, body } = ask(req)?
+        let handle = std.sync.Shared.with_mutex(bodies, { mut b =>
+            b.last += 1
+            b.open.insert(b.last, OpenBody { data: body.clone() })
+            http.BodyHandle.mint(b.issuer, b.last, 0)
+        })
+        http.OpenedResponse.new(status, move headers, move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = std.sync.Shared.with_mutex(bodies, { mut b => read_chunk(mut b, handle, max_bytes) })
+        chunk ?? fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let issuer = std.sync.Shared.with_mutex(bodies, { mut b => b.issuer })
+        let .Some((slot, _)) = http.BodyHandle.unpack(issuer, move handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+        }
+        std.sync.Shared.with_mutex(bodies, { mut b => let _ = b.open.remove(slot) })
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        [try answer_whole(req) for req in reqs]
+    }
+}
+
+priv fn read_chunk(mut b: Bodies, handle: http.BodyHandle, max_bytes: u64) -> Option<http.ClientBodyChunk> {
+    let .Some((slot, _)) = http.BodyHandle.parts(b.issuer, handle) else { return .None }
+    let .Some(found) = b.open.remove(slot) else { return .None }
+    let from = found.read
+    let to = std.num.min(from + max_bytes, found.data.len())
+    let chunk = http.ClientBodyChunk { data: found.data.slice(from, to), done: to == found.data.len() }
+    found.read = to
+    b.open.insert(slot, move found)
+    .Some(chunk)
+}
+
+priv fn answer_whole(req: http.ClientRequest) -> http.ClientResponse needs { Browser } fails { http.ClientError } {
+    let Answer { status, headers, body } = ask(req)?
+    if body.len() > req.max_response_bytes {
+        fail http.ClientError.Response {
+            method: req.method, url: req.url.clone(), status, headers, body: [],
+            kind: .BodyTooLarge { seen: body.len(), max: req.max_response_bytes },
+        }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+priv fn ask(req: http.ClientRequest) -> Answer needs { Browser } fails { http.ClientError } {
+    let headers = std.bytes.Bytes.new()
+    for h in req.headers.entries() {
+        headers.push_str(h.name)
+        headers.push_str(": ")
+        headers.push_bytes(h.value)
+        headers.push_byte('\n')
+    }
+    let body: Vec<u8> = match req.body {
+        .Empty => [],
+        .Bytes { data } => data.clone(),
+        .Text { data } | .Json { data } => std.bytes.of_str(data),
+    }
+    let timeout = std.num.min(req.timeout.total_ms, 0x7fff_ffff).to_u32()
+    let status = Browser.request(http.method_name(req.method), req.url, headers, body, timeout)
+    if status < 0 { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: failure(status) } }
+    let head = Vec.filled<u8>(Browser.response_headers_len().to_u64(), 0)
+    Browser.response_headers(mut head)
+    let content = Vec.filled<u8>(Browser.response_body_len().to_u64(), 0)
+    Browser.response_body(mut content)
+    Answer { status: status.to_u16(), headers: read_headers(std.text.from_utf8_lossy(head)), body: content }
+}
+
+/// The browser does not say why a request failed.
+priv fn failure(status: i32) -> http.RequestError {
+    if status == FAILED_TIMEOUT { return .Timeout { phase: .Total } }
+    if status == FAILED_URL { return .InvalidUrl { detail: "the browser refused the URL" } }
+    .Transport { detail: "the browser could not complete the request" }
+}
+
+priv fn read_headers(text: str) -> http.ClientHeaders {
+    let headers = http.ClientHeaders.new()
+    for line in text.lines() {
+        let at = line.find(":") ?? continue
+        let name = line[0..at].clone()
+        let value = line[at + 1..].trim()
+        headers.append(name, value) ?? ()
+    }
+    headers
+}
