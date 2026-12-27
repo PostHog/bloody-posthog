@@ -173,6 +173,10 @@ test "a crash is read from the signal and the report" {
     assert r.addresses == [0x11, 0x21, 0x31]
     assert read_crash_report("", .Signal { number: 6 })
         == .Some(CrashReport { kind: "SIGABRT", value: "SIGABRT (signal 6)", mechanism: "signal", source: "blood.crash" })
+    // The same crash as an emulator reports it, which only the report can tell.
+    assert read_crash_report(text, .Code { code: 139 }) == read_crash_report(text, .Signal { number: 11 })
+    assert read_crash_report("chose 139\n", .Code { code: 139 }).is_none()
+    assert read_crash_report(text, .Code { code: 143 }).is_none()
     // Stopped from outside.
     for number in [1u8, 2, 9, 15] { assert read_crash_report(text, .Signal { number }).is_none() }
     assert read_crash_report(text, .Unknown).is_none()

@@ -34,17 +34,25 @@ priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport
             let (line, _) = last_report(stderr, "blood failure: ") ?? return .None
             .Some(CrashReport { kind: line.clone(), value: "uncaught $line", mechanism: "failure", source: "blood.failure" })
         },
-        .Code { .. } | .Unknown => .None,
-        .Signal { number } => {
-            let name = crash_signal(number) ?? return .None
-            let report = CrashReport { kind: name.clone(), value: "$name (signal $number)", mechanism: "signal", source: "blood.crash" }
-            if last_report(stderr, "blood crash: ") is .Some((line, addresses)) {
-                report.value = line.clone()
-                report.addresses = addresses.clone()
-            }
-            .Some(report)
+        // Emulators such as Rosetta exit with this status instead of passing the signal on. Only
+        // the report tells that from a program that chose the status itself.
+        .Code { code } if code > 128 => {
+            if last_report(stderr, "blood crash: ").is_none() { return .None }
+            read_crash(stderr, code - 128)
         },
+        .Code { .. } | .Unknown => .None,
+        .Signal { number } => read_crash(stderr, number),
     }
+}
+
+priv fn read_crash(stderr: str, number: u8) -> Option<CrashReport> {
+    let name = crash_signal(number) ?? return .None
+    let report = CrashReport { kind: name.clone(), value: "$name (signal $number)", mechanism: "signal", source: "blood.crash" }
+    if last_report(stderr, "blood crash: ") is .Some((line, addresses)) {
+        report.value = line.clone()
+        report.addresses = addresses.clone()
+    }
+    .Some(report)
 }
 
 /// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside.
