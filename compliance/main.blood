@@ -128,9 +128,9 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
         if req.super_properties.unwrap_or(.Null) is .Object { keys, values } {
             for i in 0..keys.len() { shared = shared.with(keys[i], values[i]) }
         }
-        let defaults = posthog.Config { project_token: req.api_key.clone() }
+        let defaults = posthog.Config {}
         s.captured = 0
-        close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(posthog.Config {
+        close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(req.api_key, posthog.Config {
             host: req.host.clone(),
             flush_at: req.flush_at ?? defaults.flush_at,
             flush_interval_ms: req.flush_interval_ms ?? defaults.flush_interval_ms,

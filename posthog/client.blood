@@ -1,11 +1,11 @@
 namespace posthog
 
-/// What a function that captures or flushes needs. `Host` provides it.
+/// What a function that captures or flushes needs. `Live` provides it.
 pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter }
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
-/// own, provide it inside: `provide { posthog.Host } { provide { Redact } { ... } }`.
-pub bundle Host = { http.Client.Host, BeforeSend.None, Reporter.Stderr }
+/// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
+pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr }
 
 priv struct State {
     queue: std.VecDeque<Queued>,
@@ -20,6 +20,7 @@ priv enum Signal { Flush, Stop }
 /// Queues events and sends them in batches. Share it by reference between tasks. The compiler
 /// refuses a program that forgets `shutdown`.
 pub struct Client {
+    priv project_token: str,
     priv config: Config,
     priv host: str,
     priv enabled: bool,
@@ -30,16 +31,20 @@ pub struct Client {
     priv signals: std.sync.Channel<Signal>,
 }
 
-/// Never fails: a missing or personal API key gives a client that sends nothing.
-pub fn Client.new(move config: Config) -> Client needs { Reporter, std.sys.Env } {
-    config.project_token = config.project_token.trim()
+/// `project_token` is the project's `phc_...` token. Never fails: an empty token or a personal API
+/// key (`phx_...`) gives a client that sends nothing.
+///
+///     posthog.Client.new(token)
+///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env } {
+    let token = project_token.trim()
     config.flush_at = std.num.max(config.flush_at, 1)
     config.max_batch_size = std.num.max(config.max_batch_size, 1)
     let enabled = !config.disabled
-    if enabled && config.project_token.is_empty() {
+    if enabled && token.is_empty() {
         Reporter.warn("no project token; the client is disabled")
         enabled = false
-    } else if enabled && config.project_token.starts_with("phx_") {
+    } else if enabled && token.starts_with("phx_") {
         Reporter.warn("this is a personal API key, not a project token; the client is disabled")
         enabled = false
     }
@@ -48,6 +53,7 @@ pub fn Client.new(move config: Config) -> Client needs { Reporter, std.sys.Env }
     }
     let release_id = std.sys.Env.var("POSTHOG_RELEASE_ID") ?? ""
     Client {
+        project_token: token,
         host: normalize_host(config.host),
         config: move config,
         enabled,

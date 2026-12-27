@@ -1,5 +1,7 @@
 # bloody-posthog
 
+> 🎄 A Christmas proof of concept. It is not production ready.
+
 A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events and sends them through capture v1 (`POST /i/v1/analytics/events`). It has no feature flags, AI or exception capture.
 
 ## Install
@@ -34,10 +36,8 @@ The capabilities are what sending over HTTPS needs; Blood asks you to approve th
 namespace app
 
 pub fn main() {
-    provide { posthog.Host } {
-        let client = posthog.Client.new(posthog.Config {
-            project_token: std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "",
-        })
+    provide { posthog.Live } {
+        let client = posthog.Client.new(std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "")
         defer client.shutdown()
         let _ = client.capture(
             posthog.Event.new("user-1", "Signed Up").with("plan", "pro").with("seats", 3u64)
@@ -48,7 +48,7 @@ pub fn main() {
 
 - `capture` queues the event and returns its uuid, or `None` when it was not accepted. It never fails.
 - `flush` sends the queue and waits for the result. `shutdown` does the same and releases the client. The compiler refuses a program that can skip `shutdown`.
-- Functions that capture declare `needs { posthog.Services }`. `posthog.Host` is for `main`.
+- Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
 
 The capture that fills the queue to `flush_at` sends it before returning. To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
 
@@ -77,10 +77,15 @@ Write `$$` for a dollar sign in a Blood string: `"$$session_id"`.
 
 ### Config
 
+The project token is the only required argument. An empty token or a personal API key (`phx_`) gives a client that sends nothing. Everything else is optional:
+
+```blood
+let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+```
+
 | Field | Default | |
 | --- | --- | --- |
-| `project_token` | | an empty token or a personal API key (`phx_`) disables the client |
-| `host` | `https://us.i.posthog.com` | |
+| `host` | `https://us.i.posthog.com` | for EU projects, `https://eu.i.posthog.com` |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 5 MiB, unless one event is larger |
@@ -99,17 +104,17 @@ Write `$$` for a dollar sign in a Blood string: `"$$session_id"`.
 `defaults` go on every event of a client:
 
 ```blood
-let client = posthog.Client.new(posthog.Config {
-    project_token: token,
+let client = posthog.Client.new(
+    token,
     defaults: posthog.Defaults.new().with("region", "eu").with_option("process_person_profile", false),
-})
+)
 ```
 
 An event's own value wins, `null` included. `$set`, `$set_once`, `$groups` and `$group_set` merge member by member. A default for `process_person_profile` does not reach `$identify` and the other events listed above, because PostHog would ignore them.
 
 ### Change or drop events
 
-Write a `posthog.BeforeSend` layer and provide it inside `posthog.Host`:
+Write a `posthog.BeforeSend` layer and provide it inside `posthog.Live`:
 
 ```blood
 layer Redact: posthog.BeforeSend {
@@ -120,7 +125,7 @@ layer Redact: posthog.BeforeSend {
 }
 
 pub fn main() {
-    provide { posthog.Host } {
+    provide { posthog.Live } {
         provide { Redact } {
             // create the client here
         }
@@ -132,7 +137,7 @@ The hook sees the event with the defaults and the SDK's properties filled in, an
 
 ### Lost events
 
-The SDK writes one line to stderr when events are lost, without event content. To handle losses in code, write a `posthog.Reporter` layer and provide it inside `posthog.Host`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`.
+The SDK writes one line to stderr when events are lost, without event content. To handle losses in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`.
 
 The queue is in memory. A process that traps or is killed loses it.
 

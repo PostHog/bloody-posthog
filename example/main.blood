@@ -1,19 +1,14 @@
 namespace example
 
-pub fn main() -> u8 {
-    provide { posthog.Host } {
-        let .Some(token) = std.sys.Env.var("POSTHOG_PROJECT_TOKEN") else {
-            std.sys.Stdio.eprintln("set POSTHOG_PROJECT_TOKEN")
-            return 1
-        }
-        let client = posthog.Client.new(posthog.Config {
-            project_token: token,
+pub fn main() {
+    provide { posthog.Live } {
+        let client = posthog.Client.new(
+            std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "",
             host: std.sys.Env.var("POSTHOG_HOST") ?? posthog.DEFAULT_HOST,
-        })
+        )
         defer client.shutdown()
         let _ = client.capture(
             posthog.Event.new("user-1", "Signed Up").with("plan", "pro").with("seats", 3u64)
         )
-        0
     }
 }

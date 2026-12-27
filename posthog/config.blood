@@ -10,9 +10,6 @@ priv const MAX_RETRIES_LIMIT: u64 = 10
 pub enum Compression { None, Gzip }
 
 pub struct Config {
-    /// The project token (`phc_...`). An empty token or a personal API key (`phx_...`) disables
-    /// the client.
-    pub project_token: str,
     pub host: str = DEFAULT_HOST,
     /// Queued events that trigger a flush.
     pub flush_at: u64 = 100,

@@ -84,7 +84,7 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
     let sdk = "$LIB_NAME/$LIB_VERSION"
     try {
         let request = http.ClientRequest.post(url)
-            .with_header("Authorization", "Bearer ${c.config.project_token}")?
+            .with_header("Authorization", "Bearer ${c.project_token}")?
             .with_header("Content-Type", "application/json")?
             .with_header("User-Agent", sdk)?
             .with_header("PostHog-Sdk-Info", sdk)?
