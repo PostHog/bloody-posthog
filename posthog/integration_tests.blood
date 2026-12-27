@@ -384,6 +384,47 @@ test "a queue that an outage filled recovers after the cooldown" {
     }
 }
 
+test "a short Retry-After ends the cooldown after many retries" {
+    for seconds in ["1", "0"] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([slow_down(seconds) for _ in 0..11]) } {
+            let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 10, ..config() })
+            for name in ["A", "B"] { let _ = c.capture(named(name)) }
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            let _ = c.capture(named("C"))
+            assert http.ClientStubCtrl.request_count() == 11
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let _ = c.capture(named("D"))
+            assert c.pending() == 0
+            c.shutdown()
+        }
+    }
+}
+
+/// Every sleep takes a millisecond longer than asked.
+priv layer Late: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(std.time.nanos(d.ns.to_u64() + 1_000_000)) }
+    ..
+}
+
+test "late sleeps do not add up, and a clock that stands still ends them" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([slow_down("3")]) } {
+        provide { Late } {
+            let c = Client.new("phc_test", config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+        }
+        assert header(1, "PostHog-Request-Timestamp") == "1970-01-01T00:00:03.001Z"
+    }
+    provide { Fakes, http.Client.Stub(.empty()), Script([slow_down("3")]) } {
+        provide { std.sys.Clock.Fixed } {
+            let c = Client.new("phc_test", config())
+            let _ = c.capture(named("A"))
+            c.shutdown()
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
 test "an explicit flush ignores the cooldown and ends it" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 0, ..config() })

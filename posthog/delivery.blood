@@ -207,13 +207,22 @@ priv fn backoff_ms(attempt: u64, jitter_permille: u64, retry_after_secs: Option<
     std.num.max(jittered, floor)
 }
 
+/// How long automatic flushes leave an outage: what the server asked for, but at least a second,
+/// or every capture could wait for another round of retries.
+priv fn cooldown_ms(retry_after_secs: Option<u64>) -> u64 {
+    let longest = BACKOFF_CEILING_MS / 1000
+    std.num.clamp(retry_after_secs ?? longest, 1, longest) * 1000
+}
+
 /// Waits, and returns whether the task was cancelled. `Clock.sleep` does not end for that.
 priv fn pause(ms: u64) -> bool needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
     let left = ms
     while left > 0 && !std.tasks.scope_cancelled() {
         let slice = std.num.min(left, CANCEL_POLL_MS)
         std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
-        left = left - slice
+        // Sleeps run late. Counting the slices as well ends the wait on a clock that stands still.
+        left = std.num.min(left - slice, ms - std.num.min(timer.elapsed_ms(), ms))
     }
     std.tasks.scope_cancelled()
 }
@@ -278,7 +287,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             if answered { return .Done }
             return .Outage {
                 reason: if late { "shutdown_timeout" } else { "shutdown_outage" },
-                cooldown_ms: backoff_ms(attempt, jitter, .Some(retry_after ?? BACKOFF_CEILING_MS / 1000)),
+                cooldown_ms: cooldown_ms(retry_after),
             }
         }
         if pause(wait) { return .Cancelled { events: pending } }
