@@ -10,8 +10,8 @@ priv struct CrashReport {
     value: str,
     mechanism: str,
     source: str,
-    /// Return addresses, innermost first.
-    addresses: Vec<u64> = [],
+    /// Innermost first.
+    frames: Vec<StackFrame> = [],
 }
 
 /// Reads the report in `stderr` that explains `exit`, or `None` for an ordinary exit.
@@ -22,13 +22,14 @@ priv struct CrashReport {
 priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport> {
     match exit {
         .Code { code: 101 } => {
-            let (line, addresses) = last_report(stderr, "blood trap: ") ?? return .None
+            let (line, frames) = last_report(stderr, "blood trap: ") ?? return .None
             let (kind, rest) = split_once(line, " in ")
             let (place, detail) = split_once(rest, ": ")
-            let (_, location) = split_once(place, " at ")
+            let (function, location) = split_once(place, " at ")
             let value = if detail.is_empty() { kind.clone() } else { detail.clone() }
             if !location.is_empty() { value.push(" at $location") }
-            .Some(CrashReport { kind, value, mechanism: "trap", source: "blood.trap", addresses })
+            place_trap(mut frames, kind, function, location)
+            .Some(CrashReport { kind, value, mechanism: "trap", source: "blood.trap", frames })
         },
         .Code { code: 1 } => {
             let (line, _) = last_report(stderr, "blood failure: ") ?? return .None
@@ -48,9 +49,9 @@ priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport
 priv fn read_crash(stderr: str, number: u8) -> Option<CrashReport> {
     let name = crash_signal(number) ?? return .None
     let report = CrashReport { kind: name.clone(), value: "$name (signal $number)", mechanism: "signal", source: "blood.crash" }
-    if last_report(stderr, "blood crash: ") is .Some((line, addresses)) {
+    if last_report(stderr, "blood crash: ") is .Some((line, frames)) {
         report.value = line.clone()
-        report.addresses = addresses.clone()
+        report.frames = frames.clone()
     }
     .Some(report)
 }
@@ -74,22 +75,114 @@ priv fn split_once(text: str, separator: str) -> (str, str) {
     (text[0..at].clone(), text[at + separator.len()..text.len()].clone())
 }
 
-/// The last line that starts with `prefix`, without it, and the backtrace that follows.
-priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<u64>)> {
+/// The last line that starts with `prefix`, without it, and the backtrace that follows. The
+/// runtime prints a hint between the two for some traps.
+priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<StackFrame>)> {
     let lines = stderr.lines()
     let found: Option<u64> = .None
     for i in 0..lines.len() {
         if lines[i].starts_with(prefix) { found = .Some(i) }
     }
     let .Some(start) = found else { return .None }
-    let addresses: Vec<u64> = []
+    let frames: Vec<StackFrame> = []
+    let in_backtrace = false
     for i in start + 1..lines.len() {
-        if lines[i].starts_with("  #") {
-            // The runtime prints the address of each call, and PostHog reads each as the one after.
-            if frame_address(lines[i]) is .Some(a) { addresses.push(a + 1) }
-        } else if !lines[i].starts_with("backtrace:") && !lines[i].starts_with("  [...") { break }
+        if !in_backtrace { in_backtrace = lines[i].starts_with("backtrace:") }
+        else if lines[i].starts_with("  #") {
+            if read_frame(lines[i]) is .Some(f) { frames.push(f.clone()) }
+        } else if !lines[i].starts_with("  [...") { break }
     }
-    .Some((lines[start][prefix.len()..lines[start].len()].clone(), addresses))
+    .Some((lines[start][prefix.len()..lines[start].len()].clone(), frames))
+}
+
+/// Reads `  #1 app_app.main (0x100ff5e20)` or `  #3 0x19799cf8c`.
+priv fn read_frame(line: str) -> Option<StackFrame> {
+    let (_, text) = split_once(line[3..line.len()].clone(), " ")
+    let (symbol, hex) = split_once(text, " (0x")
+    if hex.is_empty() { symbol = "" }
+    let address = frame_address(if hex.is_empty() { text } else { "0x$hex" }) ?? return .None
+    if address == std.u64.MAX { return .None }
+    let function = function_name(symbol)
+    // An instance of a generic function, which has a hash, may have the program's code inlined.
+    let in_app = !is_system(symbol) || function != symbol
+    // The runtime prints the address of each call, and PostHog reads each as the one after.
+    .Some(StackFrame { address: address + 1, function, in_app })
+}
+
+/// The runtime cuts the symbols it prints at this length, hash included.
+priv const MAX_SYMBOL_BYTES: u64 = 64
+
+/// The name that debug symbols give a function, so that crashes group alike with and without
+/// them: `app.first` for `app_app.first_e48acdb9...`, a package, a namespace and a hash.
+priv fn function_name(symbol: str) -> str {
+    let end = symbol.len()
+    while end > 0 && std.enc.hex_nibble(symbol.byte(end - 1)).is_some() { end = end - 1 }
+    let hashed = end > 1 && symbol.byte(end - 1) == '_' && (symbol.len() == MAX_SYMBOL_BYTES || symbol.starts_with("qfnthunk_"))
+    let name = if hashed { symbol[0..end - 1].clone() } else { symbol.clone() }
+    let package = name[0..name.floor_char_boundary((name.find(".") ?? 0) / 2)].clone()
+    if name.starts_with("${package}_$package.") { name[package.len() + 1..name.len()].clone() } else { name }
+}
+
+/// The function name in the backtrace for `app:app.first`, as a trap names it.
+priv fn traced_name(function: str) -> str {
+    let symbol = std.bytes.Bytes.new()
+    for i in 0..std.num.min(function.len(), MAX_SYMBOL_BYTES) {
+        let b = function.byte(i)
+        symbol.push_byte(if is_name_byte(b) { b } else { '_' })
+    }
+    function_name(std.text.from_utf8_lossy(symbol))
+}
+
+/// Functions of the runtime and the compiler that trap on behalf of the one that called them.
+priv fn is_trap_helper(symbol: str) -> bool {
+    symbol.starts_with("__blood_") || symbol.starts_with("blood_rt_") || symbol.starts_with("std.rt.") || symbol.starts_with("OUTLINED_FUNCTION_")
+}
+
+priv fn is_system(symbol: str) -> bool { is_trap_helper(symbol) || symbol.starts_with("std.") || symbol == "_start" }
+
+/// Puts what the runtime says about a trap, `app:app.index` or `app:app.index (expr 12)` and
+/// `src/main.blood:6`, on the frame it is about.
+priv fn place_trap(mut frames: Vec<StackFrame>, kind: str, place: str, location: str) {
+    let (symbol, _) = split_once(place, " (expr ")
+    let (_, name) = split_once(symbol, ":")
+    let function = if name.is_empty() { symbol.clone() } else { name }
+    if function.is_empty() { return }
+    let (filename, line) = file_and_line(location)
+    let in_app = !is_system(function)
+    let traced = traced_name(symbol)
+    let site = StackFrame { address: 0, function, filename, line, in_app }
+    for i in 0..frames.len() {
+        if frames[i].function == traced {
+            frames[i] = StackFrame { address: frames[i].address, ..site }
+            return
+        }
+    }
+    for i in 0..frames.len() {
+        let StackFrame { address, function: physical, in_app: physical_in_app, .. } = frames[i].clone()
+        if is_trap_helper(physical) { continue }
+        if !physical.is_empty() {
+            // It was inlined. PostHog replaces this frame when debug symbols say the same.
+            frames.insert(i, StackFrame { address, inline: true, ..site }) ?? ()
+            return
+        }
+        // Without names, a helper looks like the function that trapped. This kind always has one.
+        if kind == "utf8_boundary" { break }
+        // Debug symbols may still say that this is the caller, so `in_app` stays.
+        frames[i] = StackFrame { address, in_app: physical_in_app, ..site }
+        return
+    }
+    // Kept only when no frame has a usable address.
+    frames.insert(0, site) ?? ()
+}
+
+/// Splits `src/main.blood:6`. The line is 0 when there is none.
+priv fn file_and_line(location: str) -> (str, u64) {
+    let end = location.len()
+    while end > 0 && location.byte(end - 1) >= '0' && location.byte(end - 1) <= '9' { end = end - 1 }
+    if end == location.len() || end == 0 || location.byte(end - 1) != ':' { return (location.clone(), 0) }
+    let line = std.num.parse_u64(location[end..location.len()]) ?? 0
+    // PostHog reads it as 32 bits.
+    (location[0..end - 1].clone(), if line > std.u32.MAX.to_u64() { 0 } else { line })
 }
 
 /// The address in `  #1 app_app.main (0x100ff5e20)` or `  #3 0x19799cf8c`.
