@@ -1,0 +1,96 @@
+namespace posthog
+
+/// The budget of PostHog's other SDKs, in bytes of JSON. The oldest steps make room for new ones.
+priv const MAX_STEPS_BYTES: u64 = 32 * 1024
+
+/// What happened before an exception, oldest first, as JSON objects.
+priv struct Steps {
+    kept: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new<std.bytes.Bytes>(),
+    size: u64 = 0,
+}
+
+/// Wraps the `std.Log` underneath: every record still reaches it. `std.Log.error` also captures an
+/// exception, and `info` and `warn` records become steps of the client's next exceptions.
+///
+///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
+///         provide { posthog.Log(client) } { serve() }
+///     }
+pub layer Log(client: Client): std.Log needs { std.Log, Services } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        (client.enabled && level >= .Info) || std.Log.enabled(level, target)
+    }
+    @inline(never)
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
+        if !client.enabled || level < .Info { return }
+        if level == .Error {
+            let one = StackTrace.addresses()
+            let other = StackTrace.addresses()
+            capture_log(client, target, msg, fields, outer_frames(one, other))
+        } else { add_step(client, level, target, msg, fields) }
+    }
+    ..
+}
+
+priv fn capture_log(c: Client, target: str, msg: str, fields: [std.log.Field], addresses: Vec<u64>) needs { Services } {
+    // A message is not the name of an error, even when it looks like one.
+    let event = exception_event(msg, addresses).with_exception_type("Error")
+    if event.exception is .Some(x) { event.exception = .Some(Exception { source: .Some("std.Log"), ..x.clone() }) }
+    put_fields(mut event.properties, fields)
+    if !blank(target) { fill_entry(mut event.properties, "log_target", text_value(target)) }
+    // Sending here would wait for the network, and for itself when the HTTP client logs.
+    let _ = submit(c, move event, Shape {})
+    let _ = wake_background(c)
+}
+
+priv fn add_step(c: Client, level: std.log.Level, target: str, msg: str, fields: [std.log.Field]) needs { std.sys.Clock } {
+    // PostHog shows a step without a message as malformed.
+    if blank(msg) { return }
+    let step: Vec<Entry> = []
+    put_entry(mut step, "$$message", text_value(msg))
+    put_entry(mut step, "$$timestamp", text_value(wire_time(std.sys.Clock.wall())))
+    put_entry(mut step, "$$level", text_value(level_text(if level == .Warn { .Warning } else { .Info })))
+    if !blank(target) { put_entry(mut step, "$$type", text_value(target)) }
+    put_fields(mut step, fields)
+    let text = std.bytes.Bytes.new()
+    push_entries(mut text, step)
+    let size = text.len()
+    if size > MAX_STEPS_BYTES { return }
+    c.steps.with { mut s =>
+        s.size = s.size + size
+        s.kept.push_back(move text)
+        while s.size > MAX_STEPS_BYTES {
+            if s.kept.pop_front() is .Some(oldest) { s.size = s.size - oldest.len() }
+        }
+    }
+}
+
+/// Adds the fields of a record, except under names that PostHog reserves.
+priv fn put_fields(mut entries: Vec<Entry>, fields: [std.log.Field]) {
+    for field in fields {
+        if field.key().starts_with("$$") { continue }
+        let value: std.json.Value = match field {
+            .Str(_, value) => .Str { value: value.to_owned() },
+            .Int(_, value) => int_value(value),
+            .Uint(_, value) => to_value(value).unwrap_or(.Null),
+            .Float(_, value) => to_value(value).unwrap_or(.Null),
+            .Bool(_, value) => bool_value(value),
+        }
+        put_entry(mut entries, field.key().to_owned(), move value)
+    }
+}
+
+/// Puts the steps so far on an exception that has none of its own.
+priv fn attach_steps(c: Client, mut e: Event) {
+    if e.name != "$$exception" || has_entry(e.properties, "$$exception_steps") { return }
+    let text = std.bytes.Bytes.new()
+    c.steps.with { mut s =>
+        for i in 0..s.kept.len() {
+            text.push_byte(if text.is_empty() { '[' } else { ',' })
+            if s.kept.get(i) is .Some(step) { text.push_bytes(step.view_of()) }
+        }
+    }
+    if text.is_empty() { return }
+    text.push_byte(']')
+    put_entry(mut e.properties, "$$exception_steps", std.json.decode_value_bytes(text, MAX_VALUE_DEPTH) ?? return)
+}

@@ -28,6 +28,8 @@ pub struct Client {
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
+    /// What `Log` recorded for the next exceptions.
+    priv steps: std.sync.Mutex<Steps>,
     /// Held while sending, so requests go out one at a time and in order.
     priv sending: std.sync.Semaphore,
     priv signals: std.sync.Channel<Signal>,
@@ -61,6 +63,7 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
+        steps: std.sync.Mutex.new(Steps {}),
         sending: std.sync.Semaphore.new(1),
         signals: std.sync.Channel.new<Signal>(1),
     }
@@ -133,6 +136,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
         else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
     }
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id)
+    attach_steps(c, mut assembled)
     trim(mut assembled, shape)
     let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
     if is_refused(final) { return .Refused }
@@ -229,8 +233,9 @@ priv fn flush_loop(c: Client) needs { Services } {
 /// Sends what is queued and releases the client.
 pub fn Client.shutdown(move c: Client) needs { Services } {
     c.flush()
-    let Client { state, reported, signals, .. } = move c
+    let Client { state, reported, steps, signals, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move reported)
+    let _ = std.sync.Mutex.into_inner(move steps)
     std.sync.Channel.release(move signals)
 }

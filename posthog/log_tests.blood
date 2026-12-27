@@ -1,0 +1,202 @@
+/// `std.Log` records as exceptions and exception steps.
+namespace posthog
+
+priv shareable service Logged { fn lines() -> Vec<str> }
+
+/// The program's own log, which does not want `trace` records.
+priv layer OwnLog: std.Log, Logged {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn enabled(level: std.log.Level, target: str) -> bool { level > .Trace }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(kept, { mut lines => lines.push("${level.as_str()} $target $msg ${fields.len()}") })
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut lines => lines.clone() }) }
+}
+
+priv const STEPS: str = "properties/$$exception_steps"
+
+priv fn log_checkout(client: Client) needs { std.Log, Services } {
+    provide { Log(client) } {
+        std.Log.trace("ignored")
+        std.Log.debug("cart loaded")
+        std.Log.info("checkout started", [.Uint("items", 3), .Str("plan", "pro")])
+        std.Log.log(.Warn, "app.payments", "card retried", [.Int("delta", -1), .Bool("again", true), .Float("ratio", 0.5)])
+        std.Log.log(.Error, "app.payments", "Payment 51 failed", [.Str("order", "o-7")])
+    }
+}
+
+test "an error record is captured with the records before it, and all reach the log below" {
+    provide { NoStackFakes, FakeStack, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        log_checkout(c)
+        c.shutdown()
+        assert Logged.lines() == [
+            "debug  cart loaded 0", "info  checkout started 2", "warn app.payments card retried 3", "error app.payments Payment 51 failed 1",
+        ]
+        assert names(0) == "$$exception"
+        let p = "batch/0/properties"
+        assert at(0, "$p/$$exception_list/0/type") == "\"Error\""
+        assert at(0, "$p/$$exception_list/0/value") == "\"Payment 51 failed\""
+        assert at(0, "$p/$$exception_list/0/mechanism/handled") == "true"
+        assert at(0, "$p/$$exception_list/0/stacktrace/frames/1/instruction_addr") == "\"0x1100\""
+        assert at(0, "$p/$$exception_level") == "\"error\""
+        assert at(0, "$p/$$exception_source") == "\"std.Log\""
+        assert at(0, "$p/order") == "\"o-7\"" && at(0, "$p/log_target") == "\"app.payments\""
+        assert at(0, "batch/0/$STEPS/0/$$message") == "\"checkout started\""
+        assert at(0, "batch/0/$STEPS/0/$$level") == "\"info\""
+        assert at(0, "batch/0/$STEPS/0/$$type") == "absent"
+        assert at(0, "batch/0/$STEPS/0/items") == "3" && at(0, "batch/0/$STEPS/0/plan") == "\"pro\""
+        assert std.time.parse_rfc3339(std.json.decode<str>(at(0, "batch/0/$STEPS/0/$$timestamp"))?)?.ns >= 0
+        let (delta, again, ratio) = (at(0, "batch/0/$STEPS/1/delta"), at(0, "batch/0/$STEPS/1/again"), at(0, "batch/0/$STEPS/1/ratio"))
+        assert at(0, "batch/0/$STEPS/1/$$level") == "\"warning\"" && at(0, "batch/0/$STEPS/1/$$type") == "\"app.payments\""
+        assert delta == "-1" && again == "true" && ratio == "0.5"
+        assert at(0, "batch/0/$STEPS/2") == "absent"
+    }
+}
+
+priv fn log_info(client: Client, message: str, fields: [std.log.Field] = []) needs { std.Log, Services } {
+    provide { Log(client) } { std.Log.info(message, fields) }
+}
+
+test "every exception of the client carries the steps, and other events do not" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture_exception("before any")
+        log_info(c, "one")
+        log_info(c, " ")
+        let _ = c.capture_exception("first")
+        log_info(c, "two")
+        let _ = c.capture(Event.exception("second").with_distinct_id("user-1"))
+        let _ = c.capture(Event.exception("third").with("$$exception_steps", json("[]")))
+        let _ = c.capture(named("Plain"))
+        c.shutdown()
+        assert at(0, "batch/0/$STEPS") == "absent"
+        assert at(0, "batch/1/$STEPS/0/$$message") == "\"one\"" && at(0, "batch/1/$STEPS/1") == "absent"
+        assert at(0, "batch/2/$STEPS/0/$$message") == "\"one\"" && at(0, "batch/2/$STEPS/1/$$message") == "\"two\""
+        assert at(0, "batch/3/$STEPS") == "[]"
+        assert at(0, "batch/4/$STEPS") == "absent"
+    }
+}
+
+priv fn log_reserved(client: Client) needs { std.Log, Services } {
+    provide { Log(client) } {
+        let fields: [std.log.Field; 5] = [.Str("$$message", "x"), .Uint("$$timestamp", 1), .Str("$$exception_level", "x"), .Str("$$lib", "x"), .Str("ok", "yes")]
+        std.Log.info("kept", fields)
+        std.Log.error("Timeout", fields)
+        std.Log.error("not a number", [.Float("ratio", std.f64.NAN)])
+    }
+}
+
+test "fields never replace what PostHog reserves" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        log_reserved(c)
+        c.shutdown()
+        assert at(0, "batch/0/$STEPS/0/$$message") == "\"kept\"" && at(0, "batch/0/$STEPS/0/$$timestamp") != "1"
+        assert at(0, "batch/0/$STEPS/0/$$lib") == "absent" && at(0, "batch/0/$STEPS/0/ok") == "\"yes\""
+        assert at(0, "batch/0/properties/$$exception_level") == "\"error\"" && at(0, "batch/0/properties/$$lib") == "\"posthog-blood\""
+        // The text is a message, even where an error's would start with its name.
+        assert at(0, "batch/0/properties/$$exception_list/0/type") == "\"Error\""
+        assert at(0, "batch/1/properties/ratio") == "null"
+    }
+}
+
+test "steps stay within their budget, the newest last" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        for i in 0..2_000u64 { log_info(c, "é$i") }
+        log_info(c, std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES, 'x')))
+        let _ = c.capture_exception("x")
+        c.shutdown()
+        let doc = std.json.Doc.parse(at(0, "batch/0/$STEPS"))?
+        let count = doc.root().len()
+        assert count > 100 && count < 600
+        assert at(0, "batch/0/$STEPS").len() <= MAX_STEPS_BYTES + count + 1
+        assert at(0, "batch/0/$STEPS/${count - 1}/$$message") == "\"é1999\""
+    }
+}
+
+/// Redacts what the program logged, as the README shows.
+priv layer HideLogs: BeforeSend needs { std.Log } {
+    fn before_send(move event: Event) -> Option<Event> {
+        std.Log.error("a hook may log")
+        if event.property("$$exception_steps").is_none() { return .Some(event) }
+        .Some(event.without("$$exception_steps").without("order"))
+    }
+}
+
+test "BeforeSend sees the steps and fields, and can remove them" {
+    provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        log_checkout(c)
+        c.shutdown()
+        assert names(0) == "$$exception"
+        assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/0/properties/order") == "absent"
+    }
+}
+
+/// Parts of the SDK that log while it reports and sends.
+priv layer LoudReporter: Reporter needs { std.Log } {
+    fn lost(loss: Loss) { std.Log.error("events lost") }
+    fn warn(message: str) { std.Log.error("sdk: $message") }
+}
+priv layer LoudHttp: http.Client needs { http.Client, std.Log } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.Log.error("sending")
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn log_from_inside(client: Client) needs { std.Log, Services } {
+    provide { Log(client) } {
+        provide { LoudReporter, LoudHttp } {
+            std.Log.error("first")
+            client.flush()
+            let _ = client.capture(Event.new("user-1", ""))
+        }
+    }
+}
+
+test "the SDK's own parts can log without recursion or deadlock" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([reply(401, "")]) } {
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        log_from_inside(c)
+        assert http.ClientStubCtrl.request_count() == 1
+        // "sending", "events lost" and "sdk", or the refused event.
+        assert c.pending() == 3
+        c.shutdown()
+    }
+}
+
+priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Log(client) } {
+        std.tasks.par_for([i for i in 0..200u64], { i =>
+            if i % 10 == 0 { std.Log.error("failed $i") } else { std.Log.info("step $i") }
+        })
+    }
+}
+
+test "tasks can log at once" {
+    provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        log_from_tasks(c)
+        assert c.pending() == 20
+        let _ = c.capture_exception("last")
+        c.shutdown()
+        let steps = std.json.Doc.parse(at(0, "batch/20/$STEPS"))?
+        assert steps.root().len() == 180
+    }
+}
+
+test "a disabled client only passes records on" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("", config())
+        log_checkout(c)
+        c.shutdown()
+        assert Logged.lines().len() == 4
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
