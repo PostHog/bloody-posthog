@@ -1,7 +1,7 @@
 namespace posthog
 
 pub const LIB_NAME: str = "posthog-blood"
-pub const LIB_VERSION: str = "0.5.0"
+pub const LIB_VERSION: str = "0.5.1"
 pub const DEFAULT_HOST: str = "https://us.i.posthog.com"
 
 priv const MAX_RETRIES_LIMIT: u64 = 10
@@ -21,6 +21,8 @@ pub struct Config {
     /// Resends after the first attempt, at most 10.
     pub request_capture_max_retries: u64 = 3,
     pub request_capture_timeout_ms: u64 = 15_000,
+    /// How long `Client.shutdown`, and the end of `Client.with_background_flush`, may take.
+    pub shutdown_timeout_ms: u64 = 30_000,
     /// Resends of a feature flags request after the first attempt, at most 10.
     pub request_flags_max_retries: u64 = 1,
     pub request_flags_timeout_ms: u64 = 3_000,

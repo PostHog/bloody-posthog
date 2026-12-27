@@ -1,7 +1,7 @@
 // Runs a module built with the `posthog.web` package anywhere with `fetch` and JSPI, which lets
 // WebAssembly wait for a promise: Node, Bun, Deno, Cloudflare Workers and browser pages.
 
-import { FAILED, FAILED_TIMEOUT, FAILED_URL, readRequest, sharedImports } from "./posthog.js";
+import { FAILED, FAILED_TIMEOUT, FAILED_URL, inBrowser, readRequest, sharedImports } from "./posthog.js";
 
 /**
  * Create one for each instance of the module.
@@ -13,7 +13,6 @@ export function posthogAsync(memory) {
   }
 
   const response = { headers: new Uint8Array(), body: new Uint8Array() };
-  const isPage = typeof document !== "undefined";
   let last = Promise.resolve();
 
   async function request(...args) {
@@ -23,8 +22,8 @@ export function posthogAsync(memory) {
     try {
       const answer = await fetch(url, {
         method,
-        // A page keeps the browser's own User-Agent.
-        headers: headers.filter(([name]) => !isPage || name.toLowerCase() !== "user-agent"),
+        // Browsers set their own User-Agent.
+        headers: headers.filter(([name]) => !inBrowser || name.toLowerCase() !== "user-agent"),
         body,
         signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       });

@@ -2,7 +2,7 @@ namespace posthog
 
 @derive(Copy, Eq, Show)
 pub enum LossKind {
-    /// Never sent: the SDK could not accept or serialize it.
+    /// Not sent: the SDK could not accept or serialize it, or shut down first.
     Local,
     /// PostHog refused the event.
     Dropped,

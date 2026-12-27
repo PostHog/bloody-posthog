@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
-const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "flags", "flags down", "log"];
+const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "flags", "flags down", "log"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
 const requests = [];
@@ -41,7 +41,7 @@ const api = createServer(async (request, response) => {
   const reply = (status, body, headers = {}) => response.writeHead(status, headers).end(body);
   if (path === "/headers") return reply(418, "short and stout", { "X-Teapot": "yes" });
   if (path === "/large") return reply(200, "0123456789".repeat(30_000));
-  if (path === "/slow") return setTimeout(() => reply(200, "late"), 2_000);
+  if (path === "/slow" || path === `/stuck${CAPTURE}`) return setTimeout(() => reply(200, "late"), 2_000);
   if (path === `/flaky${CAPTURE}` && seen === 0) return reply(503, "", { "Retry-After": "1" });
   if (path === "/flags-up/flags/?v=4") return reply(200, flagsBody);
   if (path === "/down/flags/?v=4") return reply(500, "");
@@ -163,6 +163,10 @@ check("requests carry the token and SDK version", attempts[0]?.headers.authoriza
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
+check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One Two");
+const browser = host === "worker" || host === "page";
+check("PostHog learns whether this is a browser", sentTo("/flags-up/flags/?v=4")[0]?.body.evaluation_runtime === (browser ? "client" : "server")
+  && attempts[0]?.body.batch[0].properties.$is_server === !browser);
 check("flag reads are reported", events(`/flags-up${CAPTURE}`).join() === "$feature_flag_called,$feature_flag_called,$feature_flag_called");
 
 for (const [name, result] of Object.entries(results)) console.log(`${result === "ok" ? "✓" : "✗"} ${name}${result === "ok" ? "" : `: ${result}`}`);

@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.1", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -48,16 +48,20 @@ pub fn main() {
 ```
 
 - `capture` queues the event and returns its uuid, or `None` when it was not accepted. It never fails.
-- `flush` sends the queue and waits for the result. `shutdown` does the same and releases the client. The compiler refuses a program that can skip `shutdown`.
+- `flush` sends the queue and waits for the result. `shutdown` does the same within `shutdown_timeout_ms` and releases the client. The compiler refuses a program that can skip `shutdown`.
 - Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
 
-The capture that fills the queue to `flush_at` sends it before returning. During an outage that takes until the retries run out, up to a minute with the default settings. To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
+The capture that fills the queue to `flush_at` sends it before returning. During an outage that takes until the retries of one batch run out: about a minute with the default settings when requests time out, and up to two and a half when PostHog also asks for long waits with `Retry-After`. The flush then stops. That batch is lost, and the other events stay queued. Captures do not try again for 30 seconds, or for the time in `Retry-After` if that is shorter. `flush` always tries.
+
+To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
 
 ```blood
 client.with_background_flush() {
     run_server(client)
 }
 ```
+
+It ends with a last flush, unless an outage stopped one just before, and cancels it after `shutdown_timeout_ms`. Events that were not sent stay queued for `shutdown`.
 
 ### Events
 
@@ -101,6 +105,7 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `max_queue_size` | 10000 | new events are dropped beyond it |
 | `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | |
+| `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
 | `compression` | `.Gzip` | or `.None`, for events only |
@@ -109,6 +114,8 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `disabled` | `false` | for tests |
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
+
+PostHog can limit a flag to servers or to clients. The SDK asks for server flags, or for client flags in a browser. Set `POSTHOG_RUNTIME=client` for a program that runs on a person's own device, such as a desktop app.
 
 ### Feature flags
 
@@ -246,12 +253,12 @@ POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-su
 
 - Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
 - The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
-- Reports have no stack trace, only the file and line of a trap. They carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
+- Stack traces show what the program prints itself: the function, file and line of a trap and, in a program built with `--symbols`, the functions that led to it. Uploaded symbols are not used. Reports carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
 - A program that calls `supervise` itself, or is another `posthog-supervise`, reports the crash instead, so it is reported once.
 
 ### Readable stack traces
 
-PostHog needs the program's debug symbols to show functions, files and lines. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
+A trap shows its function, file and line without any setup, except that text cut inside a character (`utf8_boundary`) may show the file and line only in its message. In a program built with `--symbols`, a crash also shows the functions that led to it. For the file and line of every frame, and for the stack traces of caught errors, PostHog needs the program's debug symbols. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
 
 ```sh
 blood build app.main --release --symbols -o app
@@ -264,7 +271,7 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 `--include-source` also uploads the source files, so that PostHog shows the code around each line. Symbols belong to one exact build: release the binary that this command made.
 
-Without `--symbols`, Linux builds have no id to match symbols by, so their errors and crashes are reported without a stack trace. After uploading, you can `strip` a Linux program: it keeps its id.
+Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
 Stack traces work on macOS and on Linux with glibc.
 
@@ -313,7 +320,7 @@ The hook sees the event with the defaults and the SDK's properties filled in, an
 
 ### Lost events and failed flag requests
 
-The SDK writes one line to stderr when events are lost, without event content, and one when a flags request fails. To handle these in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. A failed flags request loses no events: its flags read as missing, and the reads say why in `$feature_flag_error`.
+The SDK writes one line to stderr when events are lost, without event content, and one when a flags request fails. To handle these in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`. Events that `shutdown` could not send have the reason `shutdown_timeout`, `shutdown_outage` when it stopped because PostHog could not be reached, or `shutdown_cancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. A failed flags request loses no events: its flags read as missing, and the reads say why in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 
@@ -324,7 +331,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.1", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -352,6 +359,8 @@ blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.w
 ```
 
 Then load it with one of the two files in [`web`](web), copied next to the result:
+
+Take the files from the same version as the package.
 
 | File | Runs in | Needs |
 | --- | --- | --- |
@@ -381,7 +390,7 @@ app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.mem
 
 Some things differ from other platforms:
 
-- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
+- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. If that last flush runs into `shutdown_timeout_ms`, the batch it was sending is lost. Call `flush` before the page or program can close: events still in the queue are lost.
 - In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
 - Caught errors have a type and a message, but no stack trace: Blood writes no line numbers into WebAssembly files, and PostHog cannot read WebAssembly symbols. `supervise` is not available.
@@ -413,7 +422,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.5.0 && git push origin v0.5.0`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.5.1 && git push origin v0.5.1`. The tag is the release.
 
 ## License
 

@@ -42,7 +42,7 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
             report_warning(c, "flag property `$key` cannot be written as JSON; flags are evaluated without it")
         }
         send_if_due(c)
-        request_flags(c, flags_body(context, c.project_token, c.config.disable_geoip), context.flag_keys)
+        request_flags(c, flags_body(context, c.project_token, c.config.disable_geoip, c.on_server), context.flag_keys)
     } else { FlagsResponse {} }
     let FlagsResponse { records, request_id, evaluated_at, errors, minimal_events } = move response
     FeatureFlagEvaluations {

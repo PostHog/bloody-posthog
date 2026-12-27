@@ -171,12 +171,12 @@ priv fn watch(move child: std.sys.IoChild) -> Ended needs { SupervisorServices }
 /// Reports the end of the program, unless it ended as programs do.
 priv fn report_exit(project_token: str, move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>) needs { Services, std.sys.Env } {
     let .Some(crash) = read_crash_report(stderr, exit) else { return }
-    let CrashReport { kind, value, mechanism, source, addresses } = move crash
+    let CrashReport { kind, value, mechanism, source, frames } = move crash
     let image = copy_image(load_address)
     let client = Client.new(project_token, move config)
     let _ = client.capture(from_exception(Exception {
         kind, value, level: .Fatal, mechanism, source: .Some(source), handled: false,
-        frames: own_frames(addresses, image), image,
+        frames: own_frames(frames, image), image,
     }))
     client.shutdown()
 }

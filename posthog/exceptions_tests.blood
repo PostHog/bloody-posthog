@@ -155,13 +155,110 @@ test "a trap is read from the runtime's report" {
     assert r.value == "index 9 out of bounds for len 2 at crashy/payments.blood:12"
     assert r.mechanism == "trap" && r.source == "blood.trap"
     // Each is the address after the call, as PostHog expects.
-    assert r.addresses == [0x104eafbe1, 0x104e9aa49, 0x19799cf8d]
+    assert [f.address for f in r.frames] == [0x104eafbe1, 0x104eafbe1, 0x104e9aa49, 0x19799cf8d]
     // The report explains only the exit it belongs to.
     assert read_crash_report(TRAP, .Code { code: 0 }).is_none()
     assert read_crash_report(TRAP, .Code { code: 1 }).is_none()
     assert read_crash_report("", .Code { code: 101 }).is_none()
     let bare = read_crash_report("blood trap: integer_overflow in a:a.f at a.blood:3\n", .Code { code: 101 })
-    assert bare == .Some(CrashReport { kind: "integer_overflow", value: "integer_overflow at a.blood:3", mechanism: "trap", source: "blood.trap" })
+    assert bare == .Some(CrashReport { kind: "integer_overflow", value: "integer_overflow at a.blood:3", mechanism: "trap", source: "blood.trap",
+        frames: [StackFrame { address: 0, function: "a.f", filename: "a.blood", line: 3 }] })
+}
+
+/// The frames of a trap, innermost first, as `address function file:line` with their flags.
+priv fn trap_frames(line: str, backtrace: str) -> str {
+    let text = "blood trap: $line\nbacktrace:\n$backtrace"
+    let .Some(r) = read_crash_report(text, .Code { code: 101 }) else { return "no report" }
+    let shown: Vec<str> = []
+    for f in r.frames {
+        let place = if f.filename.is_empty() { "" } else { " ${f.filename}:${f.line}" }
+        shown.push("${address_text(f.address)} ${f.function}$place${if f.inline { " inline" } else { "" }}${if f.in_app { "" } else { " system" }}")
+    }
+    std.text.join(shown, ", ")
+}
+
+test "the trap site is put on the frame of its function" {
+    let trap = "bounds_check in demo:demo.work at main.blood:4: index 7 out of bounds for len 1"
+    assert trap_frames(trap, "  #0 demo_demo.work (0x10)\n  #1 demo_demo.main (0x20)\n  #2 main (0x30)\n  #3 0x40\n  #4 _start (0x50)\n")
+        == "0x11 demo.work main.blood:4, 0x21 demo.main, 0x31 main, 0x41 , 0x51 _start system"
+    // A runtime helper trapped on behalf of the function.
+    assert trap_frames("utf8_boundary in demo:demo.main at main.blood:38\nhint: slice at a character boundary", "  #0 __blood_rt_trap (0x10)\n  #1 std.rt.str_slice_v2 (0x20)\n  #2 demo_demo.main (0x30)\n")
+        == "0x11 __blood_rt_trap system, 0x21 std.rt.str_slice_v2 system, 0x31 demo.main main.blood:38"
+    // Only the innermost of a recursive function.
+    assert trap_frames("integer_overflow in demo:demo.deep at main.blood:10", "  #0 demo_demo.deep (0x10)\n  #1 demo_demo.deep (0x20)\n")
+        == "0x11 demo.deep main.blood:10, 0x21 demo.deep"
+    // Without a line, and without a function.
+    assert trap_frames("integer_overflow in demo:demo.work (expr 12): too big", "  #0 demo_demo.work (0x10)\n") == "0x11 demo.work"
+    assert trap_frames("integer_overflow", "  #0 demo_demo.work (0x10)\n") == "0x11 demo.work"
+}
+
+test "a trap site that was inlined is its own frame at the same address" {
+    assert trap_frames("bounds_check in demo:demo.small at main.blood:7", "  #0 demo_demo.main (0x10)\n  #1 main (0x20)\n")
+        == "0x11 demo.small main.blood:7 inline, 0x11 demo.main, 0x21 main"
+    assert trap_frames("bounds_check in std.Vec.slice at std/vec.blood:722", "  #0 demo_demo.main (0x10)\n")
+        == "0x11 std.Vec.slice std/vec.blood:722 inline system, 0x11 demo.main"
+    assert trap_frames("utf8_boundary in demo:demo.small at main.blood:7", "  #0 __blood_rt_trap (0x10)\n  #1 demo_demo.main (0x20)\n")
+        == "0x11 __blood_rt_trap system, 0x21 demo.small main.blood:7 inline, 0x21 demo.main"
+}
+
+test "a trap site without named frames is the innermost" {
+    let nameless = "  #0 0x10\n  #1 0x20\n"
+    assert trap_frames("bounds_check in demo:demo.work at main.blood:4", nameless) == "0x11 demo.work main.blood:4, 0x21 "
+    // Always trapped by a helper, so the address is not that of the function.
+    assert trap_frames("utf8_boundary in demo:demo.work at main.blood:4", nameless) == "0x0 demo.work main.blood:4, 0x11 , 0x21 "
+}
+
+test "a report without a backtrace does not take that of another" {
+    let trap = "blood trap: integer_overflow in demo:demo.work at main.blood:4\n"
+    for other in ["blood crash: SIGSEGV (signal 11) addr=0x0", "blood failure: demo.PayError"] {
+        let r = read_crash_report("$trap$other\nbacktrace:\n  #0 demo_demo.other (0x10)\n", .Code { code: 101 })
+        assert r.map({ move r => r.frames.clone() }) == .Some([StackFrame { address: 0, function: "demo.work", filename: "main.blood", line: 4 }])
+    }
+    let crash = read_crash_report("blood crash: SIGSEGV (signal 11)\n${trap}backtrace:\n  #0 demo_demo.work (0x10)\n", .Signal { number: 11 })
+    assert crash.map({ move r => r.frames.is_empty() }) == .Some(true)
+    // Other lines may come first.
+    assert trap_frames("integer_overflow in demo:demo.work at main.blood:4\nhint: one\nblood lockdep: two", "  #0 demo_demo.work (0x10)\n") == "0x11 demo.work main.blood:4"
+}
+
+test "function names match those in debug symbols" {
+    for (symbol, want) in [
+        ("demo_demo.work", "demo.work"), ("main", "main"), ("std.Vec.slice", "std.Vec.slice"),
+        ("my_app_my_app.sub.f", "my_app.sub.f"), ("my_app_shop.f", "my_app_shop.f"),
+        // The hash of a generic instance or a closure, which the runtime cuts at 64 bytes.
+        ("demo_demo.first_e48acdb941ba9258cf123d96de67c01c5a142d588197a445", "demo.first"),
+        ("demo_demo.generic_function_with_quite_a_long_name_in_blood2_36f0", "demo.generic_function_with_quite_a_long_name_in_blood2"),
+        ("qfnthunk_acd3c920d7ee0855add7dc408be4644e", "qfnthunk"),
+        // Written that way in the program.
+        ("demo_demo.work_36f0", "demo.work_36f0"), ("demo_demo.a_name", "demo.a_name"),
+    ] { assert function_name(symbol) == want }
+}
+
+priv fn drawn_text(mut t: std.Tape) -> str {
+    let pieces = [
+        "blood trap: ", "blood crash: ", "blood failure: ", "backtrace:", "hint: ", "\n", "\n  #", "  [... 2 frames repeated ...]", " in ", " at ", ": ", ":", " ",
+        " (expr ", " (0x", "0x", ")", "ffffffffffffffff", "99999999999999999999", "7", "_36f0", "demo:demo.work", "demo_demo.work", "demo_demo.main", "main.blood:4", "é", "\u{0}",
+        "a_name_of_sixty_four_bytes_é_a_name_of_sixty_four_bytes_a_name_ab", "utf8_boundary", "__blood_rt_trap", "std.rt.x",
+    ]
+    let out = ""
+    for _ in 0..t.pick(40) { out.push(pieces[t.pick(pieces.len())]) }
+    out
+}
+
+test "any stderr is read without a trap" (seed: u64, mut random: std.Tape) {
+    let text = "blood trap: bounds_check in ${drawn_text(mut random)}\nbacktrace:\n  #0 ${drawn_text(mut random)}\n  #1 ${drawn_text(mut random)}"
+    assert read_crash_report(text, .Code { code: 101 }).is_some()
+    for exit in [std.sys.Exit.Code { code: 101 }, .Code { code: 1 }, .Code { code: 139 }, .Signal { number: 11 }] {
+        let .Some(r) = read_crash_report(text, exit) else { continue }
+        let sites = [f.clone() for f in r.frames if !f.filename.is_empty()]
+        assert sites.len() <= 1
+        for i in 0..r.frames.len() {
+            // PostHog joins an inlined frame to the one it is in by their address.
+            if r.frames[i].inline { assert i + 1 < r.frames.len() && r.frames[i + 1].address == r.frames[i].address && !r.frames[i + 1].inline }
+        }
+        for image in [Option<BinaryImage>.None, .Some(test_image())] {
+            for f in own_frames(r.frames, image) { assert f.address != 0 || !f.function.is_empty() }
+        }
+    }
 }
 
 test "a crash is read from the signal and the report" {
@@ -170,7 +267,8 @@ test "a crash is read from the signal and the report" {
     assert r.kind == "SIGSEGV"
     assert r.value == "SIGSEGV (signal 11) addr=0x16cc1bfd0 (possible stack overflow)"
     assert r.mechanism == "signal" && r.source == "blood.crash"
-    assert r.addresses == [0x11, 0x21, 0x31]
+    assert [f.address for f in r.frames] == [0x11, 0x21, 0x31]
+    assert [f.function.clone() for f in r.frames] == ["a.deep", "a.deep", "main"]
     assert read_crash_report("", .Signal { number: 6 })
         == .Some(CrashReport { kind: "SIGABRT", value: "SIGABRT (signal 6)", mechanism: "signal", source: "blood.crash" })
     // The same crash as an emulator reports it, which only the report can tell.
@@ -190,7 +288,7 @@ test "an uncaught failure is read by name" {
 
 test "the end of a supervised program becomes a fatal exception" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
-        let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.f (0x5010)\n  #1 0x99999\n"
+        let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.g (0x5010)\n  #1 0x99999\n"
         report_exit("phc_test", config(), .Code { code: 101 }, text, .Some(0x5000))
         report_exit("phc_test", config(), .Code { code: 101 }, text, .None)
         report_exit("phc_test", config(), .Code { code: 0 }, text, .Some(0x5000))
@@ -201,10 +299,12 @@ test "the end of a supervised program becomes a fatal exception" {
         assert at(0, "$p/$$exception_list/0/mechanism") == r#"{"type":"trap","handled":false,"synthetic":false,"exception_id":0}"#
         // At the address where the copy was loaded, not this process.
         assert at(0, "$p/$$exception_list/0/stacktrace/frames/0/instruction_addr") == "\"0x5011\""
-        assert at(0, "$p/$$exception_list/0/stacktrace/frames/1") == "absent"
+        assert at(0, "$p/$$exception_list/0/stacktrace") == r#"{"type":"raw","frames":[{"platform":"native","lang":"blood","instruction_addr":"0x5011","image_addr":"0x5000","function":"a.g","in_app":true,"client_resolved":true},{"platform":"native","lang":"blood","instruction_addr":"0x5011","image_addr":"0x5000","function":"a.f","filename":"a.blood","lineno":3,"in_app":true,"client_resolved":true,"inline":true}]}"#
         assert at(0, "$p/$$debug_images/0/image_addr") == "\"0x5000\""
         assert at(0, "batch/0/options/process_person_profile") == "false"
-        assert at(1, "$p/$$exception_list/0/stacktrace") == "absent"
+        // Addresses mean nothing without the image, but names do.
+        assert at(1, "$p/$$exception_list/0/stacktrace") == r#"{"type":"raw","frames":[{"platform":"native","lang":"blood","function":"a.g","in_app":true,"client_resolved":true},{"platform":"native","lang":"blood","function":"a.f","filename":"a.blood","lineno":3,"in_app":true,"client_resolved":true}]}"#
+        assert at(1, "$p/$$debug_images") == "absent"
     }
 }
 
@@ -257,7 +357,7 @@ test "the end of another program is reported without this program's image" {
         assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 0 }, stderr: "", greeting: .None }) == 0
         assert report_program("", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
         assert http.ClientStubCtrl.request_count() == 2
-        assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"bounds_check","value":"index 9 out of bounds for len 2 at a.blood:3","mechanism":{"type":"trap","handled":false,"synthetic":false,"exception_id":0}}]"#
+        assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"bounds_check","value":"index 9 out of bounds for len 2 at a.blood:3","mechanism":{"type":"trap","handled":false,"synthetic":false,"exception_id":0},"stacktrace":{"type":"raw","frames":[{"platform":"native","lang":"blood","function":"a.f","filename":"a.blood","lineno":3,"in_app":true,"client_resolved":true}]}}]"#
         assert at(0, "batch/0/properties/$$exception_level") == "\"fatal\""
         assert at(0, "batch/0/properties/$$debug_images") == "absent"
         assert at(1, "batch/0/properties/$$exception_list/0/type") == "\"SIGSEGV\""
