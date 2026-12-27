@@ -16,6 +16,7 @@ pub fn run_case(name: [u8], host: [u8]) -> bool {
             "random" => random(),
             "retry" => retry(base),
             "queue" => queue(base),
+            "outage" => outage(base),
             "flags" => flags(base),
             "flags down" => flags_down(base),
             _ => false,
@@ -84,6 +85,18 @@ fn queue(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tas
     let sent = client.pending() == 0
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Four")) }
     first && sent && client.pending() == 0
+}
+
+/// The server answers after two seconds. The end of the block gives up before that, and the end of
+/// the next one leaves the outage time to pass.
+fn outage(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
+    let client = posthog.Client.new("phc_test", host: "$base/stuck", shutdown_timeout_ms: 300, compression: .None)
+    let timer = std.time.Timer.start()
+    client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "One")) }
+    client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Two")) }
+    let left = client.pending()
+    client.shutdown()
+    left == 1 && timer.elapsed_ms() < 1_500
 }
 
 fn flags(base: str) -> bool needs { posthog.Services, std.sys.Env } {

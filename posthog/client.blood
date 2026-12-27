@@ -12,10 +12,9 @@ priv struct State {
     in_flight: u64 = 0,
     full_warned: bool = false,
     background: bool = false,
+    /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
+    retry_at_ns: u64 = 0,
 }
-
-@derive(Copy)
-priv enum Signal { Flush, Stop }
 
 /// Queues events and sends them in batches. Share it by reference between tasks. The compiler
 /// refuses a program that forgets `shutdown`.
@@ -32,7 +31,8 @@ pub struct Client {
     priv reported: std.sync.Mutex<Remembered>,
     /// Held while sending, so requests go out one at a time and in order.
     priv sending: std.sync.Semaphore,
-    priv signals: std.sync.Channel<Signal>,
+    /// Wakes the background flush.
+    priv wake: std.sync.Channel<()>,
 }
 
 /// `project_token` is the project's `phc_...` token. Never fails: an empty token or a personal API
@@ -66,7 +66,7 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
         sending: std.sync.Semaphore.new(1),
-        signals: std.sync.Channel.new<Signal>(1),
+        wake: std.sync.Channel.new<()>(1),
     }
 }
 
@@ -99,8 +99,11 @@ priv fn is_refused(event: Event) -> bool needs { Reporter } {
 /// dropped it. Never fails.
 ///
 /// The event that fills the queue to `Config.flush_at` sends the queue before returning, unless
-/// `with_background_flush` is running to do it on another task.
+/// `with_background_flush` is running to do it on another task, or an outage made a flush stop
+/// within the last 30 seconds.
 pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
+    // An outage can leave the queue full, and then no event is accepted that would send it.
+    if c.state.with({ mut s => is_full(c, s) }) { send_if_due(c) }
     let submitted = submit(c, move event, Shape {})
     if submitted is .Queued { uuid } {
         send_if_due(c)
@@ -115,15 +118,22 @@ priv enum Submitted {
     Refused,
 }
 
+priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
+
+/// Whether the queue is full enough to send, and not waiting for an outage to pass.
+priv fn is_due(c: Client, s: State) -> bool needs { std.sys.Clock } {
+    s.queue.len() >= c.config.flush_at && std.sys.Clock.now() >= s.retry_at_ns
+}
+
 /// Sends the queue once it holds `Config.flush_at` events, on the background task if there is one.
 priv fn send_if_due(c: Client) needs { Services } {
-    if !wake_background(c) && c.state.with({ mut s => s.queue.len() >= c.config.flush_at }) { c.flush() }
+    if !wake_background(c) && c.state.with({ mut s => is_due(c, s) }) { flush_automatically(c) }
 }
 
 /// Wakes the background flush when the queue is full enough. Returns whether there is one.
-priv fn wake_background(c: Client) -> bool {
-    let (due, background) = c.state.with { mut s => (s.queue.len() >= c.config.flush_at, s.background) }
-    if due && background { let _ = c.signals.try_send(.Flush) }
+priv fn wake_background(c: Client) -> bool needs { std.sys.Clock } {
+    let (due, background) = c.state.with { mut s => (is_due(c, s), s.background) }
+    if due && background { let _ = c.wake.try_send(()) }
     background
 }
 
@@ -147,7 +157,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
     let queued = to_wire(move final, uuid)
     let (accepted, warn) = c.state.with { mut s =>
-        if s.queue.len() + s.in_flight >= c.config.max_queue_size {
+        if is_full(c, s) {
             let first = !s.full_warned
             s.full_warned = true
             (false, first)
@@ -168,28 +178,68 @@ pub fn Client.pending(c: Client) -> u64 {
 }
 
 /// Sends every event queued before the call, and returns once each is delivered or reported
-/// lost. Never fails.
+/// lost. When PostHog cannot be reached it stops after the first batch that is lost for that
+/// reason, and the rest stay queued. Never fails.
 pub fn Client.flush(c: Client) needs { Services } {
-    let losses: Vec<Loss> = []
-    c.sending.with_permit(1) { drain(c, mut losses) }
-    for loss in losses { Reporter.lost(loss) }
+    let _ = send_queue(c, deadline_in(std.u64.MAX), .Asked)
 }
 
-priv fn drain(c: Client, mut losses: Vec<Loss>) needs { Services } {
+priv fn flush_automatically(c: Client) needs { Services } {
+    let _ = send_queue(c, deadline_in(std.u64.MAX), .Automatic)
+}
+
+@derive(Copy)
+priv enum Trigger {
+    /// The caller wants the events sent now.
+    Asked,
+    /// `flush_at` or the interval was reached, which leaves an outage time to pass.
+    Automatic,
+}
+
+/// Sends the queue. Returns why events were left in it, as a shutdown reports it.
+priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<str> needs { Services } {
+    let losses: Vec<Loss> = []
+    // A cancelled task must not wait for another task's retries, nor the only thread for itself.
+    while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
+        if !has_threads() || std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
+    }
+    let ready = trigger is .Asked || c.state.with { mut s => std.sys.Clock.now() >= s.retry_at_ns }
+    let left = if ready { drain(c, deadline, mut losses) } else { .None }
+    c.sending.release(1)
+    for loss in losses { Reporter.lost(loss) }
+    left
+}
+
+priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>) -> Option<str> needs { Services } {
     let work = c.state.with { mut s =>
         let taken = std.mem.replace(mut s.queue, std.VecDeque.new<Queued>())
         s.in_flight = taken.len()
         taken
     }
     while !work.is_empty() {
-        match deliver(c, next_batch(mut work, c.config.max_batch_size), mut losses) {
-            .Done => c.state.with { mut s => s.in_flight = work.len() },
+        let cancelled = std.tasks.scope_cancelled()
+        if cancelled || left_ms(deadline) == 0 {
+            requeue(c, [], mut work)
+            return .Some(if cancelled { "shutdown_cancelled" } else { "shutdown_timeout" })
+        }
+        match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses) {
+            .Done => c.state.with { mut s =>
+                s.in_flight = work.len()
+                s.retry_at_ns = 0
+            },
             .Cancelled { events } => {
                 requeue(c, events, mut work)
-                return
+                return .Some("shutdown_cancelled")
+            },
+            .Outage { reason, cooldown_ms } => {
+                let retry_at_ns = std.sys.Clock.now() + cooldown_ms * 1_000_000
+                c.state.with { mut s => s.retry_at_ns = retry_at_ns }
+                requeue(c, [], mut work)
+                return .Some(reason.clone())
             },
         }
     }
+    .None
 }
 
 /// Puts undelivered events back ahead of those captured since.
@@ -203,14 +253,16 @@ priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) 
 
 /// Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the
 /// queue reaches `Config.flush_at`, so `capture` never waits for the network. Returns after a
-/// last flush.
+/// last flush, which is cancelled after `Config.shutdown_timeout_ms`. What it could not send
+/// stays queued.
 @inline
 pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
     needs { Services, std.tasks.Tasks } fails E {
     c.state.with { mut s => s.background = has_threads() }
+    let stopped = std.sync.Semaphore.new(0)
     scope {
-        let worker = fork { flush_loop(c) }
-        defer stop_background(c, move worker)
+        let worker = fork { flush_loop(c, stopped) }
+        defer stop_background(c, stopped, move worker)
         body()?
     }
 }
@@ -218,27 +270,43 @@ pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fa
 /// WebAssembly has one thread, on which a forked task runs to its end before the fork returns.
 priv fn has_threads() -> bool { !(std.os.target() is .Wasm) }
 
-priv fn stop_background(c: Client, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { Services, std.tasks.Tasks } {
+priv fn stop_background(c: Client, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>) needs { Services, std.tasks.Tasks } {
     c.state.with { mut s => s.background = false }
-    if has_threads() { let _ = c.signals.send(.Stop) } else { c.flush() }
-    std.tasks.Task.join_ok(move worker)
+    if !has_threads() {
+        let _ = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Automatic)
+        std.tasks.Task.join_ok(move worker)
+        return
+    }
+    // A full channel wakes the worker as well.
+    let _ = c.wake.try_send(())
+    let timeout = std.time.nanos(c.config.shutdown_timeout_ms.saturating_mul(1_000_000))
+    if stopped.acquire_timeout(1, timeout) { std.tasks.Task.join_ok(move worker) }
+    else { std.tasks.Task.cancel(move worker) }
 }
 
-priv fn flush_loop(c: Client) needs { Services } {
+priv fn flush_loop(c: Client, stopped: std.sync.Semaphore) needs { Services } {
     if !has_threads() { return }
     let interval_ns = std.num.max(c.config.flush_interval_ms, 1) * 1_000_000
     while true {
-        let stop = c.signals.recv_timeout(interval_ns) is .Ok(.Stop)
-        c.flush()
-        if stop { return }
+        let _ = c.wake.recv_timeout(interval_ns)
+        let stop = !c.state.with({ mut s => s.background })
+        flush_automatically(c)
+        if stop || std.tasks.scope_cancelled() { break }
     }
+    stopped.release(1)
 }
 
-/// Sends what is queued and releases the client.
+/// Sends what is queued and releases the client. Takes at most `Config.shutdown_timeout_ms`, and
+/// reports what it could not send as lost.
 pub fn Client.shutdown(move c: Client) needs { Services } {
-    c.flush()
-    let Client { state, reported, signals, .. } = move c
-    let _ = std.sync.Mutex.into_inner(move state)
+    let left = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
+    let Client { state, reported, wake, .. } = move c
+    let State { queue, .. } = std.sync.Mutex.into_inner(move state)
+    if left is .Some(reason) {
+        let events: Vec<LostEvent> = []
+        while queue.pop_front() is .Some(e) { events.push(lost_event(e, reason)) }
+        if !events.is_empty() { Reporter.lost(Loss { kind: .Local, status: .None, events }) }
+    }
     let _ = std.sync.Mutex.into_inner(move reported)
-    std.sync.Channel.release(move signals)
+    std.sync.Channel.release(move wake)
 }
