@@ -1,13 +1,17 @@
-// Runs web/browser in a browser against a mock server on another origin.
-// Usage: node scripts/test-web.mjs <cases.wasm> <browser executable>
+// Runs web/browser against a mock server on another origin.
+// Usage: node scripts/test-web.mjs <cases.wasm> <host> <command>, where the host is
+//   worker   a browser's Web Worker, with posthog.js
+//   page     a browser page, with posthog-async.js
+//   cli      node, bun or "deno run -A", with posthog-async.js
+//   workerd  Cloudflare's runtime, with posthog-async.js
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-const [wasm, browser] = process.argv.slice(2);
+const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
 const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "flags", "flags down"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
@@ -44,55 +48,107 @@ const api = createServer(async (request, response) => {
   reply(200, '{"results":{}}');
 });
 
-let finish;
-const finished = new Promise((resolve) => (finish = resolve));
-const files = {
-  "/worker.js": ["text/javascript", new URL("web/browser/worker.js", root)],
-  "/posthog.js": ["text/javascript", new URL("web/posthog.js", root)],
-  "/cases.wasm": ["application/wasm", wasm],
-};
-const page = createServer(async (request, response) => {
-  if (request.url === "/done") {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    response.end();
-    return finish(JSON.parse(Buffer.concat(chunks)));
-  }
-  if (files[request.url]) {
-    const [type, file] = files[request.url];
-    return response.writeHead(200, { "Content-Type": type }).end(await readFile(file));
-  }
-  const input = JSON.stringify({ names, host: `http://127.0.0.1:${api.address().port}` });
-  response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><script type="module">
-    const done = (results) => fetch("/done", { method: "POST", body: JSON.stringify(results) });
-    const worker = new Worker("worker.js", { type: "module" });
-    worker.onmessage = ({ data }) => done(data);
-    worker.onerror = ({ message }) => done({ worker: message });
-    worker.postMessage(${input});
-  </script>`);
-});
-
 await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
-await new Promise((resolve) => page.listen(0, "localhost", resolve));
-const url = `http://localhost:${page.address().port}/`;
-const profile = await mkdtemp(join(tmpdir(), "posthog-web-"));
-let args = ["--headless=new", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", url];
-if (/firefox/i.test(browser)) {
-  await writeFile(join(profile, "user.js"), 'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n');
-  args = ["--headless", "--no-remote", "--profile", profile, url];
+const input = { names, host: `http://127.0.0.1:${api.address().port}` };
+const work = await mkdtemp(join(tmpdir(), "posthog-web-"));
+await copyFile(wasm, join(work, "cases.wasm"));
+for (const file of ["posthog.js", "posthog-async.js"]) await copyFile(new URL(`web/${file}`, root), join(work, file));
+for (const file of ["worker.js", "async.js", "cli.mjs", "workerd.mjs", "workerd.capnp"]) {
+  await copyFile(new URL(`web/browser/${file}`, root), join(work, file));
 }
-const child = spawn(browser, args, { stdio: "ignore", env: { ...process.env, TZ: "America/Sao_Paulo" } });
-const timer = setTimeout(() => finish({ browser: "gave no result within 60 s" }), 60_000);
-const results = await finished;
-clearTimeout(timer);
-const exited = new Promise((resolve) => child.once("exit", resolve));
-child.kill();
-await exited;
-await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+
+/** Starts `command`, and stops it once `results` settles or a minute has passed. */
+async function during(args, results, stdio = ["ignore", "pipe", "inherit"]) {
+  const child = spawn(command, args, { stdio, env: { ...process.env, TZ: "America/Sao_Paulo" } });
+  const exited = new Promise((resolve) => child.once("close", resolve));
+  child.once("error", (error) => console.error(String(error)));
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, 60_000, { host: "gave no result within 60 s" })));
+  try {
+    return await Promise.race([results(child), late]);
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+    await exited;
+  }
+}
+
+async function inBrowser() {
+  let finish;
+  const finished = new Promise((resolve) => (finish = resolve));
+  const scripts = {
+    worker: `const worker = new Worker("worker.js", { type: "module" });
+      worker.onmessage = ({ data }) => done(data);
+      worker.onerror = ({ message }) => done({ worker: message });
+      worker.postMessage(input);`,
+    page: `import { runCases } from "./async.js";
+      let ticks = 0;
+      setInterval(() => ticks++, 50);
+      const results = await runCases(await WebAssembly.compileStreaming(fetch("cases.wasm")), input.names, input.host);
+      done({ ...results, "the page stays responsive": ticks > 10 ? "ok" : "failed" });`,
+  };
+  const page = createServer(async (request, response) => {
+    if (request.url === "/done") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      response.end();
+      return finish(JSON.parse(Buffer.concat(chunks)));
+    }
+    if (request.url === "/") {
+      return response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><script type="module">
+        const done = (results) => fetch("/done", { method: "POST", body: JSON.stringify(results) });
+        window.onunhandledrejection = ({ reason }) => done({ page: String(reason) });
+        const input = ${JSON.stringify(input)};
+        ${scripts[host]}
+      </script>`);
+    }
+    const type = request.url.endsWith(".wasm") ? "application/wasm" : "text/javascript";
+    const file = await readFile(join(work, request.url)).catch(() => null);
+    response.writeHead(file ? 200 : 404, { "Content-Type": type }).end(file);
+  });
+  await new Promise((resolve) => page.listen(0, "localhost", resolve));
+  const url = `http://localhost:${page.address().port}/`;
+  const profile = await mkdtemp(join(tmpdir(), "posthog-web-profile-"));
+  let args = ["--headless=new", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", url];
+  if (/firefox/i.test(command)) {
+    await writeFile(join(profile, "user.js"), 'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n');
+    args = ["--headless", "--no-remote", "--profile", profile, url];
+  }
+  const results = await during(args, () => finished, "ignore");
+  await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  page.closeAllConnections();
+  page.close();
+  return results;
+}
+
+async function printed(child) {
+  let output = "";
+  for await (const chunk of child.stdout) output += chunk;
+  return JSON.parse(output.trim().split("\n").at(-1) || '{"host":"printed nothing"}');
+}
+
+async function served() {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch("http://127.0.0.1:8798/", { method: "POST", body: JSON.stringify(input) });
+      return response.ok ? await response.json() : { host: await response.text() };
+    } catch (error) {
+      if (attempt === 50) return { host: String(error) };
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+}
+
+const hosts = {
+  worker: inBrowser,
+  page: inBrowser,
+  cli: () => during([...commandArgs, join(work, "cli.mjs"), join(work, "cases.wasm"), JSON.stringify(input)], printed),
+  workerd: () => during(["serve", join(work, "workerd.capnp")], served, ["ignore", "ignore", "inherit"]),
+};
+const results = await hosts[host]();
+await rm(work, { recursive: true, force: true });
 api.closeAllConnections();
 api.close();
-page.closeAllConnections();
-page.close();
 
 const sentTo = (path) => requests.filter((r) => r.path === path);
 const events = (path) => sentTo(path).map((r) => r.body.batch.map((e) => e.event).join());
