@@ -308,7 +308,7 @@ app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.mem
 ```
 
 - It has to be a worker, because the SDK waits for each response. On a page that would freeze the page, so `posthogImports` refuses.
-- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page can close: events still in the queue are lost.
+- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. If that last flush runs into `shutdown_timeout_ms`, the batch it was sending is lost. Call `flush` before the page can close: events still in the queue are lost.
 - Set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
 - Caught errors have a type and a message, but no stack trace: Blood writes no line numbers into WebAssembly files, and PostHog cannot read WebAssembly symbols. `supervise` is not available.
