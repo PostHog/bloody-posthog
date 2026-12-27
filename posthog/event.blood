@@ -12,16 +12,38 @@ pub struct Event {
     priv set: Vec<Entry> = [],
     priv set_once: Vec<Entry> = [],
     priv groups: Vec<Entry> = [],
+    priv group_set: Vec<Entry> = [],
     priv flags: Vec<Entry> = [],
     priv timestamp: Option<std.time.Timestamp> = .None,
     priv uuid: Option<str> = .None,
     priv disable_geoip: Option<bool> = .None,
     priv unserializable: bool = false,
+    /// Why the event cannot be sent, when it was built from missing ids.
+    priv invalid: str = "",
 }
 
 /// A blank `distinct_id` sends the event without a person profile, under a generated id.
 pub fn Event.new(distinct_id: str, name: str) -> Event {
     Event { distinct_id: distinct_id.clone(), name: name.clone() }
+}
+
+/// Updates a person's properties, set with `with_person_property`.
+pub fn Event.identify(distinct_id: str) -> Event { Event.new(distinct_id, "$$identify") }
+
+/// Links `alias`, another id of the same person, to `distinct_id`.
+pub fn Event.alias(distinct_id: str, alias: str) -> Event {
+    let e = Event.new(distinct_id, "$$create_alias").with("distinct_id", distinct_id).with("alias", alias)
+    if blank(distinct_id) || blank(alias) { e.invalid = "missing_distinct_id" }
+    e
+}
+
+/// Updates a group's properties, set with `with_group_property`. Sent under an id made from the
+/// group unless `with_distinct_id` gives another.
+pub fn Event.group_identify(group_type: str, group_key: str) -> Event {
+    let e = Event.new("$$${group_type}_$group_key", "$$groupidentify")
+        .with("$$group_type", group_type).with("$$group_key", group_key).with("$$group_set", std.json.object().finish())
+    if blank(group_type) || blank(group_key) { e.invalid = "missing_group" }
+    e
 }
 
 pub fn Event.with<T: std.Json>(move e: Event, key: str, value: T) -> Event {
@@ -41,6 +63,13 @@ pub fn Event.with_person_property_once<T: std.Json>(move e: Event, key: str, val
     e
 }
 
+/// Sets a property of the group in `Event.group_identify`.
+pub fn Event.with_group_property<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+    if to_value(value) is .Some(v) { put_entry(mut e.group_set, key, v.clone()) } else { e.unserializable = true }
+    e
+}
+
+/// Attributes the event to a group.
 pub fn Event.with_group(move e: Event, group_type: str, group_key: str) -> Event {
     put_entry(mut e.groups, group_type, text_value(group_key))
     e
@@ -132,6 +161,7 @@ priv fn merge_all_typed(mut e: Event) {
     merge_typed(mut e.properties, "$$set", std.mem.take(mut e.set))
     merge_typed(mut e.properties, "$$set_once", std.mem.take(mut e.set_once))
     merge_typed(mut e.properties, "$$groups", std.mem.take(mut e.groups))
+    merge_typed(mut e.properties, "$$group_set", std.mem.take(mut e.group_set))
 }
 
 /// Takes `$session_id` or `$window_id` out of the properties. Capture rejects the whole request

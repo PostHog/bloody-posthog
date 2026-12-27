@@ -64,6 +64,9 @@ priv fn capture_once(c: Client, key: str, move event: Event, shape: Shape) needs
     if submit(c, move event, shape) is .Refused {
         c.reported.with { mut r => let _ = r.keys.remove(key) }
     }
+    // A read must not wait for the network, so without a background flush the events stay
+    // queued for the next `capture`, `evaluate_flags`, `flush` or `shutdown`.
+    let _ = wake_background(c)
 }
 
 /// A key no other combination of parts can produce.

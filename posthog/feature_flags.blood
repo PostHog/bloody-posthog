@@ -29,7 +29,8 @@ pub struct FlagRead {
     pub send_feature_flag_events: bool = true,
 }
 
-/// Evaluates feature flags with one request to PostHog. Never fails: when the request does, or
+/// Evaluates feature flags with one request to PostHog. Reads only queue their events, so this
+/// also sends the queue when it is due. Never fails: when the request does, or
 /// the client is disabled, or the distinct id is blank, every flag reads as missing.
 pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEvaluations from { c } needs { Services } {
     let nothing_wanted = if context.flag_keys is .Some(keys) { keys.is_empty() } else { false }
@@ -40,6 +41,7 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
         for key in context.unserializable {
             Reporter.warn("flag property `$key` cannot be written as JSON; flags are evaluated without it")
         }
+        send_if_due(c)
         request_flags(c, flags_body(context, c.project_token, c.config.disable_geoip), context.flag_keys)
     } else { FlagsResponse {} }
     let FlagsResponse { records, request_id, evaluated_at, errors, minimal_events } = move response

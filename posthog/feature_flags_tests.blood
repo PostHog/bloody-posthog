@@ -440,3 +440,43 @@ test "remembered reads are bounded, oldest first" {
     assert !remember(mut r, "k5")
     assert r.keys.len() == MAX_REMEMBERED_READS
 }
+
+test "a flag read never waits for the network" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS), reply(503, ""), reply(503, ""), reply(503, ""), reply(503, "")]) } {
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        let flags = c.evaluate_flags(user())
+        assert flags.is_enabled("on")
+        assert !flags.is_enabled("off")
+        assert std.sys.Clock.Test.reading() == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        c.shutdown()
+    }
+}
+
+test "evaluating flags sends the events that earlier reads queued" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS), ok("{\"results\":{}}"), flags_reply(V1_FLAGS)]) } {
+        let c = Client.new("phc_test", Config { flush_at: 2, ..config() })
+        let flags = c.evaluate_flags(user())
+        for key in ["on", "off", "color"] { let _ = flags.get_flag(key) }
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.evaluate_flags(user()).keys().len() == 3
+        assert c.pending() == 0
+        assert names(1) == "$CALLED,$CALLED,$CALLED"
+        c.shutdown()
+    }
+}
+
+test "a background flush sends the events of flag reads" {
+    provide { Recording, BeforeSend.None, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_at: 2, flush_interval_ms: 60_000, ..config() })
+        let left = c.with_background_flush() {
+            let flags = c.evaluate_flags(user())
+            for key in ["on", "off"] { let _ = flags.get_flag(key) }
+            let waited: u64 = 0
+            while c.pending() > 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
+            c.pending()
+        }
+        c.shutdown()
+        assert left == 0
+    }
+}

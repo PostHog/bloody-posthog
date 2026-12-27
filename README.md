@@ -50,7 +50,7 @@ pub fn main() {
 - `flush` sends the queue and waits for the result. `shutdown` does the same and releases the client. The compiler refuses a program that can skip `shutdown`.
 - Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
 
-The capture that fills the queue to `flush_at` sends it before returning. To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
+The capture that fills the queue to `flush_at` sends it before returning. During an outage that takes until the retries run out, up to a minute with the default settings. To keep captures off the network, run your program inside `with_background_flush`, which also flushes every `flush_interval_ms`:
 
 ```blood
 client.with_background_flush() {
@@ -70,6 +70,14 @@ client.with_background_flush() {
 | `with_timestamp`, `with_uuid`, `with_geoip_disabled` | the event's own time, uuid or GeoIP setting |
 
 Timestamps are always sent in UTC.
+
+To update a person or a group, or to link two ids of one person, capture one of these:
+
+```blood
+let _ = client.capture(posthog.Event.identify("user-1").with_person_property("plan", "pro"))
+let _ = client.capture(posthog.Event.alias("user-1", "anonymous-7"))
+let _ = client.capture(posthog.Event.group_identify("company", "acme").with_group_property("tier", "team"))
+```
 
 An event with a blank distinct id is sent under a generated id, without a person profile. `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and `$set_once` turn person processing on unless you set `process_person_profile` to `false`.
 
@@ -121,7 +129,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 - `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
 - `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
 
-`is_enabled` and `get_flag` send a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also send `$experiment_exposure`. For a read that should not count, pass `send_feature_flag_events: false`:
+`is_enabled` and `get_flag` never wait for the network. They queue a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also queue `$experiment_exposure`. Without `with_background_flush`, a full queue is sent by the next `capture` or `evaluate_flags`. For a read that should not count, pass `send_feature_flag_events: false`:
 
 ```blood
 flags.is_enabled("new-checkout", send_feature_flag_events: false)
@@ -172,9 +180,9 @@ pub fn main() {
 
 The hook sees the event with the defaults and the SDK's properties filled in, and nothing is added after it. It runs inside `capture`, which returns `None` for an event the hook drops. Read an event with `name`, `distinct_id`, `property` and `option`. Change it with `with_name`, `with_distinct_id`, `without`, `without_option` and the methods above. Change settings through `with_option`: a legacy property such as `$process_person_profile` does not replace an option that is already set. A hook that renames an event to `$identify` or a similar one must set `process_person_profile` itself.
 
-### Lost events
+### Lost events and failed flag requests
 
-The SDK writes one line to stderr when events are lost, without event content. To handle losses in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`.
+The SDK writes one line to stderr when events are lost, without event content, and one when a flags request fails. To handle these in code, write a `posthog.Reporter` layer and provide it inside `posthog.Live`, like a `BeforeSend` layer. `lost` receives each event's uuid, name and reason, such as `http_401` or PostHog's own `invalid_options`. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. A failed flags request loses no events: its flags read as missing, and the reads say why in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 

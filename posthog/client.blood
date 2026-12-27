@@ -80,6 +80,10 @@ priv fn is_refused(event: Event) -> bool needs { Reporter } {
         refuse("", "missing_event_name")
         return true
     }
+    if !event.invalid.is_empty() {
+        refuse(event.name, event.invalid)
+        return true
+    }
     if event.unserializable {
         refuse(event.name, "unserializable_property")
         return true
@@ -93,7 +97,11 @@ priv fn is_refused(event: Event) -> bool needs { Reporter } {
 /// The event that fills the queue to `Config.flush_at` sends the queue before returning, unless
 /// `with_background_flush` is running to do it on another task.
 pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
-    if submit(c, move event, Shape {}) is .Queued { uuid } { .Some(uuid.clone()) } else { .None }
+    let submitted = submit(c, move event, Shape {})
+    if submitted is .Queued { uuid } {
+        send_if_due(c)
+        .Some(uuid.clone())
+    } else { .None }
 }
 
 priv enum Submitted {
@@ -101,6 +109,18 @@ priv enum Submitted {
     /// `BeforeSend` dropped it.
     Discarded,
     Refused,
+}
+
+/// Sends the queue once it holds `Config.flush_at` events, on the background task if there is one.
+priv fn send_if_due(c: Client) needs { Services } {
+    if !wake_background(c) && c.state.with({ mut s => s.queue.len() >= c.config.flush_at }) { c.flush() }
+}
+
+/// Wakes the background flush when the queue is full enough. Returns whether there is one.
+priv fn wake_background(c: Client) -> bool {
+    let (due, background) = c.state.with { mut s => (s.queue.len() >= c.config.flush_at, s.background) }
+    if due && background { let _ = c.signals.try_send(.Flush) }
+    background
 }
 
 /// Queues `event`, trimmed to `shape` before `BeforeSend` sees it.
@@ -122,23 +142,19 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
     }
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
     let queued = to_wire(move final, uuid)
-    let (accepted, warn, due, background) = c.state.with { mut s =>
+    let (accepted, warn) = c.state.with { mut s =>
         if s.queue.len() + s.in_flight >= c.config.max_queue_size {
             let first = !s.full_warned
             s.full_warned = true
-            (false, first, false, s.background)
+            (false, first)
         } else {
             s.queue.push_back(move queued)
             s.full_warned = false
-            (true, false, s.queue.len() >= c.config.flush_at, s.background)
+            (true, false)
         }
     }
     if warn { Reporter.warn("the event queue is full; dropping new events") }
     if !accepted { return .Refused }
-    if due {
-        if background { let _ = c.signals.try_send(.Flush) }
-        else { c.flush() }
-    }
     .Queued { uuid }
 }
 

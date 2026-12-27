@@ -12,18 +12,29 @@ runs:
         case "$RUNNER_OS-$RUNNER_ARCH" in
           Linux-X64) target=linux-x86_64 sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
           macOS-ARM64) target=macos-arm64 sha=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+          Windows-X64) target=windows-x86_64 sha=5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914 ;;
           *) echo "::error::no pinned Blood toolchain for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
         esac
-        archive="$RUNNER_TEMP/blood.tar.gz"
+        ext=tar.gz
+        [ "$RUNNER_OS" = Windows ] && ext=zip
+        archive="$RUNNER_TEMP/blood.$ext"
         curl -fsSL --retry 5 --retry-all-errors -o "$archive" \
-          "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$target.tar.gz"
-        echo "$sha  $archive" | shasum -a 256 -c -
+          "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$target.$ext"
+        actual=$(openssl dgst -sha256 -r "$archive" | cut -d' ' -f1)
+        [ "$actual" = "$sha" ] || { echo "::error::checksum mismatch for $target"; exit 1; }
         dir="$HOME/.blood/toolchains/v$VERSION"
         mkdir -p "$dir"
-        tar -xzf "$archive" -C "$dir"
+        if [ "$RUNNER_OS" = Windows ]; then
+          # Git Bash has no unzip and its own tar cannot read a zip.
+          "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$dir")"
+          cygpath -w "$dir/bin" >> "$GITHUB_PATH"
+          "$dir/bin/blood" --version
+        else
+          tar -xzf "$archive" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+        fi
         rm "$archive"
-        echo "$dir" >> "$GITHUB_PATH"
-        "$dir/blood" --version
 
     - name: Cache Blood packages
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

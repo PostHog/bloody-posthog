@@ -791,3 +791,46 @@ test "a background flush delivers and passes on a failure of its body" {
         assert names(1) == "B"
     }
 }
+
+test "identify, alias and group identify build their events" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { defaults: Defaults.new().with_option("process_person_profile", false), ..config() })
+        let _ = c.capture(Event.identify("user-1").with_person_property("active", false).with_person_property_once("first", 0u64))
+        let _ = c.capture(Event.alias("user-1", "anon-1"))
+        let _ = c.capture(Event.group_identify("company", "acme").with_group_property("tier", "team").with_group_property("$$group_key", "literal"))
+        let _ = c.capture(Event.group_identify("company", "bare").with_distinct_id("user-1"))
+        let _ = c.capture(Event.identify(" ").with_person_property("a", 1u64))
+        c.shutdown()
+        assert names(0) == "$$identify,$$create_alias,$$groupidentify,$$groupidentify,$$identify"
+        for i in ["0", "1", "2", "3"] { assert at(0, "batch/$i/options/process_person_profile") == "true" }
+        assert at(0, "batch/0/distinct_id") == "\"user-1\""
+        assert at(0, "batch/0/properties/$$set") == r#"{"active":false}"#
+        assert at(0, "batch/0/properties/$$set_once") == r#"{"first":0}"#
+        assert at(0, "batch/1/distinct_id") == "\"user-1\""
+        assert at(0, "batch/1/properties/alias") == "\"anon-1\""
+        assert at(0, "batch/1/properties/distinct_id") == "\"user-1\""
+        assert at(0, "batch/2/distinct_id") == "\"$$company_acme\""
+        assert at(0, "batch/2/properties/$$group_type") == "\"company\""
+        assert at(0, "batch/2/properties/$$group_key") == "\"acme\""
+        assert at(0, "batch/2/properties/$$group_set") == r#"{"tier":"team","$group_key":"literal"}"#
+        assert at(0, "batch/3/distinct_id") == "\"user-1\""
+        assert at(0, "batch/3/properties/$$group_set") == "{}"
+        assert canonical_uuid(at(0, "batch/4/distinct_id").replace("\"", "")).is_some()
+        assert at(0, "batch/4/options/process_person_profile") == "false"
+    }
+}
+
+test "an alias or group without its ids is dropped" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        for e in [Event.alias("", "a"), Event.alias("a", " "), Event.group_identify("", "k"), Event.group_identify("t", "")] {
+            assert c.capture(e.clone()).is_none()
+        }
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert Recorded.losses() == [
+            "Local 0 $$create_alias:missing_distinct_id", "Local 0 $$create_alias:missing_distinct_id",
+            "Local 0 $$groupidentify:missing_group", "Local 0 $$groupidentify:missing_group",
+        ]
+    }
+}
