@@ -196,7 +196,7 @@ pub fn main() -> u8 {
 
 ### Readable stack traces
 
-PostHog needs the program's debug symbols to show functions, files and lines. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
+A trap shows its function, file and line without any setup, except that text cut inside a character (`utf8_boundary`) may show the file and line only in its message. In a program built with `--symbols`, a crash also shows the functions that led to it. For the file and line of every frame, and for the stack traces of caught errors, PostHog needs the program's debug symbols. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
 
 ```sh
 blood build app.main --release --symbols -o app
@@ -209,7 +209,7 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 `--include-source` also uploads the source files, so that PostHog shows the code around each line. Symbols belong to one exact build: release the binary that this command made.
 
-Without `--symbols`, Linux builds have no id to match symbols by, so their errors and crashes are reported without a stack trace. After uploading, you can `strip` a Linux program: it keeps its id.
+Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
 Stack traces work on macOS and on Linux with glibc.
 
