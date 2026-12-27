@@ -246,7 +246,7 @@ POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-su
 
 - Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
 - The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
-- Reports have no stack trace, only the file and line of a trap. They carry the program's file name as `program`, and not its arguments or environment.
+- Reports have no stack trace, only the file and line of a trap. They carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
 - A program that calls `supervise` itself, or is another `posthog-supervise`, reports the crash instead, so it is reported once.
 
 ### Readable stack traces
@@ -273,7 +273,7 @@ Stack traces work on macOS and on Linux with glibc.
 Only error tracking is limited on Windows:
 
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program.
+- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program, with its environment as it is.
 
 ### Default properties
 

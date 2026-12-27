@@ -78,15 +78,17 @@ priv fn take_over() needs { std.sys.Process, std.sys.Stdio } {
 pub fn supervise_program(command: Vec<str>, project_token: str, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let program = std.sys.argv_command(command)
-    if !can_supervise() {
-        let child = start(move program, WRAPPED, .Inherit)?
-        return exit_status(child.wait() ?? .Unknown)
-    }
+    if !can_supervise() { return run_only(move program)? }
     let wrapped = take_wrapped()
-    let child = start(move program, WRAPPED, .Capture)?
+    let child = start(move program, .Some(WRAPPED), .Capture)?
     if wrapped { take_over() }
     let pid = child.pid().to_u64()
     report_program(project_token, move config, pid, watch(move child))
+}
+
+priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let child = start(move program, .None, .Inherit)?
+    exit_status(child.wait() ?? .Unknown)
 }
 
 priv fn report_program(project_token: str, move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
@@ -116,18 +118,18 @@ priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
 priv fn start_copy() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = std.os.args()
-    start(move command, SUPERVISED, .Capture)?
+    start(move command, .Some(SUPERVISED), .Capture)?
 }
 
-/// Starts `command` with `mark` set in its environment.
-priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+/// Starts `command`, with `mark` set in its environment when it is to be watched.
+priv fn start(move command: std.sys.Command, move mark: Option<str>, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
-        if std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
+        if mark.is_some() && std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
         env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
     }
-    env.push("$mark=1")
+    if mark is .Some(name) { env.push("$name=1") }
     command.env = .Some(env)
     std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr, own_group: false, reset_sigpipe: false,

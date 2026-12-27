@@ -264,6 +264,18 @@ test "the end of another program is reported without this program's image" {
     }
 }
 
+test "a program that is only run keeps its environment" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Test, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("BLOOD_BACKTRACE", "7")
+        let script = "[ -z \"$$POSTHOG_WRAPPED\" ] && exit \"$${BLOOD_BACKTRACE:-1}\""
+        assert run_only(std.sys.argv_command(["/bin/sh", "-c", script]))? == 7
+        // A watched program is told so, and always prints its backtrace.
+        let watched = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), .Some(WRAPPED), .Inherit)?
+        assert exit_status(watched.wait()?) == 11
+    }
+}
+
 /// Reads the stack of this test for real.
 @inline(never)
 priv fn trace_twice() -> Vec<u64> needs { StackTrace } {
