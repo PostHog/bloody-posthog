@@ -29,13 +29,12 @@ priv fn whole_batch(kind: LossKind, status: Option<u16>, events: Vec<Queued>, re
     Loss { kind, status, events: [lost_event(e, reason) for e in events] }
 }
 
-priv fn envelope(events: Vec<Queued>, created_at: str, historical_migration: bool) -> std.bytes.Bytes {
+priv fn envelope(events: Vec<Queued>, created_at: str) -> std.bytes.Bytes {
     let size: u64 = 128
     for e in events { size = size + e.json.len() + 1 }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_byte('{')
     push_text_field(mut out, "created_at", created_at)
-    if historical_migration { out.push_str(",\"historical_migration\":true") }
     out.push_str(",\"batch\":[")
     for i in 0..events.len() {
         if i > 0 { out.push_byte(',') }
@@ -196,10 +195,10 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, mut losses: Vec<Loss>) -> De
     let pending = move batch
     let created_at = wire_time(std.sys.Clock.wall())
     let request_id = new_uuid()
-    let attempts = std.num.min(c.config.max_retries, MAX_RETRIES_LIMIT) + 1
+    let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
     let reasons: Vec<str> = []
     loop (attempt: u64 = 1) {
-        let plain = envelope(pending, created_at, c.config.historical_migration)
+        let plain = envelope(pending, created_at)
         let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
         let retry_after: Option<u64> = .None
         let status: Option<u16> = .None

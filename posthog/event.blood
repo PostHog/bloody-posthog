@@ -29,13 +29,13 @@ pub fn Event.with<T: std.Json>(move e: Event, key: str, value: T) -> Event {
 }
 
 /// Sets a person property.
-pub fn Event.with_set<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+pub fn Event.with_person_property<T: std.Json>(move e: Event, key: str, value: T) -> Event {
     if to_value(value) is .Some(v) { put_entry(mut e.set, key, v.clone()) } else { e.unserializable = true }
     e
 }
 
 /// Sets a person property unless the person already has it.
-pub fn Event.with_set_once<T: std.Json>(move e: Event, key: str, value: T) -> Event {
+pub fn Event.with_person_property_once<T: std.Json>(move e: Event, key: str, value: T) -> Event {
     if to_value(value) is .Some(v) { put_entry(mut e.set_once, key, v.clone()) } else { e.unserializable = true }
     e
 }

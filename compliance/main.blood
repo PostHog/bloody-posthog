@@ -11,7 +11,6 @@ struct Init {
     max_retries: Option<u64>,
     enable_compression: Option<bool>,
     disable_geoip: Option<bool>,
-    historical_migration: Option<bool>,
     super_properties: Option<std.json.Value>,
     before_send: Option<BeforeSend>,
 }
@@ -135,10 +134,9 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
             host: req.host.clone(),
             flush_at: req.flush_at ?? defaults.flush_at,
             flush_interval_ms: req.flush_interval_ms ?? defaults.flush_interval_ms,
-            max_retries: req.max_retries ?? defaults.max_retries,
+            request_capture_max_retries: req.max_retries ?? defaults.request_capture_max_retries,
             compression: if req.enable_compression ?? false { .Gzip } else { .None },
             disable_geoip: req.disable_geoip ?? false,
-            historical_migration: req.historical_migration ?? false,
             defaults: shared,
             ..defaults
         }))))
@@ -230,7 +228,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
                 adapter_version: "1.0.0",
                 capabilities: [
                     "capture_v1", "event_options", "event_uuid_override", "bounded_retries", "disable_geoip",
-                    "historical_migration", "reported_drops", "log_capture", "generated_payloads", "fail_open", "property_layers",
+                    "reported_drops", "log_capture", "generated_payloads", "fail_open", "property_layers",
                     "encoding_gzip",
                 ],
             }),

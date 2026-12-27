@@ -22,12 +22,11 @@ pub struct Config {
     /// Events held in memory, including those being sent. New events are dropped beyond it.
     pub max_queue_size: u64 = 10_000,
     /// Resends after the first attempt, at most 10.
-    pub max_retries: u64 = 3,
+    pub request_capture_max_retries: u64 = 3,
     pub request_capture_timeout_ms: u64 = 15_000,
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
-    pub historical_migration: bool = false,
     pub defaults: Defaults = Defaults.new(),
     /// Accept every call and send nothing, for tests.
     pub disabled: bool = false,

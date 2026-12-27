@@ -30,3 +30,7 @@ runs:
       with:
         path: ~/.cache/blood/v1/pkgs
         key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+    - name: Fetch packages
+      shell: bash
+      run: blood pkg fetch

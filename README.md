@@ -65,10 +65,13 @@ client.with_background_flush() {
 | Method | Sets |
 | --- | --- |
 | `with(key, value)` | a property, from any `std.Json` value |
-| `with_set`, `with_set_once` | person properties |
+| `with_person_property(key, value)` | a person property (`$set`) |
+| `with_person_property_once(key, value)` | a person property the person does not have yet (`$set_once`) |
 | `with_group(type, key)` | a group |
 | `with_option(key, value)` | a capture option, such as `process_person_profile` |
 | `with_timestamp`, `with_uuid`, `with_geoip_disabled` | the event's own time, uuid or GeoIP setting |
+
+Timestamps are always sent in UTC.
 
 An event with a blank distinct id is sent under a generated id, without a person profile. `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and `$set_once` turn person processing on unless you set `process_person_profile` to `false`.
 
@@ -84,11 +87,10 @@ Write `$$` for a dollar sign in a Blood string: `"$$session_id"`.
 | `flush_interval_ms` | 5000 | only inside `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 5 MiB, unless one event is larger |
 | `max_queue_size` | 10000 | new events are dropped beyond it |
-| `max_retries` | 3 | at most 10 |
+| `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | |
 | `compression` | `.Gzip` | or `.None` |
 | `disable_geoip` | `true` | |
-| `historical_migration` | `false` | |
 | `defaults` | none | see [Default properties](#default-properties) |
 | `disabled` | `false` | for tests |
 

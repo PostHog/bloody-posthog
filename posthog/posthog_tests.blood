@@ -113,7 +113,6 @@ test "a capture reaches the v1 endpoint with its headers and envelope" {
         assert header(0, "Content-Encoding") == ""
 
         assert at(0, "created_at") == "\"1970-01-01T00:00:00.000Z\""
-        assert at(0, "historical_migration") == "absent"
         assert at(0, "api_key") == "absent"
         assert at(0, "batch/0/event") == "\"Signed Up\""
         assert at(0, "batch/0/uuid") == "\"$uuid\""
@@ -192,6 +191,16 @@ test "timestamps are UTC with at least three fractional digits" {
     assert wire_time(std.time.parse_rfc3339("2025-01-02T08:34:05.123456+05:30")?) == "2025-01-02T03:04:05.123456Z"
 }
 
+test "an event timestamp with an offset is sent in UTC" {
+    let at_event = std.time.parse_rfc3339("2025-01-02T08:34:05+05:30")?
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A").with_timestamp(at_event))
+        c.shutdown()
+        assert at(0, "batch/0/timestamp") == "\"2025-01-02T03:04:05.000Z\""
+    }
+}
+
 test "uuids are canonical, and unusable ones are replaced" {
     let want = "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e04"
     for form in [
@@ -229,7 +238,7 @@ test "person processing defaults" {
         let c = Client.new(config())
         let _ = c.capture(Event.new("  ", "Anonymous"))
         let _ = c.capture(Event.new("  ", "$$set"))
-        let _ = c.capture(named("$$set").with_set("plan", "pro"))
+        let _ = c.capture(named("$$set").with_person_property("plan", "pro"))
         let _ = c.capture(named("$$identify").with("$$process_person_profile", false))
         c.shutdown()
         assert canonical_uuid(at(0, "batch/0/distinct_id").replace("\"", "")).is_some()
@@ -244,7 +253,7 @@ test "typed person and group values merge over the same property" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let set = std.json.decode_value_bytes(r#"{"tier":"gold","source":"property"}"#, 10)?
         let c = Client.new(config())
-        let _ = c.capture(named("A").with("$$set", set).with_set("source", "typed").with_set_once("first", 1u64)
+        let _ = c.capture(named("A").with("$$set", set).with_person_property("source", "typed").with_person_property_once("first", 1u64)
             .with_group("company", "acme"))
         c.shutdown()
         assert at(0, "batch/0/properties/$$set") == r#"{"tier":"gold","source":"typed"}"#
@@ -301,7 +310,7 @@ test "the release id comes from the environment unless the event has one" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         std.sys.Env.Test.set("POSTHOG_RELEASE_ID", " rel-1 ")
         let c = Client.new(config())
-        let _ = c.capture(named("A").with_set("x", 1u64))
+        let _ = c.capture(named("A").with_person_property("x", 1u64))
         let _ = c.capture(named("B").with("$$release_id", "mine"))
         c.shutdown()
         assert at(0, "batch/0/properties/$$release_id") == "\"rel-1\""
@@ -392,7 +401,7 @@ test "only retry verdicts are resent, and drops are reported" {
 test "an event still on retry after the last attempt is exhausted" {
     let again = ok("{\"results\":{\"$U0\":{\"result\":\"retry\",\"details\":\"not_persisted\"}}}")
     provide { Fakes, http.Client.Stub(.empty()), Script([again.clone(), again.clone()]) } {
-        let c = Client.new(Config { max_retries: 1, ..config() })
+        let c = Client.new(Config { request_capture_max_retries: 1, ..config() })
         let _ = c.capture(named("A").with_uuid(U0))
         c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
@@ -516,9 +525,9 @@ test "the queue flushes at flush_at and is bounded" {
     }
 }
 
-test "gzip is the default, and historical migration is declared" {
+test "gzip is the default" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { project_token: "phc_test", historical_migration: true })
+        let c = Client.new(Config { project_token: "phc_test" })
         let _ = c.capture(named("A"))
         c.shutdown()
         assert header(0, "Content-Encoding") == "gzip"
@@ -528,7 +537,7 @@ test "gzip is the default, and historical migration is declared" {
         let decoder = std.compress.gzip.Decoder.new()
         let _ = decoder.push_bounded(raw, 1_000_000, mut plain)?
         let _ = decoder.finish(mut plain)?
-        assert std.text.from_utf8(plain)?.contains("\"historical_migration\":true,\"batch\":[{\"event\":\"A\"")
+        assert std.text.from_utf8(plain)?.contains("\"batch\":[{\"event\":\"A\"")
     }
 }
 
@@ -586,7 +595,7 @@ test "defaults fill only what the event leaves unset" {
                 .with_option("cookieless_mode", true),
         })
         let null = std.json.Value.Null
-        let _ = c.capture(named("A").with("plan", "pro").with("blocked", null).with_set("source", "call")
+        let _ = c.capture(named("A").with("plan", "pro").with("blocked", null).with_person_property("source", "call")
             .with_group("team", "sdk").with_option("cookieless_mode", null))
         let _ = c.capture(named("B").with("$$set", "not an object").with_option("cookieless_mode", false))
         c.shutdown()
@@ -642,7 +651,7 @@ priv fn rewrite(move e: Event) -> Option<Event> {
     if e.name() == "Secret" { return .None }
     let saw = e.property("plan") == .Some(text_value("free")) && e.property("$$is_server") == .Some(bool_value(true))
     .Some(e.with("saw_filled", saw).with("plan", "hook").without("$$is_server").without("$$lib")
-        .with_set("by", "hook").with_geoip_disabled(false).with("$$session_id", "s-1").with_uuid(U0.replace("c", "C")))
+        .with_person_property("by", "hook").with_geoip_disabled(false).with("$$session_id", "s-1").with_uuid(U0.replace("c", "C")))
 }
 
 test "before_send sees the filled event and has the last word" {
@@ -650,7 +659,7 @@ test "before_send sees the filled event and has the last word" {
         provide { Rewrite } {
             let c = Client.new(Config { project_token: "phc_test", compression: .None, defaults: Defaults.new().with("plan", "free") })
             assert c.capture(named("Secret")).is_none()
-            assert (c.capture(named("A").with_set("own", 1u64)) ?? "") == U0
+            assert (c.capture(named("A").with_person_property("own", 1u64)) ?? "") == U0
             c.shutdown()
         }
         assert names(0) == "A"
