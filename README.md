@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.4.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -265,14 +265,14 @@ The SDK writes one line to stderr when events are lost, without event content, a
 
 The queue is in memory. A process that traps or is killed loses it.
 
-## In the browser
+## WebAssembly
 
-Events, feature flags and caught errors also work in Blood programs compiled to WebAssembly for the browser. Add `posthog.web` next to `posthog` in `deps`:
+Events, feature flags and caught errors also work in Blood programs compiled to WebAssembly, in browsers and in JavaScript runtimes such as Node. Add `posthog.web` next to `posthog` in `deps`:
 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.4.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.5.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -293,25 +293,47 @@ pub fn checkout(token: [u8], user: [u8]) {
 }
 ```
 
-Build it with Clang and `wasm-ld` from LLVM 18 or later, and copy [`web/posthog.js`](web/posthog.js) next to the result:
+Build it with Clang and `wasm-ld` from LLVM 18 or later:
 
 ```sh
 blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
 ```
 
-Then load it in a [Web Worker](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API), with the functions from `posthog.js` as imports. [`example/web`](example/web) is a complete example.
+Then load it with one of the two files in [`web`](web), copied next to the result:
+
+| File | Runs in | Needs |
+| --- | --- | --- |
+| `posthog-async.js`, with `posthog.js` beside it | browser pages, Node 24 or later, Bun, Deno, Cloudflare Workers | [JSPI](https://github.com/WebAssembly/js-promise-integration), which lets WebAssembly wait for a promise. Check for `WebAssembly.Suspending` |
+| `posthog.js` alone | a browser's [Web Worker](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API) | nothing else, so it also works in browsers without JSPI |
+
+With `posthog-async.js`, exported functions that use the SDK return a promise:
+
+```js
+import { posthogAsync } from "./posthog-async.js";
+
+let app;
+const posthog = posthogAsync(() => app.memory);
+app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
+const checkout = posthog.wrap(app.checkout);
+await checkout(/* ... */);
+```
+
+- Wrap every export that uses the SDK, all with the same `posthogAsync`. Wrapped calls of one instance run one at a time, so a slow request holds up the next. On a server, create an instance for each request.
+
+With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
 
 ```js
 let app;
-const module = await WebAssembly.compileStreaming(fetch("app.wasm"));
 app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.memory) })).exports;
 ```
 
-- It has to be a worker, because the SDK waits for each response. On a page that would freeze the page, so `posthogImports` refuses.
-- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. If that last flush runs into `shutdown_timeout_ms`, the batch it was sending is lost. Call `flush` before the page can close: events still in the queue are lost.
-- Set `disable_geoip: false` to look up the location, since requests come from the user's own address.
+Some things differ from other platforms:
+
+- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. If that last flush runs into `shutdown_timeout_ms`, the batch it was sending is lost. Call `flush` before the page or program can close: events still in the queue are lost.
+- In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
 - Caught errors have a type and a message, but no stack trace: Blood writes no line numbers into WebAssembly files, and PostHog cannot read WebAssembly symbols. `supervise` is not available.
+- Programs built for WASI do not work, because Blood gives them no network.
 
 ## Develop
 
@@ -320,11 +342,12 @@ blood check && blood lint && blood test
 scripts/test-package.sh # installs the SDK from a Git tag, as a user does
 ```
 
-The browser tests need Clang, `wasm-ld` and a browser:
+The WebAssembly tests need Clang, `wasm-ld` and something to run in, listed in `scripts/test-web.mjs`:
 
 ```sh
 blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o cases.wasm
-node scripts/test-web.mjs cases.wasm "$(command -v google-chrome)" # or Firefox
+node scripts/test-web.mjs cases.wasm worker "$(command -v google-chrome)" # or Firefox
+node scripts/test-web.mjs cases.wasm cli node
 ```
 
 `compliance` is the adapter for the [SDK test harness](https://github.com/PostHog/posthog-sdk-test-harness):
@@ -338,7 +361,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.4.0 && git push origin v0.4.0`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.5.0 && git push origin v0.5.0`. The tag is the release.
 
 ## License
 
