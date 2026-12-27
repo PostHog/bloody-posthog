@@ -43,7 +43,8 @@ pub fn supervise(project_token: str, move config: Config = Config {}, body: || -
 
 /// Runs the program in a copy and returns its status, or `None` when this process is to run it.
 priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
-    if !can_supervise() { return .None }
+    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
+    if !supported { return .None }
     if std.sys.Env.var(SUPERVISED).is_some() {
         greet()
         return .None
@@ -78,7 +79,9 @@ priv fn take_over() needs { std.sys.Process, std.sys.Stdio } {
 pub fn supervise_program(command: Vec<str>, project_token: str, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let program = std.sys.argv_command(command)
-    if !can_supervise() { return run_only(move program)? }
+    // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.
+    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
+    if !supported { return run_only(move program)? }
     let wrapped = take_wrapped()
     let child = start(move program, .Some(WRAPPED), .Capture)?
     if wrapped { take_over() }
@@ -97,8 +100,6 @@ priv fn report_program(project_token: str, move config: Config, pid: u64, move e
     if greeting != .Some(pid) { report_exit(project_token, move config, exit, stderr, .None) }
     exit_status(exit)
 }
-
-priv fn can_supervise() -> bool { std.os.target() is .MacOs || std.os.target() is .Linux }
 
 priv fn exit_status(exit: std.sys.Exit) -> u8 {
     match exit {
