@@ -208,6 +208,18 @@ test "a trap site without named frames is the innermost" {
     assert trap_frames("utf8_boundary in demo:demo.work at main.blood:4", nameless) == "0x0 demo.work main.blood:4, 0x11 , 0x21 "
 }
 
+test "a report without a backtrace does not take that of another" {
+    let trap = "blood trap: integer_overflow in demo:demo.work at main.blood:4\n"
+    for other in ["blood crash: SIGSEGV (signal 11) addr=0x0", "blood failure: demo.PayError"] {
+        let r = read_crash_report("$trap$other\nbacktrace:\n  #0 demo_demo.other (0x10)\n", .Code { code: 101 })
+        assert r.map({ move r => r.frames.clone() }) == .Some([StackFrame { address: 0, function: "demo.work", filename: "main.blood", line: 4 }])
+    }
+    let crash = read_crash_report("blood crash: SIGSEGV (signal 11)\n${trap}backtrace:\n  #0 demo_demo.work (0x10)\n", .Signal { number: 11 })
+    assert crash.map({ move r => r.frames.is_empty() }) == .Some(true)
+    // Other lines may come first.
+    assert trap_frames("integer_overflow in demo:demo.work at main.blood:4\nhint: one\nblood lockdep: two", "  #0 demo_demo.work (0x10)\n") == "0x11 demo.work main.blood:4"
+}
+
 test "function names match those in debug symbols" {
     for (symbol, want) in [
         ("demo_demo.work", "demo.work"), ("main", "main"), ("std.Vec.slice", "std.Vec.slice"),

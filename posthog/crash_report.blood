@@ -75,6 +75,10 @@ priv fn split_once(text: str, separator: str) -> (str, str) {
     (text[0..at].clone(), text[at + separator.len()..text.len()].clone())
 }
 
+priv fn starts_report(line: str) -> bool {
+    line.starts_with("blood trap: ") || line.starts_with("blood crash: ") || line.starts_with("blood failure: ")
+}
+
 /// The last line that starts with `prefix`, without it, and the backtrace that follows. The
 /// runtime prints a hint between the two for some traps.
 priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<StackFrame>)> {
@@ -87,6 +91,7 @@ priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<StackFrame>)> 
     let frames: Vec<StackFrame> = []
     let in_backtrace = false
     for i in start + 1..lines.len() {
+        if starts_report(lines[i]) { break }
         if !in_backtrace { in_backtrace = lines[i].starts_with("backtrace:") }
         else if lines[i].starts_with("  #") {
             if read_frame(lines[i]) is .Some(f) { frames.push(f.clone()) }
