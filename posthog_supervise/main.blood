@@ -1,0 +1,27 @@
+/// `posthog-supervise PROGRAM [ARGS...]` runs a program and reports its crashes to PostHog.
+namespace posthog_supervise
+
+pub fn main() -> u8 {
+    provide { posthog.Live } { run(std.os.args()) }
+}
+
+/// Returns the program's status, or a shell's: 2 for wrong usage, 127 when the program is not
+/// found and 126 when it cannot be run.
+fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServices } {
+    if command.is_empty() {
+        std.sys.Stdio.eprintln("usage: posthog-supervise PROGRAM [ARGS...]")
+        return 2
+    }
+    let name = std.path.file_name(command[0]) ?? command[0].clone()
+    let token = std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? ""
+    let host = std.sys.Env.var("POSTHOG_HOST") ?? ""
+    try {
+        posthog.supervise_program(command, token, host: host, defaults: posthog.Defaults.new().with("program", name))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let missing = kind == .NotFound
+            std.sys.Stdio.eprintln("posthog-supervise: ${command[0]}: ${if missing { "not found" } else { "cannot be run" }}")
+            if missing { 127 } else { 126 }
+        },
+    }
+}

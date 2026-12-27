@@ -192,6 +192,21 @@ pub fn main() -> u8 {
 - The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(token, defaults: ...) { ... }`.
 - `SIGKILL`, which an out-of-memory kill uses, is not reported.
 
+#### Without changing the program
+
+`posthog-supervise` does the same for any Blood program. Build it once from a checkout of this repository, then put it in front of the command:
+
+```sh
+blood build posthog_supervise.main --release -o posthog-supervise
+
+POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-supervise ./app --port 8080
+```
+
+- Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
+- The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
+- Reports have no stack trace, only the file and line of a trap. They carry the program's file name as `program`, and not its arguments or environment.
+- A program that calls `supervise` itself reports its own crashes, so each is reported once.
+
 ### Readable stack traces
 
 PostHog needs the program's debug symbols to show functions, files and lines. Build with `--symbols` and upload them with [`hog`](https://posthog.com/docs/cli/migrating) for every build you release, before it runs:
@@ -216,7 +231,7 @@ Stack traces work on macOS and on Linux with glibc.
 Only error tracking is limited on Windows:
 
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported.
+- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program.
 
 ### Default properties
 

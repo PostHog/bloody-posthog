@@ -1,0 +1,32 @@
+namespace posthog_supervise
+
+priv bundle Fakes = {
+    posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.StackTrace.None,
+    posthog.Environment, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture,
+    std.sys.SystemProcess, std.sys.Env.Test, std.sys.Signals.Live,
+}
+
+test "without a program it explains how to use it" {
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        assert run([]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "usage: posthog-supervise PROGRAM [ARGS...]\n"
+    }
+}
+
+test "a program that cannot start has the status a shell gives" {
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        assert run(["/no/such/program"]) == 127
+        assert run(["no-such-program-on-the-path"]) == 127
+        if !(std.os.target() is .Windows) { assert run(["/"]) == 126 }
+    }
+}
+
+test "the program's own status is returned, with or without a token" {
+    if std.os.target() is .Windows { return }
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        assert run(["/bin/sh", "-c", "exit 0"]) == 0
+        assert run(["/bin/sh", "-c", "exit 7"]) == 7
+        assert run(["sh", "-c", "kill -9 $$$$"]) == 137
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -247,6 +247,23 @@ test "only the end of a long stderr is kept, and all of it is shown" {
     }
 }
 
+test "the end of another program is reported without this program's image" {
+    provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
+        let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.f (0x1100)\n"
+        assert report_program("phc_test", config(), Ended { exit: .Code { code: 101 }, stderr: text.clone(), load_address: .None }) == 101
+        assert report_program("phc_test", config(), Ended { exit: .Signal { number: 11 }, stderr: "", load_address: .None }) == 139
+        // Said that it supervises itself, so it has reported this.
+        assert report_program("phc_test", config(), Ended { exit: .Code { code: 101 }, stderr: text.clone(), load_address: .Some(0) }) == 101
+        assert report_program("phc_test", config(), Ended { exit: .Code { code: 0 }, stderr: "", load_address: .None }) == 0
+        assert report_program("", config(), Ended { exit: .Code { code: 101 }, stderr: text.clone(), load_address: .None }) == 101
+        assert http.ClientStubCtrl.request_count() == 2
+        assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"bounds_check","value":"index 9 out of bounds for len 2 at a.blood:3","mechanism":{"type":"trap","handled":false,"synthetic":false,"exception_id":0}}]"#
+        assert at(0, "batch/0/properties/$$exception_level") == "\"fatal\""
+        assert at(0, "batch/0/properties/$$debug_images") == "absent"
+        assert at(1, "batch/0/properties/$$exception_list/0/type") == "\"SIGSEGV\""
+    }
+}
+
 /// Reads the stack of this test for real.
 @inline(never)
 priv fn trace_twice() -> Vec<u64> needs { StackTrace } {
