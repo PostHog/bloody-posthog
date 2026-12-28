@@ -1390,3 +1390,21 @@ test "a flush waits for another task's send for as long as that makes progress" 
         c.shutdown()
     }
 }
+
+priv fn capture_with_forking_http(client: Client) needs { Services, std.tasks.Tasks } {
+    provide { ForkingHttp(client) } {
+        client.with_background_flush() { let _ = client.capture(named("A")) }
+    }
+}
+
+@timeout(ms: 20_000)
+test "a flush gives up on a send that only the shutdown timeout limits" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        // The last flush of the block has a deadline, although requests have no timeout.
+        let c = Client.new("phc_test", Config { request_capture_timeout_ms: 0, shutdown_timeout_ms: 300, ..config() })
+        capture_with_forking_http(c)
+        assert names(0) == "A"
+        c.shutdown()
+        assert Recorded.losses().is_empty()
+    }
+}
