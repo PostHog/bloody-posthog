@@ -1339,3 +1339,54 @@ test "a clock that captures during an automatic flush does not stop the SDK" {
         assert Recorded.losses().is_empty()
     }
 }
+
+/// An HTTP client that flushes from another task while it sends, and waits for that task.
+priv layer ForkingHttp(client: Client): http.Client needs { http.Client, Services, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        flush_in_task(client)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn flush_in_task(client: Client) needs { Services, std.tasks.Tasks } {
+    scope {
+        let task = fork { client.flush() }
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+priv fn flush_with_forking_http(client: Client) needs { Services, std.tasks.Tasks } {
+    provide { ForkingHttp(client) } { client.flush() }
+}
+
+@timeout(ms: 20_000)
+test "a flush in a task that a send waits for gives up" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { request_capture_timeout_ms: 200, ..config() })
+        let _ = c.capture(named("A"))
+        flush_with_forking_http(c)
+        assert names(0) == "A"
+        assert c.pending() == 0
+        c.shutdown()
+        assert Recorded.losses().is_empty()
+    }
+}
+
+@timeout(ms: 20_000)
+test "a flush waits for another task's send for as long as that makes progress" {
+    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([slow_down("3")]) } {
+        // The server asks for a wait that is longer than a request may take.
+        let c = Client.new("phc_test", Config { request_capture_timeout_ms: 100, ..config() })
+        let _ = c.capture(named("A"))
+        scope {
+            let first = fork { c.flush() }
+            while http.ClientStubCtrl.request_count() == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            let _ = c.capture(named("B"))
+            c.flush()
+            assert http.ClientStubCtrl.request_count() == 3 && names(2) == "B"
+            std.tasks.Task.join_ok(move first)
+        }
+        c.shutdown()
+    }
+}
