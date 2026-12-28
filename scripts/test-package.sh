@@ -11,6 +11,7 @@ grep -qF "version: \"$version\"" "$root/web/package.blood" ||
   { echo "web/package.blood is not at $version, the version in posthog/package.blood" >&2; exit 1; }
 [ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 2 ] ||
   { echo "the README does not install v$version of both packages" >&2; exit 1; }
+"$root/scripts/changelog.sh" "$version" > /dev/null
 skill="$root/skills/posthog"
 if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
   grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then

@@ -108,7 +108,7 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `max_batch_size` | 100 | a request also stays under 5 MiB, unless one event is larger |
 | `max_queue_size` | 10000 | new events are dropped beyond it |
 | `request_capture_max_retries` | 3 | at most 10 |
-| `request_capture_timeout_ms` | 15000 | |
+| `request_capture_timeout_ms` | 15000 | `0` for none, see below |
 | `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
@@ -116,6 +116,8 @@ let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_a
 | `disable_geoip` | `true` | |
 | `defaults` | none | see [Default properties](#default-properties) |
 | `disabled` | `false` | for tests |
+
+Keep a request timeout when you use an HTTP client of your own. If that client flushes the same `Client` from another task and waits for it, the flush gives up once the request is past its timeout. With `request_capture_timeout_ms: 0` it cannot tell a slow request from a stuck one, and `flush` waits forever.
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
 
@@ -437,13 +439,15 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 
 ### Release
 
-The tag is the release: Blood installs the SDK from it, so there is nothing else to publish.
+Blood installs the SDK from the tag. The GitHub release has the notes from [CHANGELOG.md](CHANGELOG.md).
 
 1. Pick the version. Raise the patch number for fixes and the minor number for features. While the version starts with `0`, a breaking change raises the minor number too.
 2. Replace the old version everywhere it appears: `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` in `posthog/config.blood`, this README and `skills/posthog`. `git grep -F 0.6.3` lists every place.
-3. Run `scripts/test-package.sh`. It fails when one of them does not match, and installs the SDK from a local tag. CI runs it too.
-4. Commit, get the change on `main` and wait for CI to pass.
-5. Tag that commit: `git tag v0.6.3 && git push origin v0.6.3`. Do this right after step 4, because the README on `main` already installs the new tag.
+3. Describe the changes for users in `CHANGELOG.md`, under `## 0.6.3 - <date>`.
+4. Run `scripts/test-package.sh`. It fails when one of them does not match, and installs the SDK from a local tag. CI runs it too.
+5. Commit, get the change on `main` and wait for CI to pass.
+6. Tag that commit: `git tag v0.6.3 && git push origin v0.6.3`. Do this right after step 5, because the README on `main` already installs the new tag.
+7. Publish the release: `scripts/changelog.sh 0.6.3 | gh release create v0.6.3 --verify-tag --title v0.6.3 --notes-file -`.
 
 Never move a tag that was pushed. Fix a mistake in the next patch version.
 
