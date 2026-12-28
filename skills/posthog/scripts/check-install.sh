@@ -79,7 +79,8 @@ BEGIN {
   if (block(package, "Dep", "name: \"posthog.native\"") != "") dep("posthog.native", "native", 1)
   if (block(package, "Dep", "name: \"posthog.web\"") != "") dep("posthog.web", "web", 1)
   # Blood takes one grant for each package, through the dependency that the program names itself.
-  if (block(package, "Dep", "name: \"http\"") != "") via = "\"http\""
+  # In a workspace another member may name http, and the grants then start there already.
+  if (block(package, "Dep", "name: \"http\"") != "" || block(granted, "Grant", "via:[\"http\",") != "") via = "\"http\""
   else { via = "\"posthog\", \"http\""; grant(via, HTTP) }
   grant(via ", \"schedule\"", "Clock")
   grant(via ", \"tls\"", "Fs")

@@ -74,7 +74,7 @@ namespace app
 
 pub fn main() {
     provide { posthog.Live } {
-        posthog.run(posthog.Client.from_env()) { client => serve(client) }
+        posthog.run(posthog.Client.new()) { client => serve(client) }
     }
 }
 
@@ -83,13 +83,14 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 }
 ```
 
-- `Client.from_env()` reads `POSTHOG_PROJECT_TOKEN` and, when set, `POSTHOG_HOST`. To set them in code, write `posthog.Client.new(token, host: "https://eu.i.posthog.com")`.
+- `Client.new()` reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. What the code passes wins: `posthog.Client.new(token, host: "https://eu.i.posthog.com")`.
+- To change a setting and keep the token of the environment, pass an empty token: `posthog.Client.new("", flush_at: 20)`. Without the first argument, `flush_at: 20` does not compile (`unsupported_type`).
 - `run` flushes in the background while its block runs, and shuts the client down when the block ends, also when it fails. Evaluate flags inside the block.
 
 ## Rules
 
 1. **Token:** use the project token (`phc_...`). A blank token or a personal API key (`phx_...`) gives a client that sends nothing, with one line on stderr.
-2. **Host:** the default is US. EU projects need `https://eu.i.posthog.com`. `Client.from_env` and `Config.from_env` read it from `POSTHOG_HOST`. `Client.new` and `supervise` only take it as `host:`, or as `posthog.Config.from_env()`.
+2. **Host:** the default is US. EU projects need `https://eu.i.posthog.com`, as `host:` in code or as `POSTHOG_HOST` in the environment. `Client.new` and `supervise` both read it, so set it once in the environment, or pass it to both.
 3. **One client per program**, passed by reference. Do not make one per request: it sends at once, and forgets which flag reads it reported.
 4. **Wrap the program's work in `posthog.run(client) { client => .. }`.** It keeps `capture` off the network and shuts the client down. Only without it: `defer client.shutdown()` right after `Client.new`, which the compiler insists on, and `client.with_background_flush() { .. }` around long-running work, or the capture that reaches `flush_at` waits for the network, up to minutes in an outage.
 5. **A trap or a kill loses the queue**, which is only in memory.
@@ -106,7 +107,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `trait_impl`: no `std.Json` for `[str; 2]` | bind it first: `let tags: Vec<str> = ["a", "b"]` |
 | `type_mismatch` on `client.capture(..)`, `client.flush()` or `client.shutdown()` as the last line of a block | they return a value: `let _ = client.capture(..)` |
 | `dot_call`: no method `.is_some` on `posthog.Captured` | `capture` returns no `Option`: use `.is_queued()` or `.uuid()` |
-| `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` and `Client.from_env` need `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
+| `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
 | `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
 | `linear_not_consumed` on `client` | pass it to `posthog.run`, or `defer client.shutdown()` |
 | `block_expand` with flags in `run` or `with_background_flush` | evaluate the flags inside the block, or in a function it calls |
@@ -121,7 +122,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 
 | Field | Default | |
 |---|---|---|
-| `host` | `https://us.i.posthog.com` | |
+| `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | |
 | `flush_at` | 100 | queued events that trigger a send |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush`, and not on WebAssembly |
 | `max_batch_size` | 100 | |
@@ -142,13 +143,13 @@ Environment variables, on native platforms only:
 
 | Variable | Read by | |
 |---|---|---|
-| `POSTHOG_PROJECT_TOKEN` | `Client.from_env`, `project_token_from_env` | the project token |
-| `POSTHOG_HOST` | `Client.from_env`, `Config.from_env` | `host` |
+| `POSTHOG_PROJECT_TOKEN` | a client or `supervise` without a token in the code | the project token |
+| `POSTHOG_HOST` | a client or `supervise` without `host` in the code | `host` |
 | `POSTHOG_DEBUG=1` | every client | the same as `debug: true`, without a new build |
 | `POSTHOG_RUNTIME=client` | every client without `runtime` | the same as `runtime: .Some(.Client)` |
 | `POSTHOG_RELEASE_ID` | every client | sent as `$release_id` |
 
-For other settings next to those of the environment: `posthog.Client.new(posthog.project_token_from_env(), posthog.Config { flush_at: 20, ..posthog.Config.from_env() })`.
+A blank value counts as unset. The code always wins, so a program that must not follow the environment passes its token and `host` itself.
 
 ## Local or self-hosted PostHog
 

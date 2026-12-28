@@ -16,9 +16,9 @@ pub fn main() -> u8 {
     provide { posthog.native.Live } {
         provide { Redact } {
             // First, because whatever comes before it runs twice.
-            posthog.supervise(posthog.project_token_from_env(), posthog.Config.from_env()) {
+            posthog.supervise() {
                 // One client for the whole program, flushed in the background and shut down at the end.
-                posthog.run(posthog.Client.from_env()) { client =>
+                posthog.run(posthog.Client.new()) { client =>
                     let _ = checkout(client, "user-1", 0)
                 }
                 0

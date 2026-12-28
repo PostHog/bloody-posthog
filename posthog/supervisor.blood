@@ -29,7 +29,7 @@ pub shareable service Environment {
 ///
 ///     pub fn main() -> u8 {
 ///         provide { posthog.native.Live } {
-///             posthog.supervise(token) { run() }
+///             posthog.supervise() { run() }
 ///         }
 ///     }
 ///
@@ -37,7 +37,7 @@ pub shareable service Environment {
 /// and 128 plus the signal for a crash. `body` creates a client of its own. Where the program
 /// cannot be supervised, `body` runs in this process.
 @inline
-pub fn supervise(project_token: str, move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
+pub fn supervise(project_token: str = "", move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
     needs { Services, SupervisorServices } fails E {
     if run_supervised(project_token, move config) is .Some(status) { return status }
     body()?
@@ -67,7 +67,7 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
 ///
 /// Leaves the report to a program that calls `supervise` itself. On Windows it runs the program
 /// and reports nothing.
-pub fn supervise_program(command: Vec<str>, project_token: str, move config: Config = Config {}) -> u8
+pub fn supervise_program(command: Vec<str>, project_token: str = "", move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let program = std.sys.argv_command(command)
     // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.

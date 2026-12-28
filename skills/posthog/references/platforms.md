@@ -63,7 +63,7 @@ With `posthog-async.js`:
 ### What is different
 
 - **Nothing is sent in the background.** `run` and `with_background_flush` send when the queue is full and when their block ends, never on a timer. Use `run`, or call `flush` or `shutdown`, in every export that captures: what is queued when the page closes is lost.
-- **There are no environment variables.** Pass the token and host as arguments to `Client.new`: `Client.from_env` gives a client that sends nothing, and `POSTHOG_DEBUG` and `POSTHOG_RELEASE_ID` have no effect. Use `debug: true` instead. The runtime, client or server, is detected.
+- **There are no environment variables.** Pass the token and host as arguments to `Client.new`: without a token it sends nothing, and `POSTHOG_DEBUG` and `POSTHOG_RELEASE_ID` have no effect. Use `debug: true` instead. The runtime, client or server, is detected.
 - In a browser set `disable_geoip: false`, since requests come from the person's own address. On Node and other servers leave the default.
 - The project token is visible to visitors, which is fine for `phc_...` and never for `phx_...`.
 - Caught errors have a type and message, but no stack trace. There is no `supervise`: a trap reaches JavaScript as a `WebAssembly.RuntimeError`, which this SDK does not report.

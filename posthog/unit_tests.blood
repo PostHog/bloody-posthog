@@ -29,7 +29,7 @@ test "every common uuid form becomes canonical" {
 
 test "the documented defaults" {
     let c = Config {}
-    assert c.host == "https://us.i.posthog.com"
+    assert c.host == "" && normalize_host(c.host) == "https://us.i.posthog.com"
     assert c.flush_at == 100
     assert c.flush_interval_ms == 5_000
     assert c.max_batch_size == 100

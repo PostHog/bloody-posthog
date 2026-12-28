@@ -63,8 +63,8 @@ An index out of bounds, an integer overflow, a failed `assert` or a segfault end
 ```blood
 pub fn main() -> u8 {
     provide { posthog.native.Live } {
-        posthog.supervise(posthog.project_token_from_env(), posthog.Config.from_env()) {
-            posthog.run(posthog.Client.from_env()) { client => run_app(client) }
+        posthog.supervise() {
+            posthog.run(posthog.Client.new()) { client => run_app(client) }
             0
         }
     }
@@ -74,7 +74,7 @@ pub fn main() -> u8 {
 `supervise` starts a second copy of the program that runs the block. The first copy waits and reports how it ended.
 
 - **Call it first in `main`.** Everything before it runs in both copies: opening a port, taking a lock or running a migration there happens twice.
-- **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same token and `host`: here both come from the environment.
+- **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same token and `host`: here both read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. With a token in code, pass it to both: `posthog.supervise(token, host: host)`.
 - `main` returns `u8`, and the block's last value is the status. A trap gives 101, a crash 128 plus the signal.
 - Events still queued in the program at the crash are lost. With `run` those are the last few seconds.
 - The report has no person and no log steps. Put what is true for the whole program in `defaults`.
@@ -96,7 +96,7 @@ It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. It does not use uploaded sy
 ```blood
 pub fn main() {
     provide { posthog.Live, std.Log.Null } {
-        posthog.run(posthog.Client.from_env()) { client => run_app(client) }
+        posthog.run(posthog.Client.new()) { client => run_app(client) }
     }
 }
 

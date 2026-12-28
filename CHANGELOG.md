@@ -7,7 +7,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 This version changes what `capture`, `flush` and `shutdown` return, and moves stack traces and crash reports to a package of their own. See "To upgrade" below.
 
 - Added: `posthog.run(client) { client => .. }` flushes in the background while its block runs and shuts the client down when it ends.
-- Added: `Client.from_env`, `Config.from_env` and `project_token_from_env` read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`.
+- Added: without a token or a `host` in the code, a client reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`, so `posthog.Client.new()` is enough. `supervise` does the same.
 - Added: `debug: true`, or `POSTHOG_DEBUG=1` in the environment, writes every request and its answer to stderr. `Reporter` has a `debug` operation for it, which a layer of your own can leave out.
 - Added: `posthog.Test`, which a test provides instead of `posthog.Live`. It answers the SDK's requests in memory, gives flags the values of `Test.set_flag`, and returns the events that arrived from `Test.events`.
 - Added: `flags.error()` says why an evaluation has no flags, as a `FlagsError`.
@@ -27,6 +27,8 @@ To upgrade:
 - Replace `client.capture(..).is_some()` with `.is_queued()`, and other uses of the result with `.uuid()`.
 - Where `client.flush()` or `client.shutdown()` is the last line of a block, write `let _ = client.flush()`.
 - In a `Reporter` layer, replace `e.reason` with `e.reason.code()`, or `match` on it.
+- A program that passes no `host` now uses `POSTHOG_HOST` when its environment has one. Pass `host` in code to keep the US default.
+- `Config {}.host` is empty instead of the US address. Read `posthog.DEFAULT_HOST` for that.
 
 ## 0.6.3 - 2026-12-28
 

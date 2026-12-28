@@ -150,8 +150,7 @@ test "the environment names the token, the host, the runtime and debugging" {
         ("POSTHOG_RUNTIME", "client"), ("POSTHOG_DEBUG", "1"),
     ])?
     provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Fixed(move vars), http.Client.Stub(.empty()), Script([]), Debugged } {
-        assert project_token_from_env() == "phc_env"
-        let c = Client.from_env()
+        let c = Client.new()
         let _ = c.capture(named("A"))
         let _ = c.evaluate_flags(FlagContext.new("user-1"))
         assert c.flush().sent == 1
@@ -169,11 +168,19 @@ test "the environment names the token, the host, the runtime and debugging" {
         assert lines[6] == "debug: shutdown: 0 queued event(s) given up"
 
         // The code wins over the environment.
-        let server = Client.new("phc_code", Config { runtime: .Some(.Server), ..config() })
+        let server = Client.new("phc_code", Config { host: "https://us.i.posthog.com", runtime: .Some(.Server), debug: false, ..config() })
         let _ = server.capture(named("B"))
         let _ = server.shutdown()
+        assert header(2, "Authorization") == "Bearer phc_code"
         assert at(2, "batch/0/properties/$$is_server") == "true"
         assert requests_host(2) == "https://us.i.posthog.com"
+
+        // A blank token or host in the code counts as left out.
+        let blank = Client.new("  ", Config { host: " ", ..config() })
+        let _ = blank.capture(named("C"))
+        let _ = blank.shutdown()
+        assert header(3, "Authorization") == "Bearer phc_env"
+        assert requests_host(3) == "https://eu.i.posthog.com"
     }
 }
 
@@ -188,12 +195,36 @@ priv fn requests_host(i: u64) -> str needs { http.ClientStubCtrl } {
     url[0..url.len() - CAPTURE_PATH.len()].clone()
 }
 
-test "without the environment a client from it is disabled, and quiet without debugging" {
+test "without a token in the code or the environment a client is disabled, and quiet without debugging" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        assert Config.from_env().host == DEFAULT_HOST
-        let c = Client.from_env()
+        let c = Client.new()
         assert c.capture(named("A")) == .Disabled
         let _ = c.shutdown()
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("POSTHOG_PROJECT_TOKEN")
+    }
+}
+
+/// Notes whether another task could send while `debug` runs.
+priv layer FlushesFromDebug(client: Client): Reporter needs { Reporter } {
+    fn debug(message: str) {
+        let free = client.sending.acquire_timeout(1, std.time.millis(0))
+        if free { client.sending.release(1) }
+        Reporter.warn(if free { "free: $message" } else { "held: $message" })
+    }
+    ..
+}
+
+priv fn flush_while_debugging(client: Client) needs { Services } {
+    provide { FlushesFromDebug(client) } { let _ = client.flush() }
+}
+
+test "debugging reports a request once the send is over, so a reporter may flush" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+        let c = Client.new("phc_test", Config { debug: true, ..config() })
+        let _ = c.capture(named("A"))
+        flush_while_debugging(c)
+        let _ = c.shutdown()
+        let seen = [w.clone() for w in Recorded.warnings() if w.contains("POST ")]
+        assert seen.len() == 2 && seen[0].starts_with("free: POST ") && seen[1].starts_with("free: POST ")
     }
 }

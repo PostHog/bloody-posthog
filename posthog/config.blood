@@ -22,8 +22,9 @@ pub enum Runtime {
 ///
 ///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
 pub struct Config {
-    /// Where PostHog is. EU projects use `https://eu.i.posthog.com`.
-    pub host: str = DEFAULT_HOST,
+    /// Where PostHog is. EU projects use `https://eu.i.posthog.com`. Left out, it is
+    /// `POSTHOG_HOST` from the environment, and `https://us.i.posthog.com` without that.
+    pub host: str = "",
     /// Queued events that trigger a flush.
     pub flush_at: u64 = 100,
     /// How often `Client.with_background_flush` flushes.
@@ -57,16 +58,9 @@ pub struct Config {
     pub runtime: Option<Runtime> = .None,
 }
 
-/// The settings that the environment names: `POSTHOG_HOST` as `host`. Change others with
-/// `Config { flush_at: 20, ..posthog.Config.from_env() }`.
-pub fn Config.from_env() -> Config needs { std.sys.Env } {
-    let host = std.sys.Env.var("POSTHOG_HOST") ?? ""
-    Config { host: if blank(host) { DEFAULT_HOST.clone() } else { host.trim() } }
-}
-
-/// `POSTHOG_PROJECT_TOKEN`, or nothing when it is unset or blank.
-pub fn project_token_from_env() -> str needs { std.sys.Env } {
-    (std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "").trim()
+/// `ours`, or the environment variable `name` when `ours` is blank.
+priv fn or_env(ours: str, name: str) -> str needs { std.sys.Env } {
+    if blank(ours) { (std.sys.Env.var(name) ?? "").trim() } else { ours.trim() }
 }
 
 priv fn is_on(value: str) -> bool {

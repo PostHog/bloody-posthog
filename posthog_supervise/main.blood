@@ -13,9 +13,8 @@ fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServ
         return 2
     }
     let name = std.path.file_name(command[0]) ?? command[0].clone()
-    let config = posthog.Config { defaults: posthog.Defaults.new().with("program", name), ..posthog.Config.from_env() }
     try {
-        posthog.supervise_program(command, posthog.project_token_from_env(), move config)?
+        posthog.supervise_program(command, "", defaults: posthog.Defaults.new().with("program", name))?
     } catch {
         std.sys.IoError { kind, .. } => {
             let missing = kind == .NotFound

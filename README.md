@@ -45,7 +45,7 @@ namespace app
 
 pub fn main() {
     provide { posthog.Live } {
-        posthog.run(posthog.Client.from_env()) { client =>
+        posthog.run(posthog.Client.new()) { client =>
             let _ = client.capture(
                 posthog.Event.new("user-1", "Signed Up").with("plan", "pro").with("seats", 3u64)
             )
@@ -54,7 +54,7 @@ pub fn main() {
 }
 ```
 
-- `Client.from_env` reads the project token from `POSTHOG_PROJECT_TOKEN` and, when it is set, the host from `POSTHOG_HOST`. `Client.new(token, ..)` takes them from your code instead.
+- `Client.new()` takes the project token from `POSTHOG_PROJECT_TOKEN` and the host from `POSTHOG_HOST`. What you pass in code wins: `Client.new(token, host: "https://eu.i.posthog.com")`.
 - `run` sends the queue from another task while its block runs, and shuts the client down when the block ends. `capture` then never waits for the network.
 - `capture` queues the event and says what became of it: `.Queued { uuid }`, `.Disabled`, `.Dropped` by `BeforeSend`, or `.Refused { reason }`. It never fails.
 - Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
@@ -136,17 +136,17 @@ Write `$$` for a dollar sign in a Blood string: `"$$session_id"`.
 
 ### Config
 
-The project token is the only required argument. An empty token or a personal API key (`phx_`) gives a client that sends nothing. Everything else is optional:
+Every argument is optional. Without a token in the code, the client reads `POSTHOG_PROJECT_TOKEN`. Without one there either, or with a personal API key (`phx_`), it sends nothing.
 
 ```blood
 let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
 ```
 
-To take the token and the host from the environment and change something else, write `posthog.Client.new(posthog.project_token_from_env(), posthog.Config { flush_at: 20, ..posthog.Config.from_env() })`.
+To change a setting and still take the token from the environment, pass an empty token: `posthog.Client.new("", flush_at: 20)`.
 
 | Field | Default | |
 | --- | --- | --- |
-| `host` | `https://us.i.posthog.com` | for EU projects, `https://eu.i.posthog.com` |
+| `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | for EU projects, `https://eu.i.posthog.com` |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 5 MiB, unless one event is larger |
@@ -294,16 +294,15 @@ A trap (an index out of bounds, an integer overflow, a failed `assert`) or a seg
 ```blood
 pub fn main() -> u8 {
     provide { posthog.native.Live } {
-        let token = posthog.project_token_from_env()
-        posthog.supervise(token) {
-            posthog.run(posthog.Client.new(token)) { client => run_app(client) }
+        posthog.supervise() {
+            posthog.run(posthog.Client.new()) { client => run_app(client) }
             0
         }
     }
 }
 ```
 
-`supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same settings as `Client.new`, so give it the same `host`, or `posthog.Config.from_env()`.
+`supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same arguments as `Client.new` and reads the same environment variables, so give both the same token and `host`, or neither.
 
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
 - The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
@@ -397,7 +396,7 @@ layer Alerts: posthog.Reporter {
         for e in loss.events {
             match e.reason {
                 .Http { status } => page("PostHog answered $status"),
-                .QueueFull | .ShutdownOutage => page("PostHog cannot be reached"),
+                .ShutdownOutage => page("PostHog cannot be reached"),
                 _ => page(e.reason.code()),
             }
         }
@@ -406,7 +405,7 @@ layer Alerts: posthog.Reporter {
 }
 ```
 
-`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. `warn` receives everything else as text: a failed flags request, a full queue, or a token that disables the client. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
+`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. `warn` receives everything else as text: a failed flags request, a token that disables the client, or a full queue, once for as long as it stays full and not for every event it refuses. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 

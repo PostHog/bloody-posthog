@@ -238,7 +238,7 @@ priv fn pause(c: Client, ms: u64) -> bool needs { std.sys.Clock } {
 
 /// Sends one batch until every event has a final outcome or `deadline` passes. Losses are added
 /// to `losses`, not reported, because the caller still holds the send permit.
-priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64) -> Delivery needs { Services } {
+priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64, mut said: Vec<str>) -> Delivery needs { Services } {
     let pending = move batch
     let created_at = wire_time(std.sys.Clock.wall())
     let request_id = new_uuid()
@@ -254,7 +254,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
         match send(c, body, request_id, attempt, deadline) {
             .Cancelled => return .Cancelled { events: pending },
             .Unreachable { reason, retryable } => {
-                report_debug(c, "POST $url: no answer (${reason.code()}) for ${pending.len()} event(s), attempt $attempt")
+                if c.debug { said.push("POST $url: no answer (${reason.code()}) for ${pending.len()} event(s), attempt $attempt") }
                 if !retryable {
                     losses.push(whole_batch(.Failed, .None, pending, reason))
                     return .Done
@@ -264,7 +264,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             .Response { response } => {
                 status = .Some(response.status)
                 retry_after = response.retry_after_secs()
-                report_debug(c, "POST $url: ${response.status} for ${pending.len()} event(s), attempt $attempt")
+                if c.debug { said.push("POST $url: ${response.status} for ${pending.len()} event(s), attempt $attempt") }
                 if response.status >= 200 && response.status < 300 {
                     answered = true
                     let asked = pending.len()
