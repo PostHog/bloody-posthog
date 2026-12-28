@@ -80,7 +80,8 @@ BEGIN {
   if (block(package, "Dep", "name: \"posthog.web\"") != "") dep("posthog.web", "web", 1)
   # Blood takes one grant for each package, through the dependency that the program names itself.
   # In a workspace another member may name http, and the grants then start there already.
-  if (block(package, "Dep", "name: \"http\"") != "" || block(granted, "Grant", "via:[\"http\",") != "") via = "\"http\""
+  shared = grants_file ~ /workspace\.blood$/ && block(granted, "Grant", "via:[\"http\",") != ""
+  if (block(package, "Dep", "name: \"http\"") != "" || shared) via = "\"http\""
   else { via = "\"posthog\", \"http\""; grant(via, HTTP) }
   grant(via ", \"schedule\"", "Clock")
   grant(via ", \"tls\"", "Fs")

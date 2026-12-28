@@ -26,6 +26,9 @@ priv struct State {
     progress: u64 = 0,
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
+    /// Events that PostHog accepted, and events lost while sending, since the client was made.
+    sent: u64 = 0,
+    lost: u64 = 0,
 }
 
 /// Queues events and sends them in batches. Share it by reference between tasks. The compiler
@@ -267,9 +270,9 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Captured needs { S
 /// What a `flush` or a `shutdown` did with the queue.
 @derive(Eq, Show)
 pub struct FlushReport {
-    /// Events that PostHog accepted.
+    /// Events that PostHog accepted while it ran, also from a flush in the background.
     pub sent: u64,
-    /// Events lost for good. `Reporter.lost` got each with its reason.
+    /// Events lost for good while it ran. `Reporter.lost` got each with its reason.
     pub lost: u64,
     /// Events still queued. After `shutdown` there are none.
     pub queued: u64,
@@ -290,8 +293,10 @@ pub fn Client.pending(c: Client) -> u64 {
 /// reason, and the rest stay queued. Never fails. The report says how many events PostHog
 /// accepted, which is how a program checks that its events arrive.
 pub fn Client.flush(c: Client) -> FlushReport needs { Services } {
+    let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
     let done = send_queue(c, deadline_in(std.u64.MAX), .Asked)
-    FlushReport { sent: done.sent, lost: done.lost, queued: c.pending(), stopped: done.left.clone() }
+    // Another task may have sent what was queued, while this one waited for its turn.
+    c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost, queued: s.queue.len() + s.in_flight, stopped: done.left.clone() } }
 }
 
 /// What a send did.
@@ -354,10 +359,14 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent need
     // What the send has to say with `Config.debug` on, kept until the permit is released.
     let said: Vec<str> = []
     let left: Option<LossReason> = if ready { drain(c, deadline, mut losses, mut sent, mut said) } else { .None }
-    c.state.with { mut s => s.sender = 0 }
-    c.sending.release(1)
     let lost: u64 = 0
     for loss in losses { lost = lost + loss.events.len() }
+    c.state.with { mut s =>
+        s.sender = 0
+        s.sent += sent
+        s.lost += lost
+    }
+    c.sending.release(1)
     call_out(c) {
         for line in said { Reporter.debug(line) }
         for loss in losses { Reporter.lost(loss) }
@@ -502,6 +511,7 @@ priv fn flush_loop(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.syn
 /// Sends what is queued and releases the client. Takes at most `Config.shutdown_timeout_ms`, and
 /// reports what it could not send as lost.
 pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
+    let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
     let done = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
     let abandoned: u64 = 0
     if done.left is .Some(reason) {
@@ -511,7 +521,7 @@ pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
         abandoned = events.len()
         if !events.is_empty() { call_out(c) { Reporter.lost(Loss { kind: .Local, status: .None, events }) } }
     }
-    let out = FlushReport { sent: done.sent, lost: done.lost + abandoned, queued: 0, stopped: done.left.clone() }
+    let out = c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost + abandoned, queued: 0, stopped: done.left.clone() } }
     report_debug(c, "shutdown: $abandoned queued event(s) given up")
     let Client { state, reported, steps, wake, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)

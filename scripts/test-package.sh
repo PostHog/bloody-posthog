@@ -49,6 +49,13 @@ if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
 fi
 grep -qF 'caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]' "$work/missing"
 grep -qF 'Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }' "$work/missing"
+# Grants that start at `http` are no use to a package that does not depend on it.
+mkdir "$work/unreachable"
+sed -e '/via: \["posthog", "http"\]/d' -e 's/via: \["posthog", "http", /via: ["http", /' package.blood > "$work/unreachable/package.blood"
+if "$skill/scripts/check-install.sh" "$work/unreachable" > "$work/missing"; then
+  echo "check-install.sh accepted grants through a dependency that the package does not have" >&2; exit 1
+fi
+grep -qF 'Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }' "$work/missing"
 blood pkg lock
 blood check
 blood build app.main -o "$work/out"
