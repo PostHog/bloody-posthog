@@ -17,6 +17,8 @@ priv struct State {
     stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
     outside: Vec<u64> = [],
+    /// The task that holds `sending`, by `std.tasks.job_id`, or 0.
+    sender: u64 = 0,
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
 }
@@ -234,13 +236,19 @@ priv enum Trigger {
 
 /// Sends the queue. Returns why events were left in it, as a shutdown reports it.
 priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<str> needs { Services } {
+    // Called by the HTTP client or clock of a send, which would wait for itself. That send, or the
+    // next one, takes the events.
+    let job = std.tasks.job_id()
+    if c.state.with({ mut s => s.sender == job }) { return .None }
     let losses: Vec<Loss> = []
     // A cancelled task must not wait for another task's retries, nor the only thread for itself.
     while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
         if !has_threads() || std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
     }
+    c.state.with { mut s => s.sender = job }
     let ready = trigger is .Asked || is_outage_over(c)
     let left = if ready { drain(c, deadline, mut losses) } else { .None }
+    c.state.with { mut s => s.sender = 0 }
     c.sending.release(1)
     call_out(c) { for loss in losses { Reporter.lost(loss) } }
     left

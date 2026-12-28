@@ -1240,3 +1240,102 @@ test "an inner background flush delivers before its scope ends, not with the out
         assert c.state.with({ mut s => s.stopping + s.background }) == 0
     }
 }
+
+/// Captures an event whenever it is read.
+priv layer CapturingClock(client: Client): std.sys.Clock needs { std.sys.Clock, Services } {
+    fn now() -> u64 {
+        let _ = client.capture(named("Read"))
+        std.sys.Clock.now()
+    }
+    ..
+}
+
+priv fn flush_with_capturing_clock(client: Client) needs { Services } {
+    provide { CapturingClock(client) } { client.flush() }
+}
+
+@timeout(ms: 10_000)
+test "a flush does not wait for itself when its clock captures an event" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        // Every capture is due at once, so one made while the flush holds the permit would wait.
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        flush_with_capturing_clock(c)
+        assert names(0) == "Read"
+        assert c.pending() == 0
+        c.shutdown()
+    }
+}
+
+priv fn stop_later(stop_at_ns: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(50))
+    stop_at_ns.store(std.sys.Clock.now() + 5_000_000_000, .Release)
+}
+
+@timeout(ms: 10_000)
+test "a background flush that passes on a wake sends nothing without its own deadline" {
+    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        // Only the deadline of the last flush can give this request a timeout.
+        let c = Client.new("phc_test", Config { request_capture_timeout_ms: 0, ..config() })
+        let _ = c.capture(named("A"))
+        c.config.flush_at = 1
+        // Another scope is stopping, and this scope's worker gets its wake with a queue that is due.
+        c.state.with { mut s => s.stopping = 1 }
+        let _ = c.wake.try_send(())
+        let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
+        let stopped = std.sync.Semaphore.new(0)
+        scope {
+            let worker = fork { flush_loop(c, stop_at_ns, stopped) }
+            stop_later(stop_at_ns)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert names(0) == "A"
+        let timeout = http.ClientStubCtrl.requests()[0].timeout.total_ms
+        assert timeout > 0 && timeout <= 5_000
+        c.shutdown()
+    }
+}
+
+/// An HTTP client that captures and flushes while it sends.
+priv layer CapturingHttp(client: Client): http.Client needs { http.Client, Services } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = client.capture(named("Sent"))
+        client.flush()
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn capture_with_capturing_http(client: Client) needs { Services } {
+    provide { CapturingHttp(client) } { let _ = client.capture(named("A")) }
+}
+
+@timeout(ms: 10_000)
+test "an HTTP client that captures while it sends does not stop the SDK" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        capture_with_capturing_http(c)
+        assert names(0) == "A"
+        assert http.ClientStubCtrl.request_count() == 1
+        // Not lost, only left for the next flush.
+        assert c.pending() == 1
+        c.shutdown()
+        assert names(1) == "Sent"
+        assert Recorded.losses().is_empty()
+    }
+}
+
+priv fn flush_automatically_with_capturing_clock(client: Client) needs { Services } {
+    provide { CapturingClock(client) } { flush_automatically(client) }
+}
+
+@timeout(ms: 10_000)
+test "a clock that captures during an automatic flush does not stop the SDK" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        // An automatic flush reads the clock while it holds the permit, and this capture is due.
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        flush_automatically_with_capturing_clock(c)
+        c.shutdown()
+        assert http.ClientStubCtrl.request_count() > 0
+        assert Recorded.losses().is_empty()
+    }
+}
