@@ -63,6 +63,18 @@ priv fn or_env(ours: str, name: str) -> str needs { std.sys.Env } {
     if blank(ours) { (std.sys.Env.var(name) ?? "").trim() } else { ours.trim() }
 }
 
+/// A URL for debugging, without the user and password that a proxy's address may carry.
+priv fn shown(url: str) -> str {
+    let start = (url.find("://") ?? return url.clone()) + 3
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end = end + 1 }
+    let host = start
+    for i in start..end {
+        if url.byte(i) == '@' { host = i + 1 }
+    }
+    "${url[0..start]}${url[host..]}"
+}
+
 priv fn is_on(value: str) -> bool {
     let text = std.text.ascii_lower_str(value.trim())
     text == "1" || text == "true" || text == "yes" || text == "on"
