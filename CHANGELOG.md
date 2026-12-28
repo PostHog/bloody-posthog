@@ -2,6 +2,17 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: `skills/posthog/references/api.txt` lists every public signature, field and variant. CI fails when it is not current.
+- Added: `migrations/to-0.7.0.blood` rewrites a program written for 0.6.3. See "To upgrade" under 0.7.0.
+- Added: each package has a `README.md`, which says where the skill of its version is.
+- Added: documentation comments on everything public that had none.
+- Changed: a `flush` that starts while another task sends a batch no longer counts the events of that batch that were accepted or refused before it began.
+- Changed: `check-install.sh` no longer accepts the SDK as a dependency of the tests alone, nor workspace grants through `http` when no member depends on it.
+- Removed: `posthog.CAPTURE_PATH` and `posthog.FLAGS_PATH`, which were public by accident.
+- Removed: `posthog.native.Dyld`, `posthog.native.Glibc` and `posthog.native.Posix` from the public API. `posthog.native.Live` still provides them. A test that provided `posthog.native.Environment` by itself writes a layer for `posthog.Environment` instead.
+
 ## 0.7.0 - 2026-12-28
 
 This version changes what `capture`, `flush` and `shutdown` return, and moves stack traces and crash reports to a package of their own. See "To upgrade" below.
@@ -22,6 +33,7 @@ This version changes what `capture`, `flush` and `shutdown` return, and moves st
 
 To upgrade:
 
+- While the program still builds with 0.6.3, run `blood rewrite to-0.7.0.blood --apply` with [migrations/to-0.7.0.blood](migrations/to-0.7.0.blood). It replaces `.is_some()` and `.is_none()` on a capture, and names the places that the steps below are about.
 - Remove `allow_ffi: true` from the `posthog` dependency.
 - For stack traces or `supervise`, add the `posthog.native` dependency from the README and provide `posthog.native.Live` instead of `posthog.Live`. Without it, a program that calls `supervise` no longer compiles.
 - Replace `client.capture(..).is_some()` with `.is_queued()`, and other uses of the result with `.uuid()`.

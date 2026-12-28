@@ -30,8 +30,10 @@ The `grants` stay the same. Run `blood pkg lock`, and provide `posthog.native.Li
 @derive(Copy, Show)
 enum PayError { Declined { code: u32 } }
 
-try { pay(cart)? } catch {
-    e => { let _ = client.capture_exception(e, "user-1") },
+fn buy(client: posthog.Client, cart: Cart) needs { posthog.Services } {
+    try { pay(cart)? } catch {
+        e => { let _ = client.capture_exception(e, "user-1") },
+    }
 }
 ```
 

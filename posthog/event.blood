@@ -48,6 +48,10 @@ pub fn Event.group_identify(group_type: str, group_key: str) -> Event {
     e
 }
 
+/// Sets a property, from any `std.Json` value. A value of the same key is replaced. Write `$$`
+/// for the dollar sign of PostHog's own properties: `"$$session_id"`.
+///
+///     event.with("plan", "pro").with("seats", 3u64)
 pub fn Event.with<T: std.Json>(move e: Event, key: str, value: T) -> Event {
     if to_value(value) is .Some(v) { put_entry(mut e.properties, key, v.clone()) } else { e.unserializable = true }
     e
@@ -101,11 +105,14 @@ pub fn Event.with_geoip_disabled(move e: Event, disabled: bool) -> Event {
     e
 }
 
+/// Renames the event, for a `BeforeSend` layer.
 pub fn Event.with_name(move e: Event, name: str) -> Event {
     e.name = name.clone()
     e
 }
 
+/// Sets the person the event belongs to, for `Event.exception` and `Event.group_identify`, which
+/// start without one, and for a `BeforeSend` layer.
 pub fn Event.with_distinct_id(move e: Event, distinct_id: str) -> Event {
     // An alias names the person in its properties too.
     if e.name == "$$create_alias" && has_entry(e.properties, "distinct_id") {
@@ -115,22 +122,28 @@ pub fn Event.with_distinct_id(move e: Event, distinct_id: str) -> Event {
     e
 }
 
+/// Removes a property. Person properties are inside `$set` and `$set_once`, which this removes
+/// whole.
 pub fn Event.without(move e: Event, key: str) -> Event {
     let _ = take_entry(mut e.properties, key)
     e
 }
 
+/// Removes a capture option.
 pub fn Event.without_option(move e: Event, key: str) -> Event {
     let _ = take_entry(mut e.options, key)
     e
 }
 
+/// The event's name, such as `$exception` for a captured error.
 pub fn Event.name(e: Event) -> str { e.name.clone() }
+/// The person the event belongs to, which is empty for an event without one.
 pub fn Event.distinct_id(e: Event) -> str { e.distinct_id.clone() }
 
 /// A property's value. In `BeforeSend`, person properties and groups are under `$set`,
 /// `$set_once` and `$groups`.
 pub fn Event.property(e: Event, key: str) -> Option<std.json.Value> { entry_value(e.properties, key) }
+/// A capture option's value.
 pub fn Event.option(e: Event, key: str) -> Option<std.json.Value> { entry_value(e.options, key) }
 
 priv struct Queued { uuid: str, name: str, json: std.bytes.Bytes }

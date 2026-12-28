@@ -14,6 +14,10 @@ done
 [ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 3 ] ||
   { echo "the README does not install v$version of all three packages" >&2; exit 1; }
 "$root/scripts/changelog.sh" "$version" > /dev/null
+for readme in posthog native web; do
+  grep -qF "branch v$version " "$root/$readme/README.md" ||
+    { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; exit 1; }
+done
 skill="$root/skills/posthog"
 if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
   grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then
@@ -56,8 +60,31 @@ if "$skill/scripts/check-install.sh" "$work/unreachable" > "$work/missing"; then
   echo "check-install.sh accepted grants through a dependency that the package does not have" >&2; exit 1
 fi
 grep -qF 'Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }' "$work/missing"
+# The same in a workspace where no member depends on `http`.
+mkdir -p "$work/shared/app"
+sed -e '/grants: \[/,/^    \]/d' package.blood > "$work/shared/app/package.blood"
+{ echo 'Workspace {'; echo '    members: ["app"]'; sed -n '/grants: \[/,/^    \]/p' "$work/unreachable/package.blood"; echo '}'; } > "$work/shared/workspace.blood"
+if "$skill/scripts/check-install.sh" "$work/shared/app" > "$work/missing"; then
+  echo "check-install.sh accepted workspace grants through a dependency that no member has" >&2; exit 1
+fi
+# With a member next to it that does, written without spaces, those grants are right.
+mkdir "$work/shared/network"
+printf 'Package {\n    name: "network"\n    deps: [Dep { name: "http", source: .Blood }]\n}\n' > "$work/shared/network/package.blood"
+sed -i.bak 's/members: \["app"\]/members: ["app","network"]/' "$work/shared/workspace.blood"
+"$skill/scripts/check-install.sh" "$work/shared/app"
+# A dependency of the tests alone does not install the SDK for the program.
+mkdir "$work/tests-only"
+sed -e 's/^    deps: \[/    test_deps: [/' package.blood > "$work/tests-only/package.blood"
+if "$skill/scripts/check-install.sh" "$work/tests-only" > "$work/missing"; then
+  echo "check-install.sh accepted a package that has the SDK only in test_deps" >&2; exit 1
+fi
+grep -qF 'add to `deps` in package.blood' "$work/missing"
 blood pkg lock
 blood check
+# The installed package says where its skill is. The cache is elsewhere on Windows.
+cache=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
+hash=$(grep -A8 'name: "posthog"' package.lock | sed -n 's/.*hash: "blake3:\(.*\)"/\1/p' | head -1)
+if [ -d "$cache/$hash" ]; then grep -qF "branch v$version " "$cache/$hash/README.md"; fi
 blood build app.main -o "$work/out"
 blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"

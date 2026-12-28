@@ -190,6 +190,7 @@ pub fn Captured.uuid(c: Captured) -> Option<str> {
     if c is .Queued { uuid } { .Some(uuid.clone()) } else { .None }
 }
 
+/// Whether the event was queued. `false` for an event that will not be sent.
 pub fn Captured.is_queued(c: Captured) -> bool { c is .Queued { .. } }
 
 /// Queues `event` and says what became of it. Never fails, and never needs handling: write
@@ -387,29 +388,22 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u6
     while !work.is_empty() {
         let cancelled = std.tasks.scope_cancelled()
         if cancelled || left_ms(deadline) == 0 {
-            requeue(c, [], mut work, Tally {})
+            requeue(c, [], mut work)
             return .Some(if cancelled { LossReason.ShutdownCancelled } else { LossReason.ShutdownTimeout })
         }
-        let sent_before = sent
-        let lost_before = lost_count(losses)
-        let delivery = deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses, mut sent, mut said)
-        // Counted in the step that takes the batch out of the pending events, for `flush` to add up.
-        let tally = Tally { sent: sent - sent_before, lost: lost_count(losses) - lost_before }
-        match delivery {
+        match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses, mut sent, mut said) {
             .Done => c.state.with { mut s =>
                 s.in_flight = work.len()
                 s.retry_at_ns = 0
-                s.sent += tally.sent
-                s.lost += tally.lost
             },
             .Cancelled { events } => {
-                requeue(c, events, mut work, tally)
+                requeue(c, events, mut work)
                 return .Some(.ShutdownCancelled)
             },
             .Outage { reason, cooldown_ms, kept } => {
                 let retry_at_ns = std.sys.Clock.now() + cooldown_ms * 1_000_000
                 c.state.with { mut s => s.retry_at_ns = retry_at_ns }
-                requeue(c, kept, mut work, tally)
+                requeue(c, kept, mut work)
                 return .Some(reason.clone())
             },
         }
@@ -417,15 +411,9 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u6
     .None
 }
 
-/// What became of the events of one batch.
-@derive(Copy)
-priv struct Tally { sent: u64 = 0, lost: u64 = 0 }
-
 /// Puts undelivered events back ahead of those captured since.
-priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>, tally: Tally) {
+priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) {
     c.state.with { mut s =>
-        s.sent += tally.sent
-        s.lost += tally.lost
         while work.pop_back() is .Some(e) { s.queue.push_front(e.clone()) }
         for i in 0..events.len() { s.queue.push_front(events[events.len() - 1 - i].clone()) }
         s.in_flight = 0

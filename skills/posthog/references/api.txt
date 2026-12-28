@@ -1,0 +1,433 @@
+The public API of posthog, posthog.native and posthog.web, written by scripts/api.sh.
+For the whole documentation of one item: blood show --docs posthog.Client.capture
+
+native/stack_trace.blood:
+  pub layer Environment: posthog.Environment needs { Posix }  // Removes environment variables on macOS and Linux, and does nothing elsewhere.
+  pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
+  pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc }  // Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
+posthog/before_send.blood:
+  pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
+  pub layer BeforeSend.None: BeforeSend  // Sends every event as it is.
+posthog/client.blood:
+  pub enum Captured  // What `Client.capture` did with an event.
+  pub fn Captured.is_queued(c: Captured) -> bool  // Whether the event was queued.
+  pub fn Captured.uuid(c: Captured) -> Option<str>  // The uuid of a queued event.
+  pub struct Client  // Queues events and sends them in batches.
+  pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
+  pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
+  pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // `project_token` is the project's `phc_...` token.
+  pub fn Client.pending(c: Client) -> u64  // Events accepted and not yet delivered or lost.
+  pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
+  pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
+  pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
+  pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out: nothing was lost and nothing is left.
+  pub bundle Live  // Everything a `main` needs to use a `Client`.
+  pub bundle Services  // What a function that captures or flushes needs.
+  pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` with `client`, flushing in the background, and shuts the client down when `body` ends, also by failing.
+posthog/config.blood:
+  pub enum Compression  // How the body of a capture request is compressed.
+  pub struct Config  // The settings of a `Client`.
+  pub const DEFAULT_HOST: str  // PostHog's US cloud, which a client uses without a `host` and without `POSTHOG_HOST`.
+  pub const LIB_NAME: str  // The name the SDK sends as `$lib`.
+  pub const LIB_VERSION: str  // The version of the SDK, sent as `$lib_version`.
+  pub enum Runtime  // Where the program runs.
+posthog/defaults.blood:
+  pub struct Defaults  // Properties and options for every event of a client.
+  pub fn Defaults.new() -> Defaults  // No defaults yet.
+  pub fn Defaults.with<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults  // A property for every event that does not set it itself, from any `std.Json` value.
+  pub fn Defaults.with_option<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults  // A capture option for every event that does not set it itself, such as `process_person_profile`.
+posthog/event.blood:
+  pub struct Event  // One analytics event.
+  pub fn Event.alias(distinct_id: str, alias: str) -> Event  // Links `alias`, another id of the same person, to `distinct_id`.
+  pub fn Event.distinct_id(e: Event) -> str  // The person the event belongs to, which is empty for an event without one.
+  pub fn Event.group_identify(group_type: str, group_key: str) -> Event  // Updates a group's properties, set with `with_group_property`.
+  pub fn Event.identify(distinct_id: str) -> Event  // Updates a person's properties, set with `with_person_property`.
+  pub fn Event.name(e: Event) -> str  // The event's name, such as `$exception` for a captured error.
+  pub fn Event.new(distinct_id: str, name: str) -> Event  // A blank `distinct_id` sends the event without a person profile, under a generated id.
+  pub fn Event.option(e: Event, key: str) -> Option<std.json.Value>  // A capture option's value.
+  pub fn Event.property(e: Event, key: str) -> Option<std.json.Value>  // A property's value.
+  pub fn Event.with<T: std.Json>(move e: Event, key: str, value: T) -> Event  // Sets a property, from any `std.Json` value.
+  pub fn Event.with_distinct_id(move e: Event, distinct_id: str) -> Event  // Sets the person the event belongs to, for `Event.exception` and `Event.group_identify`, which start without one, and for a `BeforeSend` layer.
+  pub fn Event.with_geoip_disabled(move e: Event, disabled: bool) -> Event  // Overrides `Config.disable_geoip` for this event.
+  pub fn Event.with_group(move e: Event, group_type: str, group_key: str) -> Event  // Attributes the event to a group.
+  pub fn Event.with_group_property<T: std.Json>(move e: Event, key: str, value: T) -> Event  // Sets a property of the group in `Event.group_identify`.
+  pub fn Event.with_name(move e: Event, name: str) -> Event  // Renames the event, for a `BeforeSend` layer.
+  pub fn Event.with_option<T: std.Json>(move e: Event, key: str, value: T) -> Event  // Sets a capture option, such as `process_person_profile`.
+  pub fn Event.with_person_property<T: std.Json>(move e: Event, key: str, value: T) -> Event  // Sets a person property.
+  pub fn Event.with_person_property_once<T: std.Json>(move e: Event, key: str, value: T) -> Event  // Sets a person property unless the person already has it.
+  pub fn Event.with_timestamp(move e: Event, at: std.time.Timestamp) -> Event  // When the event happened.
+  pub fn Event.with_uuid(move e: Event, uuid: str) -> Event  // The event's UUID in any common form.
+  pub fn Event.without(move e: Event, key: str) -> Event  // Removes a property.
+  pub fn Event.without_option(move e: Event, key: str) -> Event  // Removes a capture option.
+posthog/exception.blood:
+  pub fn Client.capture_exception<T: std.Show>(c: Client, error: T, distinct_id: str = "") -> Captured needs { Services }  // Captures an error that the program caught, with the stack of this call.
+  pub fn Event.exception<T: std.Show>(error: T) -> Event needs { StackTrace }  // An error to capture, with the stack of this call.
+  pub fn Event.with_exception_level(move e: Event, level: ExceptionLevel) -> Event  // Sets the level of an event made by `Event.exception`.
+  pub fn Event.with_exception_type(move e: Event, kind: str) -> Event  // Replaces the type, which is the name of the error unless its text does not start with one.
+  pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event  // Groups the exception with every other that has the same fingerprint.
+  pub enum ExceptionLevel  // How serious PostHog shows an exception to be.
+posthog/feature_flags.blood:
+  pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEvaluations from { c } needs { Services }  // Evaluates feature flags with one request to PostHog.
+  pub fn Event.with_flags(move e: Event, flags: FeatureFlagEvaluations) -> Event  // Puts the values of `flags` on the event as `$feature/<key>`, without another request.
+  pub struct FeatureFlagEvaluations  // The feature flags of one `FlagContext`, as they were when `Client.evaluate_flags` returned.
+  pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError>  // Why flags are missing, when the evaluation did not get them all: a failed request, a quota, a disabled client.
+  pub fn FeatureFlagEvaluations.get_flag(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> Option<FlagValue> needs { Services }  // The flag's value, or `None` when it was not evaluated.
+  pub fn FeatureFlagEvaluations.get_flag_payload(f: FeatureFlagEvaluations, key: str) -> Option<std.json.Value>  // The flag's payload.
+  pub fn FeatureFlagEvaluations.is_enabled(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> bool needs { Services }  // Whether the flag is on: `true`, or any variant.
+  pub fn FeatureFlagEvaluations.keys(f: FeatureFlagEvaluations) -> Vec<str>  // The keys of the evaluated flags.
+  pub fn FeatureFlagEvaluations.only(f: FeatureFlagEvaluations, keys: Vec<str>) -> FeatureFlagEvaluations from { f } needs { Reporter }  // Only the flags in `keys`, to attach fewer to an event.
+  pub fn FeatureFlagEvaluations.only_accessed(f: FeatureFlagEvaluations) -> FeatureFlagEvaluations from { f }  // Only the flags read so far with `is_enabled` or `get_flag`.
+  pub struct FlagRead  // How one read of a flag behaves: `flags.is_enabled("x", send_feature_flag_events: false)`.
+posthog/flag_context.blood:
+  pub struct FlagContext  // Who and what to evaluate feature flags for.
+  pub fn FlagContext.new(distinct_id: str) -> FlagContext  // The person to evaluate for.
+  pub fn FlagContext.with_device_id(move c: FlagContext, device_id: str) -> FlagContext  // For flags that assign by device instead of by person.
+  pub fn FlagContext.with_flag_keys(move c: FlagContext, keys: Vec<str>) -> FlagContext  // Evaluates only these flags.
+  pub fn FlagContext.with_geoip_disabled(move c: FlagContext, disabled: bool) -> FlagContext  // Overrides `Config.disable_geoip` for this evaluation and the events its reads send.
+  pub fn FlagContext.with_group(move c: FlagContext, group_type: str, group_key: str) -> FlagContext  // A group the person belongs to, for flags that target groups: `with_group("company", "acme")`.
+  pub fn FlagContext.with_group_property<T: std.Json>(move c: FlagContext, group_type: str, key: str, value: T) -> FlagContext  // A property of the group of `group_type` to evaluate with.
+  pub fn FlagContext.with_person_property<T: std.Json>(move c: FlagContext, key: str, value: T) -> FlagContext  // A person property to evaluate with.
+posthog/flag_record.blood:
+  pub enum FlagValue  // The value of a feature flag, as `FeatureFlagEvaluations.get_flag` returns it.
+posthog/flag_request.blood:
+  pub enum FlagsError  // Why `Client.evaluate_flags` has no flags, or not all of them.
+  pub fn FlagsError.code(e: FlagsError) -> str  // The error as `$feature_flag_error` names it on a `$feature_flag_called` event.
+  pub fn FlagsError.hint(e: FlagsError) -> Option<str>  // What to change, for the errors that have one fix.
+posthog/log.blood:
+  pub layer Log(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it.
+posthog/reporter.blood:
+  pub struct Loss  // Events that were lost together, for example the events of one request.
+  pub fn Loss.summary(loss: Loss) -> str  // One line that says how many events were lost and why, without their content, and what to change when the reason has one fix.
+  pub enum LossKind  // At which step events were lost.
+  pub enum LossReason  // Why an event was not delivered.
+  pub fn LossReason.code(r: LossReason) -> str  // The reason as the SDK logs it, such as `http_401` or PostHog's own `invalid_options`.
+  pub fn LossReason.hint(r: LossReason) -> Option<str>  // What to change so that the event is delivered, for the reasons that have one fix.
+  pub struct LostEvent  // One event that will not be delivered.
+  pub shareable service Reporter default Reporter.Stderr  // Where the SDK reports what it could not deliver.
+  pub layer Reporter.Stderr: Reporter needs { std.sys.Stdio }  // Writes one line to stderr for each call, starting with `posthog:`.
+posthog/stack_trace.blood:
+  pub struct BinaryImage  // The running program's own binary, as its debug symbols identify it.
+  pub shareable service StackTrace default StackTrace.None  // Reads the call stack, for the stack traces of errors.
+  pub layer StackTrace.None: StackTrace  // No stack traces: errors are reported with their type and message.
+posthog/supervisor.blood:
+  pub shareable service Environment  // Changes this process's environment variables, which takes a call into the operating system.
+  pub bundle SupervisorServices  // What `supervise` needs besides `Services`.
+  pub fn supervise(project_token: str = "", move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, or a failure that `main` did not catch.
+  pub fn supervise_program(command: Vec<str>, project_token: str = "", move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
+posthog/testing.blood:
+  pub bundle Test  // What a test provides instead of `Live`.
+  pub fn Test.event_names() -> Vec<str> needs { TestControl }  // The names of `Test.events`.
+  pub fn Test.events() -> Vec<TestEvent> needs { TestControl }  // The events PostHog received, in the order they arrived.
+  pub fn Test.events_named(name: str) -> Vec<TestEvent> needs { TestControl }  // The received events with this name.
+  pub fn Test.flag_requests() -> u64 needs { TestControl }  // How many times flags were evaluated, each of which is a request that PostHog bills.
+  pub fn Test.lost() -> Vec<LostEvent> needs { TestControl }  // The events the SDK reported as lost, each with its reason.
+  pub fn Test.respond_with(status: u16) needs { TestControl }  // Makes every later request end with `status`, to test what a program does while PostHog is down or refuses it: 503 for an outage, 401 for a wrong token.
+  pub fn Test.set_flag<T: std.Json>(key: str, value: T) needs { TestControl }  // Gives the flag `key` a value for every person: `true`, `false`, or the key of a variant.
+  pub fn Test.set_flag_payload<T: std.Json>(key: str, payload: T) needs { TestControl }  // Gives the flag `key` a payload, from any `std.Json` value.
+  pub fn Test.warnings() -> Vec<str> needs { TestControl }  // The warnings the SDK reported, which `Live` writes to stderr.
+  pub shareable service TestControl  // Gives `Test` its answers and reads what it received.
+  pub layer TestControl.Memory: http.Client, Reporter, TestControl  // The PostHog in memory behind `Test`.
+  pub struct TestEvent  // One event as PostHog received it.
+  pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value>  // A property's value: `event.property("plan") == .Some(.Str { value: "pro" })`.
+web/client.blood:
+  pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
+web/host.blood:
+  pub shareable extern service Browser  // The functions `posthog.js` gives the WebAssembly module.
+  pub layer Clock: std.sys.Clock needs { Browser }  // The time of the JavaScript host.
+  pub layer Console: posthog.Reporter needs { Browser }  // Writes losses and warnings to the browser's console.
+  pub layer Env: std.sys.Env needs { Browser }  // Has only `POSTHOG_RUNTIME`, which says whether this is a browser.
+  pub bundle Live  // What a browser `main` or export provides instead of `posthog.Live`.
+  pub layer Random: std.sys.Random needs { Browser }  // Random bytes from the JavaScript host.
+
+The fields, variants and operations of the types above that have any in public:
+
+/// Sees each event before it is queued, with the defaults and the SDK's own values filled in.
+/// Return the event, changed or not, or `None` to drop it. Nothing is added afterwards.
+///
+/// Runs on the task that captured, with no SDK lock held.
+pub shareable service BeforeSend default BeforeSend.None {
+    fn before_send(move event: Event) -> Option<Event>;
+}
+
+/// The running program's own binary, as its debug symbols identify it.
+@derive(Eq)
+pub struct BinaryImage {
+    /// `macho` or `elf`.
+    pub format: str,
+    pub debug_id: str,
+    pub load_address: u64,
+    /// The address the binary was linked for.
+    pub link_address: u64,
+    pub size: u64,
+    pub arch: str,
+}
+
+/// What `Client.capture` did with an event.
+@derive(Eq, Show)
+pub enum Captured {
+    /// Queued under this uuid. It is not delivered yet: `Client.flush` reports that.
+    Queued { uuid: str },
+    /// The client sends nothing: `Config.disabled` is set, or it has no usable project token.
+    Disabled,
+    /// `BeforeSend` returned `None` for the event.
+    Dropped,
+    /// The event cannot be sent as it is, which `Reporter.lost` got too, or the queue is full,
+    /// which `Reporter.warn` gets once for as long as it lasts.
+    Refused { reason: LossReason },
+}
+
+/// How the body of a capture request is compressed.
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Gzip }
+
+/// The settings of a `Client`. Every field has a default, so name only what you change:
+///
+///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+pub struct Config {
+    /// Where PostHog is. EU projects use `https://eu.i.posthog.com`. Left out, it is
+    /// `POSTHOG_HOST` from the environment, and `https://us.i.posthog.com` without that.
+    pub host: str = "",
+    /// Queued events that trigger a flush.
+    pub flush_at: u64 = 100,
+    /// How often `Client.with_background_flush` flushes.
+    pub flush_interval_ms: u64 = 5_000,
+    /// The most events in one request.
+    pub max_batch_size: u64 = 100,
+    /// Events held in memory, including those being sent. New events are dropped beyond it.
+    pub max_queue_size: u64 = 10_000,
+    /// Resends after the first attempt, at most 10.
+    pub request_capture_max_retries: u64 = 3,
+    /// For each attempt. 0 is no timeout.
+    pub request_capture_timeout_ms: u64 = 15_000,
+    /// How long `Client.shutdown`, and the end of `Client.with_background_flush`, may take.
+    pub shutdown_timeout_ms: u64 = 30_000,
+    /// Resends of a feature flags request after the first attempt, at most 10.
+    pub request_flags_max_retries: u64 = 1,
+    /// For each attempt, which `Client.evaluate_flags` waits for.
+    pub request_flags_timeout_ms: u64 = 3_000,
+    /// Of capture requests only.
+    pub compression: Compression = .Gzip,
+    /// Events come from your server, so its location is not looked up unless this is `false`.
+    pub disable_geoip: bool = true,
+    /// Properties and options for every event.
+    pub defaults: Defaults = Defaults.new(),
+    /// Accept every call and send nothing. To check what a test captured, provide `Test` instead.
+    pub disabled: bool = false,
+    /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
+    /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
+    pub debug: bool = false,
+    /// `None` reads `POSTHOG_RUNTIME` (`client` or `server`), and is a server without it.
+    pub runtime: Option<Runtime> = .None,
+}
+
+/// Changes this process's environment variables, which takes a call into the operating system.
+/// The `posthog.native` package has the layer.
+pub shareable service Environment {
+    fn unset(name: str);
+}
+
+/// How serious PostHog shows an exception to be. A captured error is an `Error`, and a crash that
+/// `supervise` reports is `Fatal`.
+@derive(Copy, Eq, Show)
+pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
+
+/// How one read of a flag behaves: `flags.is_enabled("x", send_feature_flag_events: false)`.
+@derive(Copy)
+pub struct FlagRead {
+    /// Whether this read may send `$feature_flag_called` and `$experiment_exposure`.
+    pub send_feature_flag_events: bool = true,
+}
+
+/// The value of a feature flag, as `FeatureFlagEvaluations.get_flag` returns it.
+@derive(Eq, Show)
+pub enum FlagValue {
+    /// On or off, for a flag without variants.
+    Bool { value: bool },
+    /// The variant of a multivariate flag.
+    Variant { key: str },
+}
+
+/// Why `Client.evaluate_flags` has no flags, or not all of them. Every flag it has no value for
+/// reads as missing.
+@derive(Copy, Eq, Show)
+pub enum FlagsError {
+    /// The client sends nothing: `Config.disabled` is set, or it has no usable project token.
+    Disabled,
+    /// The distinct id of the `FlagContext` is blank.
+    MissingDistinctId,
+    /// No answer within `Config.request_flags_timeout_ms`.
+    Timeout,
+    /// PostHog could not be reached.
+    ConnectionError,
+    /// PostHog answered with this status.
+    Api { status: u16 },
+    /// The answer was not the JSON that PostHog sends.
+    UnreadableResponse,
+    /// The project used up its feature flag requests.
+    QuotaLimited,
+    /// PostHog could not evaluate every flag. The others have their values.
+    ErrorsWhileComputing,
+}
+
+/// What a `flush` or a `shutdown` did with the queue.
+@derive(Eq, Show)
+pub struct FlushReport {
+    /// Events that PostHog accepted while it ran, also from a flush in the background.
+    pub sent: u64,
+    /// Events lost for good while it ran. `Reporter.lost` got each with its reason.
+    pub lost: u64,
+    /// Events still queued. After `shutdown` there are none.
+    pub queued: u64,
+    /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
+    pub stopped: Option<LossReason>,
+}
+
+/// Events that were lost together, for example the events of one request.
+pub struct Loss {
+    pub kind: LossKind,
+    /// The HTTP status of the last response, when there was one.
+    pub status: Option<u16>,
+    pub events: Vec<LostEvent>,
+}
+
+/// At which step events were lost.
+@derive(Copy, Eq, Show)
+pub enum LossKind {
+    /// Not sent: the SDK could not accept or serialize it, or shut down first.
+    Local,
+    /// PostHog refused the event.
+    Dropped,
+    /// The request failed with an error that is not retried.
+    Failed,
+    /// Every attempt failed.
+    Exhausted,
+}
+
+/// Why an event was not delivered. `code` gives the name that the SDK logs, and `hint` what to
+/// change.
+@derive(Eq, Show)
+pub enum LossReason {
+    /// The event's name is empty.
+    MissingEventName,
+    /// The distinct id is blank, or one of the two ids of an alias is.
+    MissingDistinctId,
+    /// The type or the key of a group is blank.
+    MissingGroup,
+    /// A property is not valid JSON, or is nested deeper than 120 levels.
+    UnserializableProperty,
+    /// The queue holds `Config.max_queue_size` events.
+    QueueFull,
+    /// PostHog answered with this status.
+    Http { status: u16 },
+    ConnectionFailed,
+    DnsFailed,
+    TlsFailed,
+    /// No answer within `Config.request_capture_timeout_ms`.
+    Timeout,
+    NetworkError,
+    /// `Config.host` is not a URL.
+    InvalidHost,
+    /// The project token has characters that a header cannot carry.
+    InvalidProjectToken,
+    /// `Config.host` starts with `http://`.
+    HttpNotAllowed,
+    /// `Config.host` is a private address, such as `localhost`.
+    PrivateAddressNotAllowed,
+    BadRedirect,
+    TooManyRedirects,
+    /// The answer was not the JSON that PostHog sends.
+    UnreadableResponse,
+    /// The same uuid was sent twice in one request.
+    DuplicateEventUuid,
+    /// PostHog refused the event, with its own `details` tag.
+    Server { details: str },
+    /// `Config.shutdown_timeout_ms` passed first.
+    ShutdownTimeout,
+    /// PostHog could not be reached when the client shut down.
+    ShutdownOutage,
+    /// The task that was sending got cancelled.
+    ShutdownCancelled,
+}
+
+/// One event that will not be delivered. It has no content of the event.
+@derive(Eq, Show)
+pub struct LostEvent {
+    pub uuid: str,
+    /// The event's name.
+    pub event: str,
+    pub reason: LossReason,
+}
+
+/// Where the SDK reports what it could not deliver. The default writes one line per loss to
+/// stderr, without event content. Provide your own layer to handle losses in code.
+///
+/// Calls arrive on the task that captured or flushed, with no SDK lock held.
+pub shareable service Reporter default Reporter.Stderr {
+    /// Events that will not be delivered.
+    fn lost(loss: Loss);
+    /// Everything else that went wrong: a failed flags request, a full queue, a token that
+    /// disables the client.
+    fn warn(message: str);
+    /// What the SDK did, while `Config.debug` is on: each request with its answer.
+    fn debug(message: str) {}
+}
+
+/// Where the program runs. PostHog can limit a flag to either.
+@derive(Copy, Eq, Show)
+pub enum Runtime {
+    Server,
+    /// On the device of the person it tracks, such as a desktop app or a browser.
+    Client,
+}
+
+/// Reads the call stack, for the stack traces of errors. `Live` has none: the `posthog.native`
+/// package reads them on macOS and on Linux with glibc, and `posthog.native.Live` provides that.
+pub shareable service StackTrace default StackTrace.None {
+    /// Return addresses, innermost first.
+    fn addresses() -> Vec<u64>;
+    fn image() -> Option<BinaryImage>;
+}
+
+/// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
+pub shareable service TestControl {
+    fn put_flag(key: str, move value: std.json.Value);
+    fn put_flag_payload(key: str, move payload: std.json.Value);
+    fn answer_with(status: u16);
+    fn received() -> Vec<TestEvent>;
+    fn flag_request_count() -> u64;
+    fn reported_lost() -> Vec<LostEvent>;
+    fn reported_warnings() -> Vec<str>;
+}
+
+/// One event as PostHog received it.
+@derive(Eq, Show)
+pub struct TestEvent {
+    pub name: str,
+    pub distinct_id: str,
+    pub uuid: str,
+    /// RFC 3339, in UTC.
+    pub timestamp: str,
+    /// A JSON object. Person properties are under `$set` and `$set_once`, groups under `$groups`.
+    pub properties: std.json.Value,
+    /// A JSON object.
+    pub options: std.json.Value,
+}
+
+/// The functions `posthog.js` gives the WebAssembly module.
+pub shareable extern service Browser {
+    fn monotonic_ns() -> u64 = "posthog_web_monotonic_ns"
+    fn wall_ms() -> i64 = "posthog_web_wall_ms"
+    fn zone_offset_s(wall_ms: i64) -> i32 = "posthog_web_zone_offset_s"
+    fn sleep_ms(ms: u32) = "posthog_web_sleep_ms"
+    fn random(mut into: [u8]) = "posthog_web_random"
+    fn warn(message: [u8]) = "posthog_web_warn"
+    /// 1 in a browser, 0 in a runtime such as Node.
+    fn in_browser() -> u32 = "posthog_web_in_browser"
+    /// Sends a request and waits for its response, which the calls below read. Returns the status,
+    /// or a negative `FAILED_*`. `headers` has a `name: value` line for each header.
+    fn request(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u32) -> i32 = "posthog_web_request"
+    fn response_headers_len() -> u32 = "posthog_web_response_headers_len"
+    fn response_headers(mut into: [u8]) = "posthog_web_response_headers"
+    fn response_body_len() -> u32 = "posthog_web_response_body_len"
+    fn response_body(mut into: [u8]) = "posthog_web_response_body"
+}

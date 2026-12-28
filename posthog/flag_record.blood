@@ -1,7 +1,9 @@
 namespace posthog
 
+/// The value of a feature flag, as `FeatureFlagEvaluations.get_flag` returns it.
 @derive(Eq, Show)
 pub enum FlagValue {
+    /// On or off, for a flag without variants.
     Bool { value: bool },
     /// The variant of a multivariate flag.
     Variant { key: str },

@@ -9,13 +9,14 @@ dir=${1:-.}
 
 # In a workspace the grants are in workspace.blood, in the package's folder or one above it.
 grants="$dir/package.blood"
+workspace=""
 at=$(cd "$dir" && pwd)
 while [ "$at" != "/" ]; do
-  if [ -f "$at/workspace.blood" ]; then grants="$at/workspace.blood"; break; fi
+  if [ -f "$at/workspace.blood" ]; then workspace="$at"; grants="$at/workspace.blood"; break; fi
   at=$(dirname "$at")
 done
 
-awk -v grants_file="$grants" '
+program='
 function load(file,    line, text) {
   text = ""
   while ((getline line < file) > 0) { sub(/(^|[ \t])\/\/.*/, "", line); text = text " " line }
@@ -40,6 +41,25 @@ function block(text, kind, want,    from, at, depth, i, c, found) {
     from = at + 1
   }
   return ""
+}
+# What is between the brackets of `key: [ .. ]`, where `deps` is not the end of `test_deps`.
+function list(text, key,    from, at, depth, i, c) {
+  from = 1
+  while ((at = index(substr(text, from), key ":")) > 0) {
+    at = from + at - 1
+    if (at == 1 || substr(text, at - 1, 1) !~ /[A-Za-z_]/) break
+    from = at + 1
+    at = 0
+  }
+  if (at == 0) return ""
+  at = at + index(substr(text, at), "[") - 1
+  depth = 0
+  for (i = at; i <= length(text); i++) {
+    c = substr(text, i, 1)
+    if (c == "[") depth++
+    if (c == "]" && --depth == 0) break
+  }
+  return substr(text, at + 1, i - at - 1)
 }
 function caps_line(list,    n, parts, i, out) {
   n = split(list, parts, " ")
@@ -73,20 +93,41 @@ function grant(via, list,    found, line) {
 BEGIN {
   ALL = "Clock Env Fs Net Process Random Scheduler Stdio"
   HTTP = "Clock Fs Net Process Random Scheduler"
-  package = load(ARGV[1])
+  # What the program itself may use. A dependency of its tests alone is not installed for it.
+  package = list(load(ARGV[1]), "deps")
+  if (mode == "members") {
+    count = split(list(load(ARGV[1]), "members"), names, ",")
+    for (i = 1; i <= count; i++) { gsub(/[ \t"]/, "", names[i]); if (names[i] != "") print names[i] }
+    exit
+  }
+  if (mode == "has_http") { exit block(package, "Dep", "name: \"http\"") == "" }
   granted = load(grants_file)
   ARGV[1] = ""
   dep("posthog", "posthog", 0)
   if (block(package, "Dep", "name: \"posthog.native\"") != "") dep("posthog.native", "native", 1)
   if (block(package, "Dep", "name: \"posthog.web\"") != "") dep("posthog.web", "web", 1)
   # Blood takes one grant for each package, through the dependency that the program names itself.
-  # In a workspace another member may name http, and the grants then start there already.
-  shared = grants_file ~ /workspace\.blood$/ && block(granted, "Grant", "via:[\"http\",") != ""
-  if (block(package, "Dep", "name: \"http\"") != "" || shared) via = "\"http\""
+  # In a workspace another member may name http, and the grants then start there.
+  if (block(package, "Dep", "name: \"http\"") != "" || member_has_http) via = "\"http\""
   else { via = "\"posthog\", \"http\""; grant(via, HTTP) }
   grant(via ", \"schedule\"", "Clock")
   grant(via ", \"tls\"", "Fs")
   grant(via ", \"tls.io\"", "Fs Net")
   if (bad) { print "then run `blood pkg lock`"; exit 1 }
   print "ok: package.blood installs the PostHog SDK"
-}' "$dir/package.blood"
+}'
+
+member_has_http=0
+if [ -n "$workspace" ]; then
+  members=$(awk -v mode=members "$program" "$workspace/workspace.blood")
+  while IFS= read -r member; do
+    # A member may be a pattern, such as pkg/*, which is expanded inside the workspace alone.
+    for manifest in "$workspace"/$member/package.blood; do
+      if [ -f "$manifest" ] && awk -v mode=has_http "$program" "$manifest"; then member_has_http=1; fi
+    done
+  done <<MEMBERS
+$members
+MEMBERS
+fi
+
+awk -v grants_file="$grants" -v member_has_http="$member_has_http" "$program" "$dir/package.blood"

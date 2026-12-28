@@ -2,8 +2,13 @@ namespace posthog_supervise
 
 priv bundle Fakes = {
     posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.StackTrace.None,
-    posthog.native.Environment, posthog.native.Posix, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture,
+    KeepsEnvironment, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture,
     std.sys.SystemProcess, std.sys.Env.Test, std.sys.Signals.Live,
+}
+
+/// Running another program removes no variable of this one.
+priv layer KeepsEnvironment: posthog.Environment {
+    fn unset(_name: str) {}
 }
 
 test "without a program it explains how to use it" {

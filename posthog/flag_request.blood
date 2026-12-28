@@ -1,6 +1,6 @@
 namespace posthog
 
-pub const FLAGS_PATH: str = "/flags/?v=4"
+priv const FLAGS_PATH: str = "/flags/?v=4"
 
 priv const FLAGS_BACKOFF_BASE_MS: u64 = 300
 

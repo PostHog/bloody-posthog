@@ -1,5 +1,7 @@
 namespace posthog
 
+/// How serious PostHog shows an exception to be. A captured error is an `Error`, and a crash that
+/// `supervise` reports is `Fatal`.
 @derive(Copy, Eq, Show)
 pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
 
@@ -62,6 +64,7 @@ pub fn Event.with_exception_type(move e: Event, kind: str) -> Event {
     e
 }
 
+/// Sets the level of an event made by `Event.exception`. Other events stay as they are.
 pub fn Event.with_exception_level(move e: Event, level: ExceptionLevel) -> Event {
     if e.exception is .Some(x) { e.exception = .Some(Exception { level, ..x.clone() }) }
     else if has_entry(e.properties, "$$exception_list") { put_entry(mut e.properties, "$$exception_level", text_value(level_text(level))) }

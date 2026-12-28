@@ -8,7 +8,7 @@ pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.
 
 /// The macOS calls behind `StackTrace`.
 @target(os: "macos")
-pub shareable extern service Dyld {
+priv shareable extern service Dyld {
     fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "backtrace";
     fn image_header(index: u32) -> u64 = "_dyld_get_image_header";
     fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
@@ -16,7 +16,7 @@ pub shareable extern service Dyld {
 
 /// The Linux calls behind `StackTrace`.
 @target(os: "linux")
-pub shareable extern service Glibc {
+priv shareable extern service Glibc {
     fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "backtrace";
     fn auxiliary(kind: u64) -> u64 = "getauxval";
     fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
@@ -24,7 +24,7 @@ pub shareable extern service Glibc {
 
 /// The call behind `Environment`.
 @target(os: "macos", os: "linux")
-pub shareable extern service Posix {
+priv shareable extern service Posix {
     fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
 }
 
