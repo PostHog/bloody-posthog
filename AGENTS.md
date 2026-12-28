@@ -5,4 +5,5 @@
 - Before implementing or reviewing SDK behavior, check [PostHog/sdk-specs](https://github.com/PostHog/sdk-specs) for a spec that covers it.
 - A change of the public API, of a default or of what is sent to PostHog needs a person's review. Say so in the pull request, and show the diff of `skills/posthog/references/api.txt`.
 - To use the SDK in a program, read [skills/posthog/SKILL.md](./skills/posthog/SKILL.md) instead. This file is for work on the SDK itself.
+- Change the version with `scripts/release.sh` alone. In a text that is not for users, write `X.Y.Z`.
 - Never move a tag that was pushed, and do not tag or publish a release unless you are asked to.

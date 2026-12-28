@@ -4,28 +4,49 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+# Fails when a place that names the version differs from posthog/package.blood, in the checkout at $1.
+check_versions() {
+  local at=$1 version skill
+  version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$at/posthog/package.blood")
+  grep -qF "LIB_VERSION: str = \"$version\"" "$at/posthog/config.blood" ||
+    { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; return 1; }
+  for member in native web; do
+    grep -qF "version: \"$version\"" "$at/$member/package.blood" ||
+      { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; return 1; }
+  done
+  [ "$(grep -oF "tag: \"v$version\"" "$at/README.md" | wc -l)" -eq 3 ] ||
+    { echo "the README does not install v$version of all three packages" >&2; return 1; }
+  "$at/scripts/changelog.sh" "$version" > /dev/null
+  for readme in posthog native web; do
+    grep -qF "branch v$version " "$at/$readme/README.md" ||
+      { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; return 1; }
+  done
+  skill="$at/skills/posthog"
+  if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
+    grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then
+    echo "skills/posthog is not at $version, the version in posthog/package.blood" >&2; return 1
+  fi
+}
+
+check_versions "$root"
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$root/posthog/package.blood")
-grep -qF "LIB_VERSION: str = \"$version\"" "$root/posthog/config.blood" ||
-  { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; exit 1; }
-for member in native web; do
-  grep -qF "version: \"$version\"" "$root/$member/package.blood" ||
-    { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; exit 1; }
-done
-[ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 3 ] ||
-  { echo "the README does not install v$version of all three packages" >&2; exit 1; }
-"$root/scripts/changelog.sh" "$version" > /dev/null
-for readme in posthog native web; do
-  grep -qF "branch v$version " "$root/$readme/README.md" ||
-    { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; exit 1; }
-done
 skill="$root/skills/posthog"
-if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
-  grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then
-  echo "skills/posthog is not at $version, the version in posthog/package.blood" >&2; exit 1
-fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# scripts/release.sh sets every place that the check above reads. Tried on a copy, with a
+# version that no release has.
+mkdir "$work/release"
+(cd "$root" && git ls-files -z | tar -cf - --null -T -) | tar -xf - -C "$work/release"
+git -C "$work/release" init -q
+git -C "$work/release" add -A
+grep -q '^## Unreleased$' "$work/release/CHANGELOG.md" ||
+  { awk 'NR == 4 { print "## Unreleased\n\n- Changed: nothing.\n" } { print }' "$root/CHANGELOG.md" > "$work/release/CHANGELOG.md"; }
+"$work/release/scripts/release.sh" 99.98.97 > /dev/null
+check_versions "$work/release"
+[ "$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$work/release/posthog/package.blood")" = 99.98.97 ]
 
 mkdir "$work/sdk" "$work/app"
 cp -R "$root/posthog" "$root/native" "$root/web" "$root/workspace.blood" "$root/README.md" "$work/sdk"
