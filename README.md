@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.1", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.2", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -332,7 +332,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.1", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.2", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -434,7 +434,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.6.1 && git push origin v0.6.1`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.6.2 && git push origin v0.6.2`. The tag is the release.
 
 ## License
 
