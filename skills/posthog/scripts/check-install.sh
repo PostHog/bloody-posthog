@@ -43,7 +43,7 @@ function block(text, kind, want,    from, at, depth, i, c, found) {
   return ""
 }
 # What is between the brackets of `key: [ .. ]`, where `deps` is not the end of `test_deps`.
-function list(text, key,    from, at, depth, i, c) {
+function items_of(text, key,    from, at, depth, i, c) {
   from = 1
   while ((at = index(substr(text, from), key ":")) > 0) {
     at = from + at - 1
@@ -94,10 +94,10 @@ BEGIN {
   ALL = "Clock Env Fs Net Process Random Scheduler Stdio"
   HTTP = "Clock Fs Net Process Random Scheduler"
   # What the program itself may use. A dependency of its tests alone is not installed for it.
-  package = list(load(ARGV[1]), "deps")
+  package = items_of(load(ARGV[1]), "deps")
   if (mode == "members") {
     # Each quoted name, whether commas or line breaks separate them.
-    rest = list(load(ARGV[1]), "members")
+    rest = items_of(load(ARGV[1]), "members")
     while (match(rest, /"[^"]*"/)) {
       print substr(rest, RSTART + 1, RLENGTH - 2)
       rest = substr(rest, RSTART + RLENGTH)
