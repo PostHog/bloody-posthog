@@ -1,0 +1,53 @@
+/// A server or command-line program with analytics, feature flags, caught errors and crashes.
+namespace app
+
+@derive(Copy, Show)
+pub enum PayError { Declined { code: u32 } }
+
+/// Drops internal events and removes a sensitive property from the rest.
+layer Redact: posthog.BeforeSend {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
+        if event.name() == "Internal" { return .None }
+        .Some(event.without("email"))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { posthog.Live } {
+        provide { Redact } {
+            // First, because whatever comes before it runs twice.
+            posthog.supervise(token(), host: host()) {
+                run()
+                0
+            }
+        }
+    }
+}
+
+fn token() -> str needs { std.sys.Env } { std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "" }
+fn host() -> str needs { std.sys.Env } { std.sys.Env.var("POSTHOG_HOST") ?? posthog.DEFAULT_HOST }
+
+/// One client for the whole program.
+fn run() needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
+    let client = posthog.Client.new(token(), host: host())
+    defer client.shutdown()
+    client.with_background_flush() { let _ = checkout(client, "user-1", 0) }
+}
+
+/// Returns whether the person got the new checkout.
+pub fn checkout(client: posthog.Client, user_id: str, amount: u64) -> bool needs { posthog.Services } {
+    let flags = client.evaluate_flags(posthog.FlagContext.new(user_id).with_person_property("plan", "pro"))
+    let is_new = flags.is_enabled("new-checkout")
+    try { pay(amount)? } catch {
+        e => {
+            let _ = client.capture_exception(e, user_id)
+            return is_new
+        },
+    }
+    let _ = client.capture(posthog.Event.new(user_id, "Checked Out").with("amount", amount).with_flags(flags.only_accessed()))
+    is_new
+}
+
+fn pay(amount: u64) fails { PayError } {
+    if amount == 0 { fail .Declined { code: 51 } }
+}

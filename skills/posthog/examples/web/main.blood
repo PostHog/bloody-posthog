@@ -1,0 +1,34 @@
+/// A WebAssembly module with analytics, feature flags and caught errors.
+///
+///     blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
+namespace app
+
+@derive(Copy, Show)
+enum PayError { Declined { code: u32 } }
+
+fn pay(amount: u32) fails { PayError } {
+    if amount == 0 { fail .Declined { code: 51 } }
+}
+
+/// Returns whether the person got the new checkout. The token and host are arguments because
+/// WebAssembly has no environment variables.
+@export("checkout")
+pub fn checkout(token: [u8], host: [u8], user: [u8], amount: u32) -> bool {
+    provide { posthog.web.Live } {
+        let user_id = std.text.from_utf8_lossy(user)
+        // In a browser `disable_geoip: false` locates the person. Leave it out on a server.
+        let client = posthog.Client.new(std.text.from_utf8_lossy(token), host: std.text.from_utf8_lossy(host), disable_geoip: false)
+        // Sends everything before the export returns.
+        defer client.shutdown()
+        let flags = client.evaluate_flags(posthog.FlagContext.new(user_id))
+        let is_new = flags.is_enabled("new-checkout")
+        try { pay(amount)? } catch {
+            e => {
+                let _ = client.capture_exception(e, user_id)
+                return is_new
+            },
+        }
+        let _ = client.capture(posthog.Event.new(user_id, "Checked Out").with("amount", amount).with_flags(flags))
+        is_new
+    }
+}
