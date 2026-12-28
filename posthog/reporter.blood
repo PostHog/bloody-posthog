@@ -122,6 +122,7 @@ priv fn http_hint(status: u16) -> Option<str> {
 /// One event that will not be delivered. It has no content of the event.
 @derive(Eq, Show)
 pub struct LostEvent {
+    /// Empty for an event that `capture` refused, which was never queued.
     pub uuid: str,
     /// The event's name.
     pub event: str,
