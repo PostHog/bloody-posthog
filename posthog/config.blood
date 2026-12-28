@@ -1,37 +1,71 @@
 namespace posthog
 
 pub const LIB_NAME: str = "posthog-blood"
-pub const LIB_VERSION: str = "0.6.3"
+pub const LIB_VERSION: str = "0.7.0"
 pub const DEFAULT_HOST: str = "https://us.i.posthog.com"
 
 priv const MAX_RETRIES_LIMIT: u64 = 10
 
+/// How the body of a capture request is compressed.
 @derive(Copy, Eq, Show)
 pub enum Compression { None, Gzip }
 
+/// Where the program runs. PostHog can limit a flag to either.
+@derive(Copy, Eq, Show)
+pub enum Runtime {
+    Server,
+    /// On the device of the person it tracks, such as a desktop app or a browser.
+    Client,
+}
+
+/// The settings of a `Client`. Every field has a default, so name only what you change:
+///
+///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
 pub struct Config {
-    pub host: str = DEFAULT_HOST,
+    /// Where PostHog is. EU projects use `https://eu.i.posthog.com`. Left out, it is
+    /// `POSTHOG_HOST` from the environment, and `https://us.i.posthog.com` without that.
+    pub host: str = "",
     /// Queued events that trigger a flush.
     pub flush_at: u64 = 100,
     /// How often `Client.with_background_flush` flushes.
     pub flush_interval_ms: u64 = 5_000,
+    /// The most events in one request.
     pub max_batch_size: u64 = 100,
     /// Events held in memory, including those being sent. New events are dropped beyond it.
     pub max_queue_size: u64 = 10_000,
     /// Resends after the first attempt, at most 10.
     pub request_capture_max_retries: u64 = 3,
+    /// For each attempt. 0 is no timeout.
     pub request_capture_timeout_ms: u64 = 15_000,
     /// How long `Client.shutdown`, and the end of `Client.with_background_flush`, may take.
     pub shutdown_timeout_ms: u64 = 30_000,
     /// Resends of a feature flags request after the first attempt, at most 10.
     pub request_flags_max_retries: u64 = 1,
+    /// For each attempt, which `Client.evaluate_flags` waits for.
     pub request_flags_timeout_ms: u64 = 3_000,
+    /// Of capture requests only.
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
+    /// Properties and options for every event.
     pub defaults: Defaults = Defaults.new(),
-    /// Accept every call and send nothing, for tests.
+    /// Accept every call and send nothing. To check what a test captured, provide `Test` instead.
     pub disabled: bool = false,
+    /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
+    /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
+    pub debug: bool = false,
+    /// `None` reads `POSTHOG_RUNTIME` (`client` or `server`), and is a server without it.
+    pub runtime: Option<Runtime> = .None,
+}
+
+/// `ours`, or the environment variable `name` when `ours` is blank.
+priv fn or_env(ours: str, name: str) -> str needs { std.sys.Env } {
+    if blank(ours) { (std.sys.Env.var(name) ?? "").trim() } else { ours.trim() }
+}
+
+priv fn is_on(value: str) -> bool {
+    let text = std.text.ascii_lower_str(value.trim())
+    text == "1" || text == "true" || text == "yes" || text == "on"
 }
 
 priv fn blank(s: str) -> bool { s.trim().is_empty() }

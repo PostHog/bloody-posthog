@@ -84,7 +84,7 @@ layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
         std.sync.Shared.with_mutex(entries, { mut s =>
             s.lines.push(loss.summary())
             for e in loss.events {
-                s.drops.push(Drop { uuid: e.uuid.clone(), event: e.event.clone(), details: e.reason.clone() })
+                s.drops.push(Drop { uuid: e.uuid.clone(), event: e.event.clone(), details: e.reason.code() })
             }
         })
     }
@@ -133,7 +133,7 @@ fn new_session() -> std.sync.Mutex<Session> { std.sync.Mutex.new(Session { clien
 
 fn close_client(move client: Option<posthog.Client>) needs { posthog.Services } {
     match move client {
-        .Some(c) => c.shutdown(),
+        .Some(c) => { let _ = c.shutdown() },
         .None => {},
     }
 }
@@ -221,7 +221,7 @@ fn capture(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response n
     if req.uuid is .Some(uuid) { event = event.with_uuid(uuid) }
     let uuid = session.with { mut s =>
         s.captured = s.captured + 1
-        let uuid = with_client(mut s, Option<str>.None, { c => c.capture(move event) })
+        let uuid = with_client(mut s, Option<str>.None, { c => c.capture(move event).uuid() })
         if uuid.is_some() { s.accepted = s.accepted + 1 }
         uuid
     }
@@ -232,7 +232,7 @@ fn flush(session: view std.sync.Mutex<Session>) -> http.Response needs { posthog
     let flushed = session.with { mut s =>
         with_client(mut s, 0u64, { c =>
             let before = c.pending()
-            c.flush()
+            let _ = c.flush()
             before - c.pending()
         })
     }

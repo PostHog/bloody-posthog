@@ -10,7 +10,16 @@ let id = client.capture(
 )
 ```
 
-Returns the event's uuid, or `None` when it was refused, dropped by `BeforeSend`, or the client is disabled. A uuid means queued, not delivered.
+Returns a `posthog.Captured`, which says what became of the event:
+
+| Value | Meaning |
+|---|---|
+| `.Queued { uuid }` | queued, not delivered yet. `flush` and `shutdown` report the delivery |
+| `.Disabled` | the client sends nothing: no usable token, or `disabled: true` |
+| `.Dropped` | your `BeforeSend` layer returned `None` |
+| `.Refused { reason }` | the event cannot be sent: `.MissingEventName`, `.MissingDistinctId`, `.MissingGroup`, `.UnserializableProperty` or `.QueueFull` |
+
+`id.uuid()` gives the uuid as an `Option<str>`, and `id.is_queued()` a `bool`. Nothing has to be handled: `let _ = client.capture(..)` is fine.
 
 Name events in a fixed form such as `Object Verbed`, and put what varies in properties. `"Bought ${item}"` as a name makes a new event for every item.
 
@@ -87,13 +96,14 @@ Provide it **inside** `posthog.Live`, around the code that captures: `provide { 
 
 ## Delivery
 
-- `capture` queues. The queue is sent at `flush_at`, every `flush_interval_ms` inside `with_background_flush`, on `flush` and on `shutdown`.
-- **Without `with_background_flush`** the capture that reaches `flush_at` sends before it returns. In an outage that is about a minute with the defaults, and up to two and a half when PostHog asks for long waits. Later captures then leave the network alone for up to 30 seconds.
-- **With it**, `capture` never waits. The end of the block sends what is left, within `shutdown_timeout_ms`.
-- An outage loses the batch that ran out of retries. The rest stays queued, up to `max_queue_size`. Beyond that, new events are dropped.
-- `shutdown` reports what it could not send as lost.
-- `flush` waits for the network. Do not call it after every event. Do call it before anything that ends the process without running `defer`, such as `std.os.exit`.
-- Short programs need neither: capture, then let `defer client.shutdown()` send.
+- `capture` queues. The queue is sent at `flush_at`, every `flush_interval_ms` inside `run` or `with_background_flush`, on `flush` and on `shutdown`.
+- **Inside `posthog.run(client) { client => .. }`**, `capture` never waits. The end of the block sends what is left and shuts the client down, within twice `shutdown_timeout_ms`.
+- `client.with_background_flush() { .. }` is the first half of `run`, for a client that is shut down elsewhere.
+- **Without either**, the capture that reaches `flush_at` sends before it returns. In an outage that is about a minute with the defaults, and up to two and a half when PostHog asks for long waits. Later captures then leave the network alone for up to 30 seconds.
+- An outage loses the batch that ran out of retries. The rest stays queued, up to `max_queue_size`. Beyond that, new events are refused with `.QueueFull`.
+- `flush` waits for the network and returns a `posthog.FlushReport`: `sent` (PostHog accepted them), `lost`, `queued` (still waiting), and `stopped`, the reason it ended early. `report.is_complete()` is `true` when nothing was lost and nothing is left. `shutdown` returns the same, and reports what it could not send as lost.
+- Do not call `flush` after every event. Do call it before anything that ends the process without running `defer`, such as `std.os.exit`.
+- Short programs without `run` need neither: capture, then let `defer client.shutdown()` send.
 - Share one client between tasks by reference. That is safe.
 
-To handle losses in code, write a `posthog.Reporter` layer with `lost(loss: posthog.Loss)` and `warn(message: str)`, and provide it inside `posthog.Live`. It replaces the lines on stderr. Do not capture events from it.
+To handle losses in code, write a `posthog.Reporter` layer with `lost(loss: posthog.Loss)` and `warn(message: str)`, and provide it inside `posthog.Live`. It replaces the lines on stderr. Each lost event has a `reason`, a `posthog.LossReason` to `match` on: `.Http { status }`, `.Timeout`, `.ShutdownOutage`, `.Server { details }` for PostHog's own refusal, and more. `reason.code()` is its name on stderr and `reason.hint()` what to change. Do not capture events from the layer.

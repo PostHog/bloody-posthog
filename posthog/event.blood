@@ -21,7 +21,7 @@ pub struct Event {
     priv fingerprint: str = "",
     priv unserializable: bool = false,
     /// Why the event cannot be sent, when it was built from missing ids.
-    priv invalid: str = "",
+    priv invalid: Option<LossReason> = .None,
 }
 
 /// A blank `distinct_id` sends the event without a person profile, under a generated id.
@@ -35,7 +35,7 @@ pub fn Event.identify(distinct_id: str) -> Event { Event.new(distinct_id, "$$ide
 /// Links `alias`, another id of the same person, to `distinct_id`.
 pub fn Event.alias(distinct_id: str, alias: str) -> Event {
     let e = Event.new(distinct_id, "$$create_alias").with("distinct_id", distinct_id).with("alias", alias)
-    if blank(distinct_id) || blank(alias) { e.invalid = "missing_distinct_id" }
+    if blank(distinct_id) || blank(alias) { e.invalid = .Some(.MissingDistinctId) }
     e
 }
 
@@ -44,7 +44,7 @@ pub fn Event.alias(distinct_id: str, alias: str) -> Event {
 pub fn Event.group_identify(group_type: str, group_key: str) -> Event {
     let e = Event.new("$$${group_type}_$group_key", "$$groupidentify")
         .with("$$group_type", group_type).with("$$group_key", group_key).with("$$group_set", std.json.object().finish())
-    if blank(group_type) || blank(group_key) { e.invalid = "missing_group" }
+    if blank(group_type) || blank(group_key) { e.invalid = .Some(.MissingGroup) }
     e
 }
 

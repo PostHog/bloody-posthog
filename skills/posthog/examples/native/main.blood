@@ -13,25 +13,18 @@ layer Redact: posthog.BeforeSend {
 }
 
 pub fn main() -> u8 {
-    provide { posthog.Live } {
+    provide { posthog.native.Live } {
         provide { Redact } {
             // First, because whatever comes before it runs twice.
-            posthog.supervise(token(), host: host()) {
-                run()
+            posthog.supervise() {
+                // One client for the whole program, flushed in the background and shut down at the end.
+                posthog.run(posthog.Client.new()) { client =>
+                    let _ = checkout(client, "user-1", 0)
+                }
                 0
             }
         }
     }
-}
-
-fn token() -> str needs { std.sys.Env } { std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "" }
-fn host() -> str needs { std.sys.Env } { std.sys.Env.var("POSTHOG_HOST") ?? posthog.DEFAULT_HOST }
-
-/// One client for the whole program.
-fn run() needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
-    let client = posthog.Client.new(token(), host: host())
-    defer client.shutdown()
-    client.with_background_flush() { let _ = checkout(client, "user-1", 0) }
 }
 
 /// Returns whether the person got the new checkout.

@@ -1,0 +1,240 @@
+namespace posthog
+
+/// What a test provides instead of `Live`. Nothing leaves the process: an in-memory PostHog
+/// answers the requests, a fixed clock starts at 1970, and the environment is empty.
+///
+///     test "a checkout is captured" {
+///         provide { posthog.Test } {
+///             posthog.Test.set_flag("new-checkout", true)
+///             let client = posthog.Client.new("phc_test")
+///             assert checkout(client, "user-1")
+///             assert client.shutdown().is_complete()
+///             assert posthog.Test.event_names() == ["$$feature_flag_called", "Checked Out"]
+///         }
+///     }
+///
+/// The whole SDK runs, so the events are those PostHog would get: with the defaults, after
+/// `BeforeSend`, and only once they are flushed. It does not check the project token, apply
+/// PostHog's own limits, or decide a flag from its rules: a flag has the value the test gave it.
+pub bundle Test = {
+    TestControl.Memory, BeforeSend.None, StackTrace.None,
+    std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
+}
+
+/// One event as PostHog received it.
+@derive(Eq, Show)
+pub struct TestEvent {
+    pub name: str,
+    pub distinct_id: str,
+    pub uuid: str,
+    /// RFC 3339, in UTC.
+    pub timestamp: str,
+    /// A JSON object. Person properties are under `$set` and `$set_once`, groups under `$groups`.
+    pub properties: std.json.Value,
+    /// A JSON object.
+    pub options: std.json.Value,
+}
+
+/// A property's value: `event.property("plan") == .Some(.Str { value: "pro" })`.
+pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value> {
+    try { .Some(e.properties.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+/// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
+pub shareable service TestControl {
+    fn put_flag(key: str, move value: std.json.Value);
+    fn put_flag_payload(key: str, move payload: std.json.Value);
+    fn answer_with(status: u16);
+    fn received() -> Vec<TestEvent>;
+    fn flag_request_count() -> u64;
+    fn reported_lost() -> Vec<LostEvent>;
+    fn reported_warnings() -> Vec<str>;
+}
+
+/// Gives the flag `key` a value for every person: `true`, `false`, or the key of a variant.
+///
+///     posthog.Test.set_flag("new-checkout", true)
+///     posthog.Test.set_flag("button-color", "blue")
+pub fn Test.set_flag<T: std.Json>(key: str, value: T) needs { TestControl } {
+    TestControl.put_flag(key, to_value(value) ?? .Null)
+}
+
+/// Gives the flag `key` a payload, from any `std.Json` value. A flag without a value is enabled.
+pub fn Test.set_flag_payload<T: std.Json>(key: str, payload: T) needs { TestControl } {
+    TestControl.put_flag_payload(key, to_value(payload) ?? .Null)
+}
+
+/// Makes every later request end with `status`, to test what a program does while PostHog is
+/// down or refuses it: 503 for an outage, 401 for a wrong token. 200 makes them work again.
+pub fn Test.respond_with(status: u16) needs { TestControl } { TestControl.answer_with(status) }
+
+/// The events PostHog received, in the order they arrived. An event is here once it is sent:
+/// after `flush`, `shutdown` or the end of `run`.
+pub fn Test.events() -> Vec<TestEvent> needs { TestControl } { TestControl.received() }
+
+/// The names of `Test.events`.
+pub fn Test.event_names() -> Vec<str> needs { TestControl } { [e.name.clone() for e in TestControl.received()] }
+
+/// The received events with this name.
+pub fn Test.events_named(name: str) -> Vec<TestEvent> needs { TestControl } {
+    [e.clone() for e in TestControl.received() if e.name == name]
+}
+
+/// How many times flags were evaluated, each of which is a request that PostHog bills.
+pub fn Test.flag_requests() -> u64 needs { TestControl } { TestControl.flag_request_count() }
+
+/// The events the SDK reported as lost, each with its reason.
+pub fn Test.lost() -> Vec<LostEvent> needs { TestControl } { TestControl.reported_lost() }
+
+/// The warnings the SDK reported, which `Live` writes to stderr.
+pub fn Test.warnings() -> Vec<str> needs { TestControl } { TestControl.reported_warnings() }
+
+priv struct TestFlag { key: str, value: std.json.Value = .Bool { value: true }, payload: Option<std.json.Value> = .None }
+
+priv struct TestBody { data: Vec<u8>, read: u64 = 0 }
+
+priv struct TestServer {
+    issuer: http.BodyMintCap,
+    last: u32 = 0,
+    open: Map<u32, TestBody> = Map.new(),
+    status: u16 = 200,
+    flags: Vec<TestFlag> = [],
+    events: Vec<TestEvent> = [],
+    flag_requests: u64 = 0,
+    lost: Vec<LostEvent> = [],
+    warnings: Vec<str> = [],
+}
+
+/// The PostHog in memory behind `Test`.
+pub layer TestControl.Memory: http.Client, Reporter, TestControl {
+    let server: std.sync.Shared<std.sync.Mutex<TestServer>> = std.sync.Shared.new_mutex<TestServer>(TestServer { issuer: http.next_client_issuer() })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, handle) = std.sync.Shared.with_mutex(server, { mut s =>
+            let (status, body) = test_answer(mut s, req)
+            s.last += 1
+            s.open.insert(s.last, TestBody { data: move body })
+            (status, http.BodyHandle.mint(s.issuer, s.last, 0))
+        })
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = std.sync.Shared.with_mutex(server, { mut s => test_chunk(mut s, handle, max_bytes) })
+        chunk ?? fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let issuer = std.sync.Shared.with_mutex(server, { mut s => s.issuer })
+        let .Some((slot, _)) = http.BodyHandle.unpack(issuer, move handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "unknown body handle")
+        }
+        std.sync.Shared.with_mutex(server, { mut s => let _ = s.open.remove(slot) })
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let (status, body) = std.sync.Shared.with_mutex(server, { mut s => test_answer(mut s, req) })
+            out.push(.Ok(http.ClientResponse { status, headers: http.ClientHeaders.new(), body, method: req.method, url: req.url.clone() }))
+        }
+        out
+    }
+
+    fn lost(loss: Loss) {
+        std.sync.Shared.with_mutex(server, { mut s => for e in loss.events { s.lost.push(e.clone()) } })
+    }
+    fn warn(message: str) { std.sync.Shared.with_mutex(server, { mut s => s.warnings.push(message.clone()) }) }
+
+    fn put_flag(key: str, move value: std.json.Value) {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            let at = test_flag(mut s, key)
+            s.flags[at].value = move value
+        })
+    }
+    fn put_flag_payload(key: str, move payload: std.json.Value) {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            let at = test_flag(mut s, key)
+            s.flags[at].payload = .Some(move payload)
+        })
+    }
+    fn answer_with(status: u16) { std.sync.Shared.with_mutex(server, { mut s => s.status = status }) }
+    fn received() -> Vec<TestEvent> { std.sync.Shared.with_mutex(server, { mut s => s.events.clone() }) }
+    fn flag_request_count() -> u64 { std.sync.Shared.with_mutex(server, { mut s => s.flag_requests }) }
+    fn reported_lost() -> Vec<LostEvent> { std.sync.Shared.with_mutex(server, { mut s => s.lost.clone() }) }
+    fn reported_warnings() -> Vec<str> { std.sync.Shared.with_mutex(server, { mut s => s.warnings.clone() }) }
+}
+
+/// The index of the flag `key`, which is added when it is new.
+priv fn test_flag(mut s: TestServer, key: str) -> u64 {
+    for i in 0..s.flags.len() {
+        if s.flags[i].key == key { return i }
+    }
+    s.flags.push(TestFlag { key: key.clone() })
+    s.flags.len() - 1
+}
+
+priv fn test_chunk(mut s: TestServer, handle: http.BodyHandle, max_bytes: u64) -> Option<http.ClientBodyChunk> {
+    let .Some((slot, _)) = http.BodyHandle.parts(s.issuer, handle) else { return .None }
+    let .Some(found) = s.open.remove(slot) else { return .None }
+    let from = found.read
+    let to = std.num.min(from + max_bytes, found.data.len())
+    let chunk = http.ClientBodyChunk { data: found.data.slice(from, to), done: to == found.data.len() }
+    found.read = to
+    s.open.insert(slot, move found)
+    .Some(chunk)
+}
+
+/// Answers a request of the SDK as PostHog does, and keeps the events of a capture request.
+priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>) {
+    let flags = req.url.ends_with(FLAGS_PATH)
+    if flags { s.flag_requests += 1 }
+    if s.status < 200 || s.status > 299 { return (s.status, []) }
+    if flags { return (s.status, test_flags_body(s.flags)) }
+    if !req.url.ends_with(CAPTURE_PATH) { return (404, []) }
+    let sent: Vec<u8> = match req.body {
+        .Empty => [],
+        .Bytes { data } => data.clone(),
+        .Text { data } | .Json { data } => std.bytes.of_str(data),
+    }
+    let zipped = (req.headers.get("Content-Encoding") ?? "") == "gzip"
+    let plain = if zipped { std.compress.gzip.decompress(sent, std.compress.gzip.DEFAULT_MAX_OUT) ?? return (400, []) } else { move sent }
+    let doc = std.json.Doc.parse_bytes(plain) ?? return (400, [])
+    let .Some(batch) = doc.root().get("batch") else { return (400, []) }
+    for i in 0..batch.len() {
+        let .Some(e) = batch.at(i) else { continue }
+        s.events.push(TestEvent {
+            name: text_or(e, "event", ""),
+            distinct_id: text_or(e, "distinct_id", ""),
+            uuid: text_or(e, "uuid", ""),
+            timestamp: text_or(e, "timestamp", ""),
+            properties: if e.get("properties") is .Some(found) { found.to_value() } else { .Null },
+            options: if e.get("options") is .Some(found) { found.to_value() } else { .Null },
+        })
+    }
+    (s.status, std.bytes.of_str("{\"results\":{}}"))
+}
+
+priv fn test_flags_body(flags: Vec<TestFlag>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"flags\":{")
+    for i in 0..flags.len() {
+        if i > 0 { out.push_byte(',') }
+        push_key(mut out, flags[i].key)
+        out.push_byte('{')
+        push_text_field(mut out, "key", flags[i].key)
+        out.push_str(",\"value\":")
+        push_value(mut out, flags[i].value)
+        if flags[i].payload is .Some(payload) {
+            // PostHog sends a payload as JSON inside a string.
+            let text = std.bytes.Bytes.new()
+            push_value(mut text, payload)
+            out.push_str(",\"metadata\":{\"payload\":")
+            push_text(mut out, std.text.from_utf8_lossy(text))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    out.into_vec()
+}

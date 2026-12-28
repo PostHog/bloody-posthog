@@ -46,9 +46,10 @@ pub fn Event.exception<T: std.Show>(error: T) -> Event needs { StackTrace } {
     exception_event(std.text.show(error), outer_frames(one, other))
 }
 
-/// Captures an error that the program caught. Without a `distinct_id`, the event has no person.
+/// Captures an error that the program caught, with the stack of this call. Without a
+/// `distinct_id`, the event has no person.
 @inline(never)
-pub fn Client.capture_exception<T: std.Show>(c: Client, error: T, distinct_id: str = "") -> Option<str> needs { Services } {
+pub fn Client.capture_exception<T: std.Show>(c: Client, error: T, distinct_id: str = "") -> Captured needs { Services } {
     let one = StackTrace.addresses()
     let other = StackTrace.addresses()
     c.capture(exception_event(std.text.show(error), outer_frames(one, other)).with_distinct_id(distinct_id))

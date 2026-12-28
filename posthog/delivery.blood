@@ -35,22 +35,22 @@ priv enum Delivery {
     Cancelled { events: Vec<Queued> },
     /// The requests of the batch kept failing, so those of the next would too. `kept` are its
     /// events that were not lost. `reason` is what a shutdown reports for the events it leaves.
-    Outage { reason: str, cooldown_ms: u64, kept: Vec<Queued> },
+    Outage { reason: LossReason, cooldown_ms: u64, kept: Vec<Queued> },
 }
 
 priv enum Reply {
     Response { response: http.ClientResponse },
-    Unreachable { reason: str, retryable: bool },
+    Unreachable { reason: LossReason, retryable: bool },
     Cancelled,
 }
 
 priv struct Verdict { result: str, details: str, duplicates_dropped: u64 }
 
-priv fn lost_event(e: Queued, reason: str) -> LostEvent {
+priv fn lost_event(e: Queued, reason: LossReason) -> LostEvent {
     LostEvent { uuid: e.uuid.clone(), event: e.name.clone(), reason: reason.clone() }
 }
 
-priv fn whole_batch(kind: LossKind, status: Option<u16>, events: Vec<Queued>, reason: str) -> Loss {
+priv fn whole_batch(kind: LossKind, status: Option<u16>, events: Vec<Queued>, reason: LossReason) -> Loss {
     Loss { kind, status, events: [lost_event(e, reason) for e in events] }
 }
 
@@ -91,17 +91,17 @@ priv fn is_retryable_status(status: u16) -> bool {
 priv fn request_failure(kind: http.RequestError) -> Reply {
     match kind {
         .Cancelled => .Cancelled,
-        .Connect { .. } => .Unreachable { reason: "connection_failed", retryable: true },
-        .Dns { .. } => .Unreachable { reason: "dns_failed", retryable: true },
-        .Tls { .. } => .Unreachable { reason: "tls_failed", retryable: true },
-        .Timeout { .. } => .Unreachable { reason: "timeout", retryable: true },
-        .Transport { .. } | .BodyRead { .. } => .Unreachable { reason: "network_error", retryable: true },
-        .InvalidUrl { .. } => .Unreachable { reason: "invalid_host", retryable: false },
-        .InvalidHeader { .. } => .Unreachable { reason: "invalid_project_token", retryable: false },
-        .Insecure => .Unreachable { reason: "http_not_allowed", retryable: false },
-        .PrivateAddress { .. } => .Unreachable { reason: "private_address_not_allowed", retryable: false },
+        .Connect { .. } => .Unreachable { reason: .ConnectionFailed, retryable: true },
+        .Dns { .. } => .Unreachable { reason: .DnsFailed, retryable: true },
+        .Tls { .. } => .Unreachable { reason: .TlsFailed, retryable: true },
+        .Timeout { .. } => .Unreachable { reason: .Timeout, retryable: true },
+        .Transport { .. } | .BodyRead { .. } => .Unreachable { reason: .NetworkError, retryable: true },
+        .InvalidUrl { .. } => .Unreachable { reason: .InvalidHost, retryable: false },
+        .InvalidHeader { .. } => .Unreachable { reason: .InvalidProjectToken, retryable: false },
+        .Insecure => .Unreachable { reason: .HttpNotAllowed, retryable: false },
+        .PrivateAddress { .. } => .Unreachable { reason: .PrivateAddressNotAllowed, retryable: false },
         .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
-            .Unreachable { reason: "bad_redirect", retryable: false },
+            .Unreachable { reason: .BadRedirect, retryable: false },
     }
 }
 
@@ -109,7 +109,7 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
     note_progress(c)
     let left = left_ms(deadline)
     // The HTTP client takes a timeout of 0 for none.
-    if left == 0 { return .Unreachable { reason: "timeout", retryable: true } }
+    if left == 0 { return .Unreachable { reason: .Timeout, retryable: true } }
     let configured = c.config.request_capture_timeout_ms
     let timeout = if configured == 0 && deadline.timeout_ms != std.u64.MAX { left } else { std.num.min(configured, left) }
     let sdk = "$LIB_NAME/$LIB_VERSION"
@@ -128,9 +128,9 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
         .Response { response: call_out(c) { http.Client.execute(request)? } }
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Unreachable { reason: "invalid_project_token", retryable: false },
+            | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Unreachable { reason: .InvalidProjectToken, retryable: false },
         http.ClientError.Request { kind, .. } => request_failure(kind),
-        http.ClientError.Response { .. } => .Unreachable { reason: "unreadable_response", retryable: false },
+        http.ClientError.Response { .. } => .Unreachable { reason: .UnreadableResponse, retryable: false },
     }
 }
 
@@ -151,10 +151,10 @@ priv fn send(c: Client, body: [u8], request_id: str, attempt: u64, deadline: Dea
         let reply = send_once(c, url, body, request_id, attempt, deadline)
         let next: Option<str> = if reply is .Response { response } { redirect_target(url, response) } else { .None }
         let .Some(target) = next else { return reply }
-        if hop == MAX_REDIRECTS { return .Unreachable { reason: "too_many_redirects", retryable: false } }
+        if hop == MAX_REDIRECTS { return .Unreachable { reason: .TooManyRedirects, retryable: false } }
         url = target
     }
-    .Unreachable { reason: "too_many_redirects", retryable: false }
+    .Unreachable { reason: .TooManyRedirects, retryable: false }
 }
 
 priv fn text_or(node: std.json.DocNode, key: str, fallback: str) -> str {
@@ -185,7 +185,7 @@ priv fn apply_verdicts(
     move events: Vec<Queued>,
     verdicts: Map<str, Verdict>,
     mut dropped: Vec<LostEvent>,
-    mut retry_reasons: Vec<str>,
+    mut retry_reasons: Vec<LossReason>,
 ) -> Vec<Queued> {
     let retry: Vec<Queued> = []
     let seen: Map<str, u64> = Map.new<str, u64>()
@@ -195,11 +195,11 @@ priv fn apply_verdicts(
         seen.insert(e.uuid.clone(), copy + 1)
         let .Some(verdict) = verdicts.get_view(e.uuid) else { continue }
         if copy > 0 && copy <= verdict.duplicates_dropped {
-            dropped.push(lost_event(e, "duplicate_event_uuid"))
+            dropped.push(lost_event(e, .DuplicateEventUuid))
         } else if verdict.result == "drop" {
-            dropped.push(lost_event(e, if verdict.details.is_empty() { "dropped" } else { verdict.details.clone() }))
+            dropped.push(lost_event(e, .Server { details: if verdict.details.is_empty() { "dropped" } else { verdict.details.clone() } }))
         } else if verdict.result == "retry" {
-            retry_reasons.push(if verdict.details.is_empty() { "retry" } else { verdict.details.clone() })
+            retry_reasons.push(.Server { details: if verdict.details.is_empty() { "retry" } else { verdict.details.clone() } })
             retry.push(move e)
         }
     }
@@ -238,12 +238,13 @@ priv fn pause(c: Client, ms: u64) -> bool needs { std.sys.Clock } {
 
 /// Sends one batch until every event has a final outcome or `deadline` passes. Losses are added
 /// to `losses`, not reported, because the caller still holds the send permit.
-priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>) -> Delivery needs { Services } {
+priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64, mut said: Vec<str>) -> Delivery needs { Services } {
     let pending = move batch
     let created_at = wire_time(std.sys.Clock.wall())
     let request_id = new_uuid()
     let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
-    let reasons: Vec<str> = []
+    let reasons: Vec<LossReason> = []
+    let url = "${c.host}$CAPTURE_PATH"
     loop (attempt: u64 = 1) {
         let plain = envelope(pending, created_at)
         let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
@@ -253,6 +254,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
         match send(c, body, request_id, attempt, deadline) {
             .Cancelled => return .Cancelled { events: pending },
             .Unreachable { reason, retryable } => {
+                if c.debug { said.push("POST $url: no answer (${reason.code()}) for ${pending.len()} event(s), attempt $attempt") }
                 if !retryable {
                     losses.push(whole_batch(.Failed, .None, pending, reason))
                     return .Done
@@ -262,17 +264,20 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             .Response { response } => {
                 status = .Some(response.status)
                 retry_after = response.retry_after_secs()
+                if c.debug { said.push("POST $url: ${response.status} for ${pending.len()} event(s), attempt $attempt") }
                 if response.status >= 200 && response.status < 300 {
                     answered = true
+                    let asked = pending.len()
                     let .Some(verdicts) = read_verdicts(response.body) else {
-                        losses.push(whole_batch(.Failed, status, pending, "unreadable_response"))
+                        losses.push(whole_batch(.Failed, status, pending, .UnreadableResponse))
                         return .Done
                     }
                     let dropped: Vec<LostEvent> = []
                     pending = apply_verdicts(move pending, verdicts, mut dropped, mut reasons)
+                    sent = sent + asked - dropped.len() - pending.len()
                     if !dropped.is_empty() { losses.push(Loss { kind: .Dropped, status, events: move dropped }) }
                 } else {
-                    let reason = "http_${response.status}"
+                    let reason = LossReason.Http { status: response.status }
                     if !is_retryable_status(response.status) {
                         losses.push(whole_batch(.Failed, status, pending, reason))
                         return .Done
@@ -290,10 +295,10 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
         let late = left_ms(deadline) <= wait
         if late && deadline.keeps {
             return if answered { .Cancelled { events: pending } }
-                else { .Outage { reason: "shutdown_timeout", cooldown_ms: cooldown_ms(retry_after), kept: pending } }
+                else { .Outage { reason: .ShutdownTimeout, cooldown_ms: cooldown_ms(retry_after), kept: pending } }
         }
         if last || late {
-            if late { reasons = ["shutdown_timeout" for _ in pending] }
+            if late { reasons = [LossReason.ShutdownTimeout for _ in pending] }
             losses.push(Loss {
                 kind: .Exhausted,
                 status,
@@ -301,7 +306,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             })
             if answered { return .Done }
             return .Outage {
-                reason: if late { "shutdown_timeout" } else { "shutdown_outage" },
+                reason: if late { LossReason.ShutdownTimeout } else { LossReason.ShutdownOutage },
                 cooldown_ms: cooldown_ms(retry_after),
                 kept: [],
             }

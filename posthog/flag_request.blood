@@ -4,21 +4,74 @@ pub const FLAGS_PATH: str = "/flags/?v=4"
 
 priv const FLAGS_BACKOFF_BASE_MS: u64 = 300
 
+/// Why `Client.evaluate_flags` has no flags, or not all of them. Every flag it has no value for
+/// reads as missing.
+@derive(Copy, Eq, Show)
+pub enum FlagsError {
+    /// The client sends nothing: `Config.disabled` is set, or it has no usable project token.
+    Disabled,
+    /// The distinct id of the `FlagContext` is blank.
+    MissingDistinctId,
+    /// No answer within `Config.request_flags_timeout_ms`.
+    Timeout,
+    /// PostHog could not be reached.
+    ConnectionError,
+    /// PostHog answered with this status.
+    Api { status: u16 },
+    /// The answer was not the JSON that PostHog sends.
+    UnreadableResponse,
+    /// The project used up its feature flag requests.
+    QuotaLimited,
+    /// PostHog could not evaluate every flag. The others have their values.
+    ErrorsWhileComputing,
+}
+
+/// The error as `$feature_flag_error` names it on a `$feature_flag_called` event.
+pub fn FlagsError.code(e: FlagsError) -> str {
+    match e {
+        .Disabled => "disabled",
+        .MissingDistinctId => "missing_distinct_id",
+        .Timeout => "timeout",
+        .ConnectionError => "connection_error",
+        .Api { status } => "api_error_$status",
+        .UnreadableResponse => "unknown_error",
+        .QuotaLimited => "quota_limited",
+        .ErrorsWhileComputing => "errors_while_computing_flags",
+    }
+}
+
+/// What to change, for the errors that have one fix.
+pub fn FlagsError.hint(e: FlagsError) -> Option<str> {
+    match e {
+        .Disabled => .Some("pass the project's `phc_...` token, and leave `disabled` off"),
+        .MissingDistinctId => .Some("pass the id of the person to `FlagContext.new`"),
+        .Timeout => .Some("raise `request_flags_timeout_ms`, or check `host` and the network"),
+        .ConnectionError => .Some("check `host`, which must start with https://, and the network"),
+        .Api { status } => match status {
+            401 | 403 => .Some("the project token is wrong, or belongs to the other region: check `host`"),
+            404 => .Some("`host` is not a PostHog address, such as https://us.i.posthog.com"),
+            _ => .None,
+        },
+        .UnreadableResponse => .Some("`host` does not answer like PostHog: check it, and any proxy in between"),
+        .QuotaLimited => .Some("the project is over its feature flag quota: see its billing page"),
+        .ErrorsWhileComputing => .None,
+    }
+}
+
 priv enum FlagsReply {
     Ok { response: FlagsResponse },
-    /// `error` is the name `$feature_flag_error` reports.
-    Failed { error: str, retryable: bool },
+    Failed { error: FlagsError, retryable: bool },
 }
 
 priv fn flags_request_failure(kind: http.RequestError) -> FlagsReply {
     match kind {
         // A server that actively refuses is not a passing problem.
-        .Connect { detail } => .Failed { error: "connection_error", retryable: !detail.contains("refused") },
-        .Dns { .. } | .Tls { .. } | .Transport { .. } | .BodyRead { .. } => .Failed { error: "connection_error", retryable: true },
-        .Timeout { .. } => .Failed { error: "timeout", retryable: true },
+        .Connect { detail } => .Failed { error: .ConnectionError, retryable: !detail.contains("refused") },
+        .Dns { .. } | .Tls { .. } | .Transport { .. } | .BodyRead { .. } => .Failed { error: .ConnectionError, retryable: true },
+        .Timeout { .. } => .Failed { error: .Timeout, retryable: true },
         .Cancelled | .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. }
             | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } =>
-            .Failed { error: "connection_error", retryable: false },
+            .Failed { error: .ConnectionError, retryable: false },
     }
 }
 
@@ -32,18 +85,18 @@ priv fn send_flags_once(c: Client, body: [u8], wanted: Option<Vec<str>>) -> Flag
             .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
         let response = call_out(c) { http.Client.execute(request)? }
         if response.status < 200 || response.status > 299 {
-            return .Failed { error: "api_error_${response.status}", retryable: response.status == 502 || response.status == 504 }
+            return .Failed { error: .Api { status: response.status }, retryable: response.status == 502 || response.status == 504 }
         }
         match read_flags(response.body, wanted) {
             .Some(flags) => .Ok { response: flags },
-            .None => .Failed { error: "unknown_error", retryable: false },
+            .None => .Failed { error: .UnreadableResponse, retryable: false },
         }
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
             | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
-            .Failed { error: "unknown_error", retryable: false },
+            .Failed { error: .UnreadableResponse, retryable: false },
         http.ClientError.Request { kind, .. } => flags_request_failure(kind),
-        http.ClientError.Response { .. } => .Failed { error: "unknown_error", retryable: false },
+        http.ClientError.Response { .. } => .Failed { error: .UnreadableResponse, retryable: false },
     }
 }
 
@@ -51,13 +104,19 @@ priv fn send_flags_once(c: Client, body: [u8], wanted: Option<Vec<str>>) -> Flag
 /// gives a response without flags.
 priv fn request_flags(c: Client, body: [u8], wanted: Option<Vec<str>>) -> FlagsResponse needs { Services } {
     let retries = std.num.min(c.config.request_flags_max_retries, MAX_RETRIES_LIMIT)
+    let url = "${c.host}$FLAGS_PATH"
     loop (attempt: u64 = 0) {
         match send_flags_once(c, body, wanted) {
-            .Ok { response } => return response,
+            .Ok { response } => {
+                report_debug(c, "POST $url: 200 with ${response.records.len()} flag(s), attempt ${attempt + 1}")
+                return response
+            },
             .Failed { error, retryable } => {
+                report_debug(c, "POST $url: failed (${error.code()}), attempt ${attempt + 1}")
                 if !retryable || attempt == retries {
-                    report_warning(c, "the feature flags request failed ($error); its flags read as missing")
-                    return FlagsResponse { errors: [error.clone()] }
+                    let hint = if error.hint() is .Some(text) { ": $text" } else { "" }
+                    report_warning(c, "the feature flags request failed (${error.code()}); its flags read as missing$hint")
+                    return FlagsResponse { errors: [error.code()], failure: .Some(error) }
                 }
             },
         }

@@ -14,13 +14,13 @@ priv const POLL_NS: u64 = 100_000_000
 /// Reads after the program ended, for what is left in the pipe.
 priv const MAX_LAST_READS: u64 = 100
 
-/// What `supervise` needs besides `Services`. `Live` provides it.
+/// What `supervise` needs besides `Services`. `posthog.native.Live` provides it.
 pub bundle SupervisorServices = { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, Environment }
 
-/// Changes this process's environment variables.
-@target(os: "macos", os: "linux")
-pub shareable extern service Environment {
-    fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
+/// Changes this process's environment variables, which takes a call into the operating system.
+/// The `posthog.native` package has the layer.
+pub shareable service Environment {
+    fn unset(name: str);
 }
 
 /// Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash
@@ -28,8 +28,8 @@ pub shareable extern service Environment {
 /// inside. Call it first in `main`, and return its status:
 ///
 ///     pub fn main() -> u8 {
-///         provide { posthog.Live } {
-///             posthog.supervise(token) { run() }
+///         provide { posthog.native.Live } {
+///             posthog.supervise() { run() }
 ///         }
 ///     }
 ///
@@ -37,7 +37,7 @@ pub shareable extern service Environment {
 /// and 128 plus the signal for a crash. `body` creates a client of its own. Where the program
 /// cannot be supervised, `body` runs in this process.
 @inline
-pub fn supervise(project_token: str, move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
+pub fn supervise(project_token: str = "", move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
     needs { Services, SupervisorServices } fails E {
     if run_supervised(project_token, move config) is .Some(status) { return status }
     body()?
@@ -52,7 +52,7 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
         return .None
     }
     let wrapped = std.sys.Env.var(WRAPPED).is_some()
-    let _ = Environment.unset(std.bytes.of_str("$WRAPPED\0"))
+    Environment.unset(WRAPPED)
     let child = start_copy() ?? return .None
     // Tells the wrapper to leave the report to this process.
     if wrapped { std.sys.Stdio.eprintln("$HELLO${address_text(std.sys.Process.pid().to_u64())}") }
@@ -67,7 +67,7 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
 ///
 /// Leaves the report to a program that calls `supervise` itself. On Windows it runs the program
 /// and reports nothing.
-pub fn supervise_program(command: Vec<str>, project_token: str, move config: Config = Config {}) -> u8
+pub fn supervise_program(command: Vec<str>, project_token: str = "", move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let program = std.sys.argv_command(command)
     // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.
@@ -100,7 +100,7 @@ priv fn exit_status(exit: std.sys.Exit) -> u8 {
 
 /// Tells the supervisor where this copy is loaded, which its stack addresses depend on.
 priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
-    let _ = Environment.unset(std.bytes.of_str("$SUPERVISED\0"))
+    Environment.unset(SUPERVISED)
     let address = if StackTrace.image() is .Some(i) { i.load_address } else { 0 }
     std.sys.Stdio.eprintln("$HELLO${address_text(address)}")
 }
@@ -171,7 +171,7 @@ priv fn report_exit(project_token: str, move config: Config, exit: std.sys.Exit,
         kind, value, level: .Fatal, mechanism, source: .Some(source), handled: false,
         frames: own_frames(frames, image), image,
     }))
-    client.shutdown()
+    let _ = client.shutdown()
 }
 
 /// The copy runs the same binary at another address, which its greeting gave.
