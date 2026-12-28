@@ -5,7 +5,7 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.7.0` and Blood `0.0.25`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.8.0` and Blood `0.0.25`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
@@ -48,7 +48,7 @@ In `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep {
         name: "posthog"
-        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "posthog" }
+        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.8.0", path: "posthog" }
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
 ]
@@ -210,7 +210,7 @@ test "a person with the flag gets the new checkout" {
 2. Run the program once with a real token and `POSTHOG_DEBUG=1`. Stderr then has a line for every request:
 
    ```
-   posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/0.7.0
+   posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/X.Y.Z
    posthog: debug: queued "Signed Up" as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
    posthog: debug: POST https://us.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1
    posthog: debug: automatic flush: 1 event(s) sent, 0 lost, 0 still queued
