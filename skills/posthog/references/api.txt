@@ -139,7 +139,7 @@ web/host.blood:
   pub bundle Live  // What a browser `main` or export provides instead of `posthog.Live`.
   pub layer Random: std.sys.Random needs { Browser }  // Random bytes from the JavaScript host.
 
-The fields, variants and operations of the types above that have any in public:
+The public fields, variants and operations of the types above:
 
 /// Sees each event before it is queued, with the defaults and the SDK's own values filled in.
 /// Return the event, changed or not, or `None` to drop it. Nothing is added afterwards.
@@ -174,6 +174,11 @@ pub enum Captured {
     /// The event cannot be sent as it is, which `Reporter.lost` got too, or the queue is full,
     /// which `Reporter.warn` gets once for as long as it lasts.
     Refused { reason: LossReason },
+}
+
+/// Queues events and sends them in batches. Share it by reference between tasks. The compiler
+/// refuses a program that forgets `shutdown`.
+pub struct Client {
 }
 
 /// How the body of a capture request is compressed.
@@ -220,16 +225,45 @@ pub struct Config {
     pub runtime: Option<Runtime> = .None,
 }
 
+/// Properties and options for every event of a client. They fill only what an event leaves
+/// unset, and a `null` property counts as set.
+///
+///     posthog.Defaults.new().with("region", "eu").with_option("process_person_profile", false)
+pub struct Defaults {
+}
+
 /// Changes this process's environment variables, which takes a call into the operating system.
 /// The `posthog.native` package has the layer.
 pub shareable service Environment {
     fn unset(name: str);
 }
 
+/// One analytics event. Properties take any `std.Json` value: text, numbers, booleans, lists,
+/// derived structs or a `std.json.Value`.
+///
+///     posthog.Event.new("user-1", "Signed Up").with("plan", "pro").with("seats", 3u64)
+pub struct Event {
+}
+
 /// How serious PostHog shows an exception to be. A captured error is an `Error`, and a crash that
 /// `supervise` reports is `Fatal`.
 @derive(Copy, Eq, Show)
 pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
+
+/// The feature flags of one `FlagContext`, as they were when `Client.evaluate_flags` returned.
+/// Reading one never sends a flags request.
+///
+/// `is_enabled` and `get_flag` report the read as a `$feature_flag_called` event, once per
+/// person, flag and value, and as an `$experiment_exposure` when an experiment assigned the
+/// value. Pass the evaluations to `Event.with_flags` to put the same values on your own events.
+pub struct FeatureFlagEvaluations {
+}
+
+/// Who and what to evaluate feature flags for.
+///
+///     posthog.FlagContext.new("user-1").with_person_property("plan", "pro").with_group("company", "acme")
+pub struct FlagContext {
+}
 
 /// How one read of a flag behaves: `flags.is_enabled("x", send_feature_flag_events: false)`.
 @derive(Copy)

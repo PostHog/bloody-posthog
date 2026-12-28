@@ -97,7 +97,7 @@ BEGIN {
   package = list(load(ARGV[1]), "deps")
   if (mode == "members") {
     count = split(list(load(ARGV[1]), "members"), names, ",")
-    for (i = 1; i <= count; i++) { gsub(/[ \t"]/, "", names[i]); if (names[i] != "") print names[i] }
+    for (i = 1; i <= count; i++) { gsub(/^[ \t]*"|"[ \t]*$/, "", names[i]); if (names[i] != "") print names[i] }
     exit
   }
   if (mode == "has_http") { exit block(package, "Dep", "name: \"http\"") == "" }
@@ -122,9 +122,12 @@ if [ -n "$workspace" ]; then
   members=$(awk -v mode=members "$program" "$workspace/workspace.blood")
   while IFS= read -r member; do
     # A member may be a pattern, such as pkg/*, which is expanded inside the workspace alone.
+    # Without IFS a path with a space stays one word, and `*` still expands.
+    IFS=
     for manifest in "$workspace"/$member/package.blood; do
       if [ -f "$manifest" ] && awk -v mode=has_http "$program" "$manifest"; then member_has_http=1; fi
     done
+    unset IFS
   done <<MEMBERS
 $members
 MEMBERS

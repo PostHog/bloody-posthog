@@ -18,14 +18,15 @@ trap 'rm -f "$new"' EXIT
          skip || / impl / || !/^  pub / { next }
          file != "" { print file; file = "" } { print }'
   echo
-  echo "The fields, variants and operations of the types above that have any in public:"
+  echo "The public fields, variants and operations of the types above:"
   for dir in posthog native web; do
     case $dir in posthog) namespace=posthog ;; *) namespace=posthog.$dir ;; esac
     # Only what the block above lists, so that nothing private is shown.
     for name in $(blood map --sig $dir/*.blood | awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; next }
         !skip && /^  pub (shareable )?(extern )?(struct|enum|service) / { for (i = 2; i <= NF; i++) if ($i ~ /^(struct|enum|service)$/) print $(i + 1) }' | LC_ALL=C sort); do
-      body=$(blood show "$namespace.$name" | sed -e 's/^ *[0-9]* | //' -e '/^namespace /d')
-      case $body in *"    priv "*) continue ;; esac
+      # Without the private fields and their documentation.
+      body=$(blood show "$namespace.$name" | sed -e 's/^ *[0-9]* | //' -e '/^namespace /d' |
+        awk '/^    \/\/\// { held = held $0 "\n"; next } /^    priv / { held = ""; next } { printf "%s%s\n", held, $0; held = "" }')
       printf '\n%s\n' "$body"
     done
   done
