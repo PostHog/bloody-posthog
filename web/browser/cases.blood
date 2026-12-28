@@ -75,7 +75,7 @@ fn redirects(base: str) -> bool needs { posthog.Services, std.sys.Env } {
     for path in ["moved", "away"] {
         let client = posthog.Client.new("phc_test", host: "$base/$path", request_capture_max_retries: 0)
         let _ = client.capture(posthog.Event.new("user-1", "Redirected"))
-        client.shutdown()
+        let _ = client.shutdown()
     }
     true
 }
@@ -84,8 +84,8 @@ fn redirects(base: str) -> bool needs { posthog.Services, std.sys.Env } {
 fn retry(base: str) -> bool needs { posthog.Services, std.sys.Env } {
     let client = posthog.Client.new("phc_test", host: "$base/flaky")
     defer client.shutdown()
-    let accepted = client.capture(posthog.Event.new("user-1", "Retried").with("name", "José 🎄")).is_some()
-    client.flush()
+    let accepted = client.capture(posthog.Event.new("user-1", "Retried").with("name", "José 🎄")).is_queued()
+    let _ = client.flush()
     accepted && client.pending() == 0
 }
 
@@ -114,7 +114,7 @@ fn outage(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Ta
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "One")) }
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Two")) }
     let left = client.pending()
-    client.shutdown()
+    let _ = client.shutdown()
     left == 2 && timer.elapsed_ms() < 1_500
 }
 

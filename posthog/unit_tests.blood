@@ -63,10 +63,10 @@ test "an event reads back what was set" {
 
 test "a loss is summarized without event content" {
     let lost: Vec<LostEvent> = [
-        LostEvent { uuid: U0, event: "Secret", reason: "http_401" }, LostEvent { uuid: U1, event: "Secret", reason: "http_401" },
+        LostEvent { uuid: U0, event: "Secret", reason: .Http { status: 401 } }, LostEvent { uuid: U1, event: "Secret", reason: .Http { status: 401 } },
     ]
     assert Loss { kind: .Failed, status: .Some(401), events: lost.clone() }.summary()
-        == "2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events"
+        == "2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events: the project token is wrong, or belongs to the other region: check `host`"
     for kind in [LossKind.Local, LossKind.Dropped, LossKind.Exhausted] {
         assert !Loss { kind, status: .None, events: lost.clone() }.summary().contains("Secret")
     }

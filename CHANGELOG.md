@@ -2,6 +2,32 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## 0.7.0 - 2026-12-28
+
+This version changes what `capture`, `flush` and `shutdown` return, and moves stack traces and crash reports to a package of their own. See "To upgrade" below.
+
+- Added: `posthog.run(client) { client => .. }` flushes in the background while its block runs and shuts the client down when it ends.
+- Added: `Client.from_env`, `Config.from_env` and `project_token_from_env` read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`.
+- Added: `debug: true`, or `POSTHOG_DEBUG=1` in the environment, writes every request and its answer to stderr. `Reporter` has a `debug` operation for it, which a layer of your own can leave out.
+- Added: `posthog.Test`, which a test provides instead of `posthog.Live`. It answers the SDK's requests in memory, gives flags the values of `Test.set_flag`, and returns the events that arrived from `Test.events`.
+- Added: `flags.error()` says why an evaluation has no flags, as a `FlagsError`.
+- Added: `runtime: .Some(.Client)` in the config, for what `POSTHOG_RUNTIME=client` does.
+- Added: `skills/posthog/scripts/check-install.sh` prints the lines that a `package.blood` is missing.
+- Changed: `capture` and `capture_exception` return a `Captured` instead of an `Option<str>`: `.Queued { uuid }`, `.Disabled`, `.Dropped` or `.Refused { reason }`.
+- Changed: `flush` and `shutdown` return a `FlushReport` with the events that were sent, lost and left queued.
+- Changed: `LostEvent.reason` is a `LossReason` instead of text. `reason.code()` is the text it was, and `reason.hint()` says what to change.
+- Changed: the lines on stderr end with what to change, when the reason has one fix.
+- Changed: the `posthog` package no longer needs `allow_ffi`. Stack traces and `supervise` moved to the `posthog.native` package, which does. `posthog.Live` reports errors with their type and message.
+- Removed: `StackTrace.Live`, `Dyld` and `Glibc` from the `posthog` package. They are `posthog.native.StackTrace`, `posthog.native.Dyld` and `posthog.native.Glibc`.
+
+To upgrade:
+
+- Remove `allow_ffi: true` from the `posthog` dependency.
+- For stack traces or `supervise`, add the `posthog.native` dependency from the README and provide `posthog.native.Live` instead of `posthog.Live`. Without it, a program that calls `supervise` no longer compiles.
+- Replace `client.capture(..).is_some()` with `.is_queued()`, and other uses of the result with `.uuid()`.
+- Where `client.flush()` or `client.shutdown()` is the last line of a block, write `let _ = client.flush()`.
+- In a `Reporter` layer, replace `e.reason` with `e.reason.code()`, or `match` on it.
+
 ## 0.6.3 - 2026-12-28
 
 - Fixed: a flush gives up on a send that is stuck because its HTTP client waits for that same flush in another task. The events stay queued.

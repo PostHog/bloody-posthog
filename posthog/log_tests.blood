@@ -31,7 +31,7 @@ test "an error record is captured with the records before it, and all reach the 
     provide { NoStackFakes, FakeStack, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         log_checkout(c)
-        c.shutdown()
+        let _ = c.shutdown()
         assert Logged.lines() == [
             "debug  cart loaded 0", "info  checkout started 2", "warn app.payments card retried 3", "error app.payments Payment 51 failed 1",
         ]
@@ -71,7 +71,7 @@ test "every exception of the client carries the steps, and other events do not" 
         let _ = c.capture(Event.exception("second").with_distinct_id("user-1"))
         let _ = c.capture(Event.exception("third").with("$$exception_steps", json("[]")))
         let _ = c.capture(named("Plain"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/$STEPS") == "absent"
         assert at(0, "batch/1/$STEPS/0/$$message") == "\"one\"" && at(0, "batch/1/$STEPS/1") == "absent"
         assert at(0, "batch/2/$STEPS/0/$$message") == "\"one\"" && at(0, "batch/2/$STEPS/1/$$message") == "\"two\""
@@ -93,7 +93,7 @@ test "fields never replace what PostHog reserves" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         log_reserved(c)
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/$STEPS/0/$$message") == "\"kept\"" && at(0, "batch/0/$STEPS/0/$$timestamp") != "1"
         assert at(0, "batch/0/$STEPS/0/$$lib") == "absent" && at(0, "batch/0/$STEPS/0/ok") == "\"yes\""
         assert at(0, "batch/0/properties/$$exception_level") == "\"error\"" && at(0, "batch/0/properties/$$lib") == "\"posthog-blood\""
@@ -109,7 +109,7 @@ test "steps stay within their budget, the newest last" {
         for i in 0..2_000u64 { log_info(c, "é$i") }
         log_info(c, std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES, 'x')))
         let _ = c.capture_exception("x")
-        c.shutdown()
+        let _ = c.shutdown()
         let doc = std.json.Doc.parse(at(0, "batch/0/$STEPS"))?
         let count = doc.root().len()
         assert count > 100 && count < 600
@@ -131,7 +131,7 @@ test "BeforeSend sees the steps and fields, and can remove them" {
     provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         log_checkout(c)
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(0) == "$$exception"
         assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/0/properties/order") == "absent"
     }
@@ -155,7 +155,7 @@ priv fn use_loudly(client: Client) needs { std.Log, Services } {
     provide { Log(client) } {
         provide { LoudReporter, LoudHttp } {
             std.Log.error("first")
-            client.flush()
+            let _ = client.flush()
             let _ = client.capture(named("A"))
             let _ = client.capture(named(""))
             let _ = client.capture(named("B").with_uuid("nope").with("$$session_id", 7u64))
@@ -180,7 +180,7 @@ test "what the SDK's own parts log is passed on and not captured" {
         // The program's own errors still count.
         log_checkout(c)
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -203,7 +203,7 @@ test "a background flush goes idle although its reporter and HTTP client log err
         log_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -222,7 +222,7 @@ priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged:
     provide { Log(client) } {
         provide { SlowHttp(sending, logged) } {
             scope {
-                let sender = fork { client.flush() }
+                let sender = fork { let _ = client.flush() }
                 let _ = sending.recv_timeout(5_000_000_000)
                 std.Log.error("elsewhere")
                 let _ = logged.send(true)
@@ -244,7 +244,7 @@ test "an error that another task logs during a send is captured" {
         assert names(0) == "A"
         assert Logged.lines() == ["error  sending 0", "error  elsewhere 0"]
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(1, "batch/0/properties/$$exception_list/0/value") == "\"elsewhere\""
     }
 }
@@ -263,7 +263,7 @@ test "tasks can log at once" {
         log_from_tasks(c)
         assert c.pending() == 20
         let _ = c.capture_exception("last")
-        c.shutdown()
+        let _ = c.shutdown()
         let steps = std.json.Doc.parse(at(0, "batch/20/$STEPS"))?
         assert steps.root().len() == 180
     }
@@ -273,7 +273,7 @@ test "a disabled client only passes records on" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("", config())
         log_checkout(c)
-        c.shutdown()
+        let _ = c.shutdown()
         assert Logged.lines().len() == 4
         assert http.ClientStubCtrl.request_count() == 0
     }
@@ -284,7 +284,7 @@ priv layer LogsTime: std.sys.Clock needs { std.sys.Clock, std.Log } {
     ..
 }
 
-priv fn capture_with_logging_clock(client: Client) -> Option<str> needs { std.Log, Services } {
+priv fn capture_with_logging_clock(client: Client) -> Captured needs { std.Log, Services } {
     provide { Log(client) } { provide { LogsTime } { client.capture(named("A")) } }
 }
 
@@ -292,8 +292,8 @@ priv fn capture_with_logging_clock(client: Client) -> Option<str> needs { std.Lo
 test "a clock may log while the client reads it" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
-        assert capture_with_logging_clock(c).is_some()
+        assert capture_with_logging_clock(c).is_queued()
         assert names(0) == "A"
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }

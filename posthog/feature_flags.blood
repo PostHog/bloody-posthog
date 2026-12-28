@@ -18,11 +18,13 @@ pub struct FeatureFlagEvaluations {
     priv request_id: Option<str>,
     priv evaluated_at: Option<std.json.Value>,
     priv errors: Vec<str>,
+    priv failure: Option<FlagsError>,
     priv minimal_events: bool,
     /// Made by `only` or `only_accessed`, so a missing key says nothing about the evaluation.
     priv filtered: bool = false,
 }
 
+/// How one read of a flag behaves: `flags.is_enabled("x", send_feature_flag_events: false)`.
 @derive(Copy)
 pub struct FlagRead {
     /// Whether this read may send `$feature_flag_called` and `$experiment_exposure`.
@@ -44,7 +46,8 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
         send_if_due(c)
         request_flags(c, flags_body(context, c.project_token, c.config.disable_geoip, c.on_server), context.flag_keys)
     } else { FlagsResponse {} }
-    let FlagsResponse { records, request_id, evaluated_at, errors, minimal_events } = move response
+    let FlagsResponse { records, request_id, evaluated_at, errors, failure, minimal_events } = move response
+    let failure: Option<FlagsError> = if !c.enabled { .Some(.Disabled) } else if anonymous { .Some(.MissingDistinctId) } else { failure }
     FeatureFlagEvaluations {
         client: c,
         distinct_id: if evaluated { context.distinct_id.clone() } else { "" },
@@ -55,9 +58,16 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
         request_id,
         evaluated_at,
         errors,
+        failure,
         minimal_events,
     }
 }
+
+/// Why flags are missing, when the evaluation did not get them all: a failed request, a quota,
+/// a disabled client. `None` after an evaluation that worked. Sends no event.
+///
+///     if flags.error() is .Some(e) { std.Log.warn("no flags: ${e.code()}", []) }
+pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError> { f.failure }
 
 priv fn copy_entries(entries: Vec<Entry>) -> Vec<Entry> {
     [Entry { key: e.key.clone(), value: e.value.clone() } for e in entries]
@@ -121,6 +131,7 @@ priv fn keep_records(client: Client, f: FeatureFlagEvaluations, kept: Vec<u64>) 
         request_id: f.request_id.clone(),
         evaluated_at: f.evaluated_at.clone(),
         errors: f.errors.clone(),
+        failure: f.failure,
         minimal_events: f.minimal_events,
         filtered: true,
     }

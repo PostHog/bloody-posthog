@@ -12,14 +12,121 @@ pub enum LossKind {
     Exhausted,
 }
 
+/// Why an event was not delivered. `code` gives the name that the SDK logs, and `hint` what to
+/// change.
+@derive(Eq, Show)
+pub enum LossReason {
+    /// The event's name is empty.
+    MissingEventName,
+    /// The distinct id is blank, or one of the two ids of an alias is.
+    MissingDistinctId,
+    /// The type or the key of a group is blank.
+    MissingGroup,
+    /// A property is not valid JSON, or is nested deeper than 120 levels.
+    UnserializableProperty,
+    /// The queue holds `Config.max_queue_size` events.
+    QueueFull,
+    /// PostHog answered with this status.
+    Http { status: u16 },
+    ConnectionFailed,
+    DnsFailed,
+    TlsFailed,
+    /// No answer within `Config.request_capture_timeout_ms`.
+    Timeout,
+    NetworkError,
+    /// `Config.host` is not a URL.
+    InvalidHost,
+    /// The project token has characters that a header cannot carry.
+    InvalidProjectToken,
+    /// `Config.host` starts with `http://`.
+    HttpNotAllowed,
+    /// `Config.host` is a private address, such as `localhost`.
+    PrivateAddressNotAllowed,
+    BadRedirect,
+    TooManyRedirects,
+    /// The answer was not the JSON that PostHog sends.
+    UnreadableResponse,
+    /// The same uuid was sent twice in one request.
+    DuplicateEventUuid,
+    /// PostHog refused the event, with its own `details` tag.
+    Server { details: str },
+    /// `Config.shutdown_timeout_ms` passed first.
+    ShutdownTimeout,
+    /// PostHog could not be reached when the client shut down.
+    ShutdownOutage,
+    /// The task that was sending got cancelled.
+    ShutdownCancelled,
+}
+
+/// The reason as the SDK logs it, such as `http_401` or PostHog's own `invalid_options`.
+pub fn LossReason.code(r: LossReason) -> str {
+    match r {
+        .MissingEventName => "missing_event_name",
+        .MissingDistinctId => "missing_distinct_id",
+        .MissingGroup => "missing_group",
+        .UnserializableProperty => "unserializable_property",
+        .QueueFull => "queue_full",
+        .Http { status } => "http_$status",
+        .ConnectionFailed => "connection_failed",
+        .DnsFailed => "dns_failed",
+        .TlsFailed => "tls_failed",
+        .Timeout => "timeout",
+        .NetworkError => "network_error",
+        .InvalidHost => "invalid_host",
+        .InvalidProjectToken => "invalid_project_token",
+        .HttpNotAllowed => "http_not_allowed",
+        .PrivateAddressNotAllowed => "private_address_not_allowed",
+        .BadRedirect => "bad_redirect",
+        .TooManyRedirects => "too_many_redirects",
+        .UnreadableResponse => "unreadable_response",
+        .DuplicateEventUuid => "duplicate_event_uuid",
+        .Server { details } => details.clone(),
+        .ShutdownTimeout => "shutdown_timeout",
+        .ShutdownOutage => "shutdown_outage",
+        .ShutdownCancelled => "shutdown_cancelled",
+    }
+}
+
+/// What to change so that the event is delivered, for the reasons that have one fix.
+pub fn LossReason.hint(r: LossReason) -> Option<str> {
+    match r {
+        .MissingEventName => .Some("give the event a name"),
+        .MissingDistinctId => .Some("pass the id of the person, which must not be blank"),
+        .MissingGroup => .Some("pass a group type and a group key, which must not be blank"),
+        .UnserializableProperty => .Some("a property is not valid JSON, or is nested deeper than 120 levels"),
+        .QueueFull => .Some("PostHog cannot be reached, or events come faster than they are sent: look for an earlier loss"),
+        .Http { status } => http_hint(status),
+        .ConnectionFailed | .DnsFailed | .TlsFailed => .Some("check `host` and the network"),
+        .InvalidHost => .Some("`host` must be a URL, such as https://eu.i.posthog.com"),
+        .InvalidProjectToken => .Some("copy the project token (`phc_...`) again from the project's settings"),
+        .HttpNotAllowed => .Some("`host` must start with https://, or provide `http.ClientFetch` with `allow_http` for local development"),
+        .PrivateAddressNotAllowed => .Some("provide `http.ClientFetch` with `allow_private_ips` for local development"),
+        .BadRedirect | .TooManyRedirects => .Some("point `host` at the address that the redirect leads to"),
+        .UnreadableResponse => .Some("`host` does not answer like PostHog: check it, and any proxy in between"),
+        .DuplicateEventUuid => .Some("give each event its own uuid, or none"),
+        _ => .None,
+    }
+}
+
+priv fn http_hint(status: u16) -> Option<str> {
+    match status {
+        401 => .Some("the project token is wrong, or belongs to the other region: check `host`"),
+        403 => .Some("PostHog refuses this project token: check it, and `host`"),
+        404 => .Some("`host` is not a PostHog ingestion address, such as https://us.i.posthog.com"),
+        413 => .Some("an event is too large"),
+        _ => .None,
+    }
+}
+
 @derive(Eq, Show)
 pub struct LostEvent {
     pub uuid: str,
+    /// The event's name.
     pub event: str,
-    /// PostHog's `details` tag for the event, or the SDK's own reason, such as `http_401`.
-    pub reason: str,
+    pub reason: LossReason,
 }
 
+/// Events that were lost together, for example the events of one request.
 pub struct Loss {
     pub kind: LossKind,
     /// The HTTP status of the last response, when there was one.
@@ -32,15 +139,24 @@ pub struct Loss {
 ///
 /// Calls arrive on the task that captured or flushed, with no SDK lock held.
 pub shareable service Reporter default Reporter.Stderr {
+    /// Events that will not be delivered.
     fn lost(loss: Loss);
+    /// Everything else that went wrong: a failed flags request, a full queue, a token that
+    /// disables the client.
     fn warn(message: str);
+    /// What the SDK did, while `Config.debug` is on: each request with its answer.
+    fn debug(message: str) {}
 }
 
+/// Writes one line to stderr for each call, starting with `posthog:`.
 pub layer Reporter.Stderr: Reporter needs { std.sys.Stdio } {
     fn lost(loss: Loss) { std.sys.Stdio.eprintln("posthog: ${loss.summary()}") }
     fn warn(message: str) { std.sys.Stdio.eprintln("posthog: $message") }
+    fn debug(message: str) { std.sys.Stdio.eprintln("posthog: debug: $message") }
 }
 
+/// One line that says how many events were lost and why, without their content, and what to
+/// change when the reason has one fix.
 pub fn Loss.summary(loss: Loss) -> str {
     let verb = match loss.kind {
         .Local => "not sent",
@@ -49,8 +165,14 @@ pub fn Loss.summary(loss: Loss) -> str {
         .Exhausted => "lost after the last attempt",
     }
     let reasons: Vec<str> = []
+    let hints: Vec<str> = []
     for e in loss.events {
-        if !reasons.contains(e.reason) { reasons.push(e.reason.clone()) }
+        let code = e.reason.code()
+        if reasons.contains(code) { continue }
+        if e.reason.hint() is .Some(hint) { hints.push(hint.clone()) }
+        reasons.push(move code)
     }
-    "${loss.events.len()} event(s) $verb (${std.text.join(reasons, ", ")}) for $CAPTURE_PATH"
+    let line = "${loss.events.len()} event(s) $verb (${std.text.join(reasons, ", ")}) for $CAPTURE_PATH"
+    if !hints.is_empty() { line.push(": ${std.text.join(hints, "; ")}") }
+    line
 }

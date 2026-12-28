@@ -38,7 +38,7 @@ test "one request answers every read" {
         assert std.json.encode(flags.get_flag_payload("on")) == r#"{"copy":"new","n":0}"#
         assert flags.get_flag_payload("off").is_none() && flags.get_flag_payload("missing").is_none()
         assert http.ClientStubCtrl.request_count() == 1
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -50,7 +50,7 @@ test "a flags request carries the token and the whole context" {
             .with_group_property("company", "tier", "team").with_group_property("team", "size", 3u64)
             .with_flag_keys(["on", "color"]).with_device_id("device-1").with_geoip_disabled(false))
         let _ = c.evaluate_flags(user())
-        c.shutdown()
+        let _ = c.shutdown()
         let requests = http.ClientStubCtrl.requests()
         assert requests[0].url == "https://us.i.posthog.com/flags/?v=4"
         assert requests[0].method == http.Method.Post
@@ -76,7 +76,7 @@ test "no request is made without a distinct id, with no keys, or when disabled" 
         assert !anonymous.is_enabled("a") && anonymous.get_flag("a").is_none() && anonymous.keys().is_empty()
         assert !none.is_enabled("a") && none.keys().is_empty()
         assert !disabled.is_enabled("a") && disabled.only_accessed().keys().is_empty()
-        c.shutdown()
+        let _ = c.shutdown()
         off.shutdown()
         assert http.ClientStubCtrl.request_count() == 0
         assert Recorded.warnings().len() == 1
@@ -87,7 +87,7 @@ test "flags outside the requested keys are left out" {
     provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]) } {
         let c = Client.new("phc_test", config())
         assert c.evaluate_flags(user().with_flag_keys(["color"])).keys() == ["color"]
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -97,7 +97,7 @@ test "a passing failure is retried after 300 ms, doubling" {
             let c = Client.new("phc_test", config())
             assert c.evaluate_flags(user()).is_enabled("on", send_feature_flag_events: false)
             assert std.sys.Clock.Test.reading() == 300_000_000
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 2
             assert sent(0) == sent(1)
             assert Recorded.warnings().is_empty()
@@ -107,7 +107,7 @@ test "a passing failure is retried after 300 ms, doubling" {
         let c = Client.new("phc_test", Config { request_flags_max_retries: 2, request_flags_timeout_ms: 50, ..config() })
         assert c.evaluate_flags(user()).keys().is_empty()
         assert std.sys.Clock.Test.reading() == 900_000_000
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 3
         assert http.ClientStubCtrl.requests()[0].timeout.total_ms == 50
         assert Recorded.warnings().len() == 1
@@ -127,7 +127,7 @@ test "a final failure reads as missing and is reported" {
             let flags = c.evaluate_flags(user())
             assert http.ClientStubCtrl.request_count() == 1
             assert !flags.is_enabled("on")
-            c.shutdown()
+            let _ = c.shutdown()
             assert at(last(), "batch/0/properties/$$feature_flag_error") == "\"$error,flag_missing\""
             assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains(error)
         }
@@ -135,7 +135,7 @@ test "a final failure reads as missing and is reported" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(502, "")]) } {
         let c = Client.new("phc_test", Config { request_flags_max_retries: 0, ..config() })
         assert c.evaluate_flags(user()).keys().is_empty()
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
@@ -159,7 +159,7 @@ test "reads report one event per flag and value" {
         assert c.pending() == 2
         let _ = c.evaluate_flags(user().with_group("a", "9")).is_enabled("on")
         assert c.pending() == 3
-        c.shutdown()
+        let _ = c.shutdown()
         let i = last()
         assert names(i) == "$CALLED,$CALLED,$CALLED"
         assert at(i, "batch/0/distinct_id") == "\"user-1\""
@@ -191,7 +191,7 @@ test "a silent read sends nothing, and does not stop a later one from reporting"
         assert flags.only_accessed().keys() == ["on"]
         assert flags.is_enabled("on")
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -216,7 +216,7 @@ test "filters copy what was evaluated and never send" {
         assert flags.keys().len() == 3
         assert flags.only([]).keys().is_empty()
         assert c.pending() == 2
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
     }
 }
@@ -227,7 +227,7 @@ test "an event carries the evaluated values" {
         let flags = c.evaluate_flags(user())
         let _ = c.capture(named("A").with("$$feature/on", "mine").with_flags(flags))
         let _ = c.capture(named("B").with_flags(flags.only(["color"])))
-        c.shutdown()
+        let _ = c.shutdown()
         let i = last()
         assert names(i) == "A,B"
         let first = at(i, "batch/0/properties")
@@ -247,7 +247,7 @@ test "minimal events keep the allowlist, only without an experiment" {
             let c = Client.new("phc_test", compression: .None,
                 defaults: Defaults.new().with("team", "growth").with("$$ip", "203.0.113.7").with("$$feature_flag_rule_id", "mine"))
             let _ = c.evaluate_flags(user()).is_enabled("flag")
-            c.shutdown()
+            let _ = c.shutdown()
             let i = last()
             assert (at(i, "batch/0/properties/team") == "absent") == trimmed
             assert (at(i, "batch/0/properties/$$feature_flag_rule_id") == "absent") == trimmed
@@ -270,7 +270,7 @@ test "an experiment split reports the call and one exposure" {
         assert c.pending() == 2
         // Another variant with the same value is another assignment.
         let _ = c.evaluate_flags(user().with_group("org", "acme")).get_flag("flag")
-        c.shutdown()
+        let _ = c.shutdown()
         let i = last()
         assert names(i) == "$CALLED,$$experiment_exposure,$CALLED,$$experiment_exposure"
         let call = "batch/0/properties"
@@ -303,10 +303,10 @@ test "an event the queue refused is reported by a later read" {
         let flags = c.evaluate_flags(user())
         let _ = flags.is_enabled("flag")
         assert c.pending() == 1
-        c.flush()
+        let _ = c.flush()
         let _ = flags.is_enabled("flag")
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == CALLED
         assert names(2) == "$$experiment_exposure"
     }
@@ -325,7 +325,7 @@ test "a rule that does not fit its reason is left out whole" {
         provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(v2_flag("\"blue\"", code, metadata))]) } {
             let c = Client.new("phc_test", config())
             assert c.evaluate_flags(user()).get_flag("flag") == .Some(.Variant { key: "blue" })
-            c.shutdown()
+            let _ = c.shutdown()
             let i = last()
             assert names(i) == CALLED
             let call = "batch/0/properties"
@@ -346,7 +346,7 @@ test "failed and unreadable flags do not affect the others" {
         for key in ["odd", "list", "text"] { assert flags.get_flag(key) == .Some(.Bool { value: false }) }
         assert flags.is_enabled("fine")
         assert flags.keys() == ["odd", "list", "text", "fine"]
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(last(), "batch/0/properties/$$feature_flag_error") == "\"evaluation_failed\""
         assert at(last(), "batch/0/properties/$$feature_flag_response") == "null"
         assert at(last(), "batch/1/properties/$$feature_flag_error") == "absent"
@@ -366,7 +366,7 @@ test "a client default never adds attribution a flag does not have" {
                 ..config()
             })
             let _ = c.evaluate_flags(user()).is_enabled("flag")
-            c.shutdown()
+            let _ = c.shutdown()
             let call = "batch/0/properties"
             let i = last()
             assert at(i, "$call/$$feature_flag_config_version") == "2"
@@ -389,7 +389,7 @@ test "values of every type read as older readers saw them" {
             assert flags.get_flag("flag") == .Some(want.clone())
             assert flags.is_enabled("flag") == (payload != "null")
             assert std.json.encode(flags.get_flag_payload("flag")) == payload
-            c.shutdown()
+            let _ = c.shutdown()
         }
     }
     // Servers before v4.
@@ -400,7 +400,7 @@ test "values of every type read as older readers saw them" {
         assert flags.get_flag("a") == .Some(.Variant { key: "x" }) && flags.get_flag_payload("a").is_none()
         assert flags.get_flag("b") == .Some(.Bool { value: true })
         assert flags.get_flag("c") == .Some(.Bool { value: false })
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -411,7 +411,7 @@ test "errors of the whole response reach every read" {
         let c = Client.new("phc_test", config())
         assert c.evaluate_flags(user()).is_enabled("on")
         assert !c.evaluate_flags(user()).is_enabled("on")
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(last(), "batch/0/properties/$$feature_flag_error") == "\"errors_while_computing_flags\""
         assert at(last(), "batch/1/properties/$$feature_flag_error") == "\"quota_limited,flag_missing\""
     }
@@ -425,7 +425,7 @@ test "a flag property that is not JSON is reported and skipped" {
         let nested = std.json.decode_value_bytes(deep, 300)?
         let c = Client.new("phc_test", config())
         let _ = c.evaluate_flags(user().with_person_property("deep", nested).with_group_property("g", "deep", nested))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "person_properties") == "{}"
         assert Recorded.warnings().len() == 2
     }
@@ -439,7 +439,7 @@ test "a flag read never waits for the network" {
         assert !flags.is_enabled("off")
         assert std.sys.Clock.Test.reading() == 0
         assert http.ClientStubCtrl.request_count() == 1
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -452,7 +452,7 @@ test "evaluating flags sends the events that earlier reads queued" {
         assert c.evaluate_flags(user()).keys().len() == 3
         assert c.pending() == 0
         assert names(1) == "$CALLED,$CALLED,$CALLED"
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -466,7 +466,7 @@ test "a background flush sends the events of flag reads" {
             while c.pending() > 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
             c.pending()
         }
-        c.shutdown()
+        let _ = c.shutdown()
         assert left == 0
     }
 }
@@ -478,7 +478,7 @@ test "POSTHOG_RUNTIME tells PostHog that the program runs on a person's device" 
             let c = Client.new("phc_test", config())
             let _ = c.evaluate_flags(FlagContext.new("user-1"))
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert at(0, "evaluation_runtime") == expected
             assert at(1, "batch/0/properties/$$is_server") == is_server
         }
@@ -490,7 +490,7 @@ test "a queue that flag reads filled is sent before an event is refused" {
         let c = Client.new("phc_test", Config { flush_at: 1, max_queue_size: 1, ..config() })
         defer c.shutdown()
         assert c.evaluate_flags(FlagContext.new("user-1")).is_enabled("a")
-        assert c.capture(named("A")).is_some()
+        assert c.capture(named("A")).is_queued()
     }
 }
 

@@ -1,25 +1,37 @@
 namespace app
 
-/// `posthog.Live` with the HTTP client left out, for a stub to take its place.
-priv bundle Offline = { posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.StackTrace.None, std.sys.Host }
-
-test "a disabled client sends nothing and turns every flag off" {
-    provide { posthog.Live } {
-        let client = posthog.Client.new("phc_test", disabled: true)
-        defer client.shutdown()
-        assert !checkout(client, "user-1", 5)
-        assert client.capture(posthog.Event.new("user-1", "Ignored")).is_none()
+test "a person with the flag gets the new checkout, and the event says so" {
+    provide { posthog.Test } {
+        posthog.Test.set_flag("new-checkout", true)
+        let client = posthog.Client.new("phc_test")
+        assert checkout(client, "user-1", 5)
+        assert client.shutdown().is_complete()
+        assert posthog.Test.flag_requests() == 1
+        let events = posthog.Test.events_named("Checked Out")
+        assert events.len() == 1 && events[0].distinct_id == "user-1"
+        assert events[0].property("amount") == .Some(std.json.Value.from_u64(5))
+        assert events[0].property("$$feature/new-checkout") == .Some(.Bool { value: true })
     }
 }
 
-test "a stubbed response turns a flag on" {
-    provide { Offline, http.Client.Stub(.empty()) } {
-        let body = r#"{"flags":{"new-checkout":{"key":"new-checkout","enabled":true}},"results":{}}"#
-        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str(body) }))
+test "a declined payment is captured as an error, and no checkout" {
+    provide { posthog.Test } {
         let client = posthog.Client.new("phc_test")
-        assert checkout(client, "user-1", 5)
-        client.shutdown()
-        // The flags request and one batch of events.
-        assert http.ClientStubCtrl.request_count() == 2
+        assert !checkout(client, "user-1", 0)
+        let _ = client.shutdown()
+        assert posthog.Test.events_named("Checked Out").is_empty()
+        assert posthog.Test.events_named("$$exception").len() == 1
+    }
+}
+
+test "without PostHog the old checkout is used and nothing fails" {
+    provide { posthog.Test } {
+        posthog.Test.set_flag("new-checkout", true)
+        posthog.Test.respond_with(503)
+        let client = posthog.Client.new("phc_test", request_capture_max_retries: 0)
+        assert !checkout(client, "user-1", 5)
+        let report = client.shutdown()
+        assert report.sent == 0 && report.lost == 2
+        assert posthog.Test.lost()[0].reason == .Http { status: 503 }
     }
 }

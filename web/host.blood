@@ -61,4 +61,5 @@ pub layer Env: std.sys.Env needs { Browser } {
 pub layer Console: posthog.Reporter needs { Browser } {
     fn lost(loss: posthog.Loss) { Browser.warn("posthog: ${loss.summary()}") }
     fn warn(message: str) { Browser.warn("posthog: $message") }
+    fn debug(message: str) { Browser.warn("posthog: debug: $message") }
 }

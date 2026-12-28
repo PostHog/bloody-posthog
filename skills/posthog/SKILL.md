@@ -5,9 +5,11 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.6.3` and Blood `0.0.25`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.7.0` and Blood `0.0.25`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
-Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up with `blood map --sig 'posthog.*'` before using it.
+Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up with `blood map --sig --docs 'posthog.*'` before using it.
+
+Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/skills/posthog`.
 
 ## Read next
 
@@ -27,14 +29,15 @@ Do not carry over APIs from PostHog's other SDKs. There is no global client, `po
 | Events | yes | yes | yes | yes |
 | Feature flags | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
-| Their stack traces | yes | with `--symbols` | no | no |
-| Crash reports (`supervise`) | yes | yes | no, runs the block unsupervised | no |
+| Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
+| Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | no, runs the block unsupervised | no |
 | Sending in the background | yes | yes | yes | no, sends when the queue is full and at the end |
-| Provide | `posthog.Live` | `posthog.Live` | `posthog.Live` | `posthog.web.Live` |
+| Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |
+| In tests, provide | `posthog.Test` | `posthog.Test` | `posthog.Test` | `posthog.Test` |
 
 WASI is not supported: Blood gives it no network.
 
-**Not in the SDK on any platform:** local flag evaluation, flag bootstrapping or overrides, autocapture, pageviews, sessions, session replay, surveys, AI capture, a stored or generated anonymous id, and a queue on disk. Do not invent an API for these. Tell the user.
+**Not in the SDK on any platform:** local flag evaluation, flag bootstrapping, flag overrides outside tests, autocapture, pageviews, sessions, session replay, surveys, AI capture, a stored or generated anonymous id, and a queue on disk. Do not invent an API for these. Tell the user.
 
 ## Install
 
@@ -44,9 +47,8 @@ In `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep {
         name: "posthog"
-        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.3", path: "posthog" }
+        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "posthog" }
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-        allow_ffi: true
     }
 ]
 grants: [
@@ -57,9 +59,12 @@ grants: [
 ]
 ```
 
+Then run [`scripts/check-install.sh`](scripts/check-install.sh) with the folder of `package.blood`. It prints every line that is missing, and `ok` when none is.
+
 - In a workspace, `grants` go in `workspace.blood`.
-- Blood allows one `Grant` per target. If the program already depends on `http`, drop the four above and use `http`'s own, as in [examples/native/package.blood](examples/native/package.blood).
-- The `caps` and `allow_ffi` need the user's approval. Do not trim them: HTTPS and stack traces need them.
+- Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`.
+- The `caps` need the user's approval. Do not trim them: HTTPS needs them.
+- Stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
 - WebAssembly needs a second package: [platforms.md](references/platforms.md).
 
 ## Start here
@@ -69,12 +74,7 @@ namespace app
 
 pub fn main() {
     provide { posthog.Live } {
-        let client = posthog.Client.new(
-            std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "",
-            host: "https://us.i.posthog.com",
-        )
-        defer client.shutdown()
-        client.with_background_flush() { serve(client) }
+        posthog.run(posthog.Client.from_env()) { client => serve(client) }
     }
 }
 
@@ -83,15 +83,18 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 }
 ```
 
+- `Client.from_env()` reads `POSTHOG_PROJECT_TOKEN` and, when set, `POSTHOG_HOST`. To set them in code, write `posthog.Client.new(token, host: "https://eu.i.posthog.com")`.
+- `run` flushes in the background while its block runs, and shuts the client down when the block ends, also when it fails. Evaluate flags inside the block.
+
 ## Rules
 
 1. **Token:** use the project token (`phc_...`). A blank token or a personal API key (`phx_...`) gives a client that sends nothing, with one line on stderr.
-2. **Host:** the default is US. EU projects need `host: "https://eu.i.posthog.com"` on **every** `Client.new` and `supervise`. The SDK does not read `POSTHOG_HOST` itself.
+2. **Host:** the default is US. EU projects need `https://eu.i.posthog.com`. `Client.from_env` and `Config.from_env` read it from `POSTHOG_HOST`. `Client.new` and `supervise` only take it as `host:`, or as `posthog.Config.from_env()`.
 3. **One client per program**, passed by reference. Do not make one per request: it sends at once, and forgets which flag reads it reported.
-4. **Always `defer client.shutdown()`** right after `Client.new`. The compiler refuses a program that can skip it. A trap or a kill still loses the queue, which is only in memory.
-5. **Long-running native programs use `with_background_flush`.** Without it, the capture that reaches `flush_at` waits for the network, up to minutes in an outage, and a quiet program sends nothing until then.
+4. **Wrap the program's work in `posthog.run(client) { client => .. }`.** It keeps `capture` off the network and shuts the client down. Only without it: `defer client.shutdown()` right after `Client.new`, which the compiler insists on, and `client.with_background_flush() { .. }` around long-running work, or the capture that reaches `flush_at` waits for the network, up to minutes in an outage.
+5. **A trap or a kill loses the queue**, which is only in memory.
 6. **Pass the distinct id every time.** The client remembers no person. Never use one shared id, such as `"server"`, for different people.
-7. **Failures do not surface as Blood failures.** `capture` returns `None`, flags read as missing, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
+7. **Failures do not surface as Blood failures.** `capture` returns what became of the event (`.Queued`, `.Disabled`, `.Dropped`, `.Refused { reason }`), flags read as missing with the cause in `flags.error()`, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
 8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer.
 
 ## Compiler errors to expect
@@ -101,10 +104,12 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `unbound_name` on `"$session_id"` | `$` interpolates: write `"$$session_id"`, also in `event.name() == "$$exception"` |
 | `untyped_literal` in `.with("seats", 3)` | give it a type: `3u64`, `1.5f64` |
 | `trait_impl`: no `std.Json` for `[str; 2]` | bind it first: `let tags: Vec<str> = ["a", "b"]` |
-| `type_mismatch` on a bare `client.capture(..)` | `let _ = client.capture(..)` |
-| `service_wiring` | add `needs { posthog.Services }`. `with_background_flush` also needs `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
-| `linear_not_consumed` on `client` | `defer client.shutdown()` |
-| `block_expand` with flags in `with_background_flush` | evaluate the flags inside the block, or in a function it calls |
+| `type_mismatch` on `client.capture(..)`, `client.flush()` or `client.shutdown()` as the last line of a block | they return a value: `let _ = client.capture(..)` |
+| `dot_call`: no method `.is_some` on `posthog.Captured` | `capture` returns no `Option`: use `.is_queued()` or `.uuid()` |
+| `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` and `Client.from_env` need `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
+| `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
+| `linear_not_consumed` on `client` | pass it to `posthog.run`, or `defer client.shutdown()` |
+| `block_expand` with flags in `run` or `with_background_flush` | evaluate the flags inside the block, or in a function it calls |
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
@@ -129,16 +134,25 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `compression` | `.Gzip` | or `.None` |
 | `disable_geoip` | `true` | `false` in a browser or an app on the person's device |
 | `defaults` | none | `posthog.Defaults` for every event |
-| `disabled` | `false` | sends nothing, for tests |
+| `disabled` | `false` | sends nothing. In tests, provide `posthog.Test` instead |
+| `debug` | `false` | writes every request and its answer to stderr |
+| `runtime` | none | `.Some(.Client)` for a program on a person's own device, such as a desktop app. Without it, PostHog treats the program as a server and leaves out flags limited to clients |
 
-Environment variables the SDK reads itself, on native platforms only:
+Environment variables, on native platforms only:
 
-- `POSTHOG_RELEASE_ID` is sent as `$release_id`.
-- `POSTHOG_RUNTIME=client` is for programs on a person's own device, such as desktop apps. Without it, PostHog treats the program as a server and leaves out flags limited to clients. [platforms.md](references/platforms.md#macos-and-linux) sets it from code.
+| Variable | Read by | |
+|---|---|---|
+| `POSTHOG_PROJECT_TOKEN` | `Client.from_env`, `project_token_from_env` | the project token |
+| `POSTHOG_HOST` | `Client.from_env`, `Config.from_env` | `host` |
+| `POSTHOG_DEBUG=1` | every client | the same as `debug: true`, without a new build |
+| `POSTHOG_RUNTIME=client` | every client without `runtime` | the same as `runtime: .Some(.Client)` |
+| `POSTHOG_RELEASE_ID` | every client | sent as `$release_id` |
+
+For other settings next to those of the environment: `posthog.Client.new(posthog.project_token_from_env(), posthog.Config { flush_at: 20, ..posthog.Config.from_env() })`.
 
 ## Local or self-hosted PostHog
 
-Native programs refuse `http://` and private addresses. Events are lost with `http_not_allowed` or `private_address_not_allowed`, and flags fail with `connection_error`. For development, add `http` as a dependency and allow them:
+Native programs refuse `http://` and private addresses. Events are lost with `http_not_allowed` or `private_address_not_allowed`, and flags fail with `connection_error`. For development, add `http` as a dependency (which changes the grants: run `scripts/check-install.sh`) and allow them:
 
 ```blood
 provide { posthog.Live } {
@@ -152,22 +166,66 @@ Never ship this for a public host: the token and events would travel unencrypted
 
 ## Tests
 
-- `disabled: true` sends nothing. `capture` then returns `None` and every flag reads as missing.
-- There is no way to force a flag's value. Pass the decision to your code as an argument, or stub the HTTP response, as in [examples/native/main_tests.blood](examples/native/main_tests.blood).
+Provide `posthog.Test` instead of `posthog.Live`. Nothing leaves the process, and no token is needed:
+
+```blood
+test "a person with the flag gets the new checkout" {
+    provide { posthog.Test } {
+        posthog.Test.set_flag("new-checkout", true)
+        let client = posthog.Client.new("phc_test")
+        assert checkout(client, "user-1", 5)
+        assert client.shutdown().is_complete()
+        let events = posthog.Test.events_named("Checked Out")
+        assert events.len() == 1 && events[0].distinct_id == "user-1"
+        assert events[0].property("$$feature/new-checkout") == .Some(.Bool { value: true })
+    }
+}
+```
+
+| Function | |
+|---|---|
+| `Test.set_flag(key, value)` | `true`, `false` or a variant's key, for everybody. A flag that was not set reads as missing |
+| `Test.set_flag_payload(key, payload)` | any `std.Json` value. Bind a list first: `let xs: Vec<u64> = [1, 2]` |
+| `Test.respond_with(status)` | every later request ends with it: 503 for an outage, 401 for a wrong token, 200 to work again |
+| `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent`: `name`, `distinct_id`, `uuid`, `timestamp`, `properties`, `options`, and `property(key)` |
+| `Test.flag_requests()` | how often flags were evaluated |
+| `Test.lost()`, `Test.warnings()` | what would be on stderr |
+
+- **An event arrives when it is sent**, not when it is captured: read `Test.events()` after `flush`, `shutdown` or the end of `run`.
+- The SDK's own events arrive too: `$feature_flag_called` for each flag read, `$exception` for a captured error.
+- Compare a property with a `std.json.Value`: `.Some(.Str { value: "pro" })`, `.Some(.Bool { value: true })`, `.Some(std.json.Value.from_u64(5))`.
+- Provide your own `BeforeSend` layer inside, as with `Live`: `provide { posthog.Test } { provide { Redact } { .. } }`.
+- It does not check the token, apply PostHog's limits, or decide a flag from its rules, and errors have no stack trace. `disabled: true` is only for turning the SDK off: `capture` then returns `.Disabled`.
 - Never use a real token in tests.
+
+[examples/native/main_tests.blood](examples/native/main_tests.blood) has more.
 
 ## Before you finish
 
 1. `blood check && blood lint && blood test`.
-2. Run the program once with a real token and look for lines starting with `posthog:` on stderr. Each names what was lost and why.
-3. Check that the events show up in the project's activity view, with the right person.
+2. Run the program once with a real token and `POSTHOG_DEBUG=1`. Stderr then has a line for every request:
+
+   ```
+   posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/0.7.0
+   posthog: debug: queued `Signed Up` as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
+   posthog: debug: POST https://us.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1
+   posthog: debug: automatic flush: 1 event(s) sent, 0 lost, 0 still queued
+   ```
+
+   It worked when the events you expect are `queued`, a `POST` to `/i/v1/analytics/events` answers `200`, and no line is without `debug:`. In code, `client.flush()` returns the same numbers: `report.sent`, `report.lost`, `report.queued`.
+3. A `200` means PostHog took the events, not that they are right. When the PostHog MCP server or the `ph` CLI is available, query the project for the event by its name or uuid and check its person and properties. Otherwise ask the user to look at the project's activity view.
+
+A line without `debug:` is a problem, and ends with what to change:
 
 | On stderr | Meaning |
 |---|---|
-| `no project token` | the variable is unset or blank |
+| `no project token` | `POSTHOG_PROJECT_TOKEN` is unset or blank, or the code passes an empty token |
 | `http_401` | the token is wrong, or belongs to the other region: check `host` |
+| `http_not_allowed`, `private_address_not_allowed` | `host` is `http://` or a local address: see [Local or self-hosted PostHog](#local-or-self-hosted-posthog) |
 | `missing_event_name`, `missing_distinct_id`, `missing_group` | a blank name or id |
 | `unserializable_property` | a property is not valid JSON or is nested deeper than 120 levels. The whole event is dropped |
 | `the event queue is full` | an outage, or events come faster than they are sent |
 | `shutdown_timeout`, `shutdown_outage` | PostHog could not be reached before the program ended |
 | `the feature flags request failed` | flags read as missing: see [feature-flags.md](references/feature-flags.md) |
+
+In code these are `posthog.LossReason` values, such as `.Http { status: 401 }`, with `code()` for the name above and `hint()` for the fix.

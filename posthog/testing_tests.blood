@@ -1,0 +1,199 @@
+/// What a program's own tests can do with `Test`, through the public API alone.
+namespace posthog
+
+test "a test reads the events that were sent, and nothing before" {
+    provide { Test } {
+        let client = Client.new("phc_test", defaults: Defaults.new().with("region", "eu"))
+        let captured = client.capture(Event.new("user-1", "Signed Up").with("plan", "pro").with_person_property("seats", 3u64))
+        assert captured.is_queued()
+        assert Test.events().is_empty()
+        assert client.flush() == FlushReport { sent: 1, lost: 0, queued: 0, stopped: .None }
+        let events = Test.events()
+        assert events.len() == 1
+        assert events[0].name == "Signed Up" && events[0].distinct_id == "user-1"
+        assert captured.uuid() == .Some(events[0].uuid.clone())
+        assert events[0].timestamp == "1970-01-01T00:00:00.000Z"
+        assert events[0].property("plan") == .Some(.Str { value: "pro" })
+        assert events[0].property("region") == .Some(.Str { value: "eu" })
+        assert events[0].property("missing").is_none()
+        assert std.json.encode(events[0].property("$$set") ?? .Null) == "{\"seats\":3}"
+        assert client.shutdown().is_complete()
+        assert Test.lost().is_empty() && Test.warnings().is_empty()
+    }
+}
+
+test "a test gives flags their values and payloads" {
+    provide { Test } {
+        Test.set_flag("new-checkout", true)
+        Test.set_flag("old", false)
+        Test.set_flag("color", "blue")
+        Test.set_flag_payload("color", "dark")
+        let limits: Vec<u64> = [1, 2]
+        Test.set_flag_payload("limits", limits)
+        let client = Client.new("phc_test")
+        let flags = client.evaluate_flags(FlagContext.new("user-1"))
+        assert flags.error().is_none()
+        assert flags.is_enabled("new-checkout") && !flags.is_enabled("old") && !flags.is_enabled("unknown")
+        assert flags.get_flag("color") == .Some(.Variant { key: "blue" })
+        assert flags.get_flag_payload("color") == .Some(.Str { value: "dark" })
+        assert flags.is_enabled("limits", send_feature_flag_events: false)
+        assert std.json.encode(flags.get_flag_payload("limits") ?? .Null) == "[1,2]"
+        assert Test.flag_requests() == 1
+        let _ = client.capture(Event.new("user-1", "Checked Out").with_flags(flags.only_accessed()))
+        let _ = client.shutdown()
+        assert Test.event_names() == ["$$feature_flag_called", "$$feature_flag_called", "$$feature_flag_called", "$$feature_flag_called", "Checked Out"]
+        assert Test.events_named("Checked Out")[0].property("$$feature/color") == .Some(.Str { value: "blue" })
+    }
+}
+
+test "a test sees what an outage or a wrong token does" {
+    provide { Test } {
+        let client = Client.new("phc_test", request_capture_max_retries: 1)
+        Test.respond_with(503)
+        let _ = client.capture(Event.new("user-1", "A"))
+        let _ = client.capture(Event.new("user-1", "B"))
+        let flags = client.evaluate_flags(FlagContext.new("user-1"))
+        assert flags.error() == .Some(.Api { status: 503 })
+        assert !flags.is_enabled("new-checkout", send_feature_flag_events: false)
+        let stopped = client.flush()
+        assert stopped == FlushReport { sent: 0, lost: 2, queued: 0, stopped: .Some(.ShutdownOutage) }
+        assert !stopped.is_complete()
+        assert [e.reason.code() for e in Test.lost()] == ["http_503", "http_503"]
+        assert Test.events().is_empty()
+
+        Test.respond_with(401)
+        let _ = client.capture(Event.new("user-1", "C"))
+        assert client.flush().lost == 1
+        assert Test.lost()[2].reason == .Http { status: 401 }
+        assert Test.lost()[2].reason.hint().is_some()
+
+        Test.respond_with(200)
+        let _ = client.capture(Event.new("user-1", "D"))
+        assert client.shutdown() == FlushReport { sent: 1, lost: 0, queued: 0, stopped: .None }
+        assert Test.event_names() == ["D"]
+        assert Test.warnings().len() == 1 && Test.warnings()[0].contains("api_error_503")
+    }
+}
+
+test "capture says what became of an event" {
+    provide { Test } {
+        let client = Client.new("phc_test", max_queue_size: 1)
+        assert client.capture(Event.new("user-1", "")) == .Refused { reason: .MissingEventName }
+        assert client.capture(Event.alias("user-1", " ")) == .Refused { reason: .MissingDistinctId }
+        assert client.capture(Event.group_identify("company", "")) == .Refused { reason: .MissingGroup }
+        assert client.capture(Event.new("user-1", "A")).is_queued()
+        assert client.capture(Event.new("user-1", "B")) == .Refused { reason: .QueueFull }
+        assert client.capture(Event.new("user-1", "B")).uuid().is_none()
+        let _ = client.shutdown()
+        let off = Client.new("phc_test", disabled: true)
+        assert off.capture(Event.new("user-1", "A")) == .Disabled
+        assert off.evaluate_flags(FlagContext.new("user-1")).error() == .Some(.Disabled)
+        assert off.shutdown() == FlushReport { sent: 0, lost: 0, queued: 0, stopped: .None }
+        let on = Client.new("phc_test")
+        assert on.evaluate_flags(FlagContext.new(" ")).error() == .Some(.MissingDistinctId)
+        let _ = on.shutdown()
+        provide { DropsAll } {
+            let hooked = Client.new("phc_test")
+            assert hooked.capture(Event.new("user-1", "A")) == .Dropped
+            let _ = hooked.shutdown()
+        }
+        assert Test.event_names() == ["A"]
+    }
+}
+
+priv layer DropsAll: BeforeSend {
+    fn before_send(move _event: Event) -> Option<Event> { .None }
+}
+
+test "run flushes in the background and shuts down, also when its block fails" {
+    provide { Test } {
+        let answer = run(Client.new("phc_test", flush_at: 1)) { client =>
+            let _ = client.capture(Event.new("user-1", "A"))
+            let flags = client.evaluate_flags(FlagContext.new("user-1"))
+            assert !flags.is_enabled("x")
+            7u64
+        }
+        assert answer == 7
+        assert Test.event_names().contains("A") && Test.event_names().contains("$$feature_flag_called")
+        let failed = try { run(Client.new("phc_test")) { client => capture_and_fail(client)? } } catch { NotFound { .. } => 0u64 }
+        assert failed == 0
+        assert Test.event_names().contains("Before Failing")
+    }
+}
+
+priv fn capture_and_fail(client: Client) -> u64 needs { Services } fails { NotFound } {
+    let _ = client.capture(Event.new("user-1", "Before Failing"))
+    fail NotFound {}
+}
+
+priv layer FromEnv(move vars: std.sys.EnvMap): std.sys.Env {
+    fn var(name: str) -> Option<str> { vars.get(name) }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "hostname") }
+}
+
+priv layer Debugged: Reporter, Recorded {
+    let record: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
+    fn lost(loss: Loss) { std.sync.Shared.with_mutex(record, { mut r => r.losses.push(describe(loss)) }) }
+    fn warn(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) }
+    fn debug(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push("debug: $message") }) }
+    fn losses() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.losses.clone() }) }
+    fn warnings() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.warnings.clone() }) }
+}
+
+test "the environment names the token, the host, the runtime and debugging" {
+    let vars = std.sys.EnvMap.from([
+        ("POSTHOG_PROJECT_TOKEN", " phc_env "), ("POSTHOG_HOST", "https://eu.i.posthog.com/"),
+        ("POSTHOG_RUNTIME", "client"), ("POSTHOG_DEBUG", "1"),
+    ])?
+    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Fixed(move vars), http.Client.Stub(.empty()), Script([]), Debugged } {
+        assert project_token_from_env() == "phc_env"
+        let c = Client.from_env()
+        let _ = c.capture(named("A"))
+        let _ = c.evaluate_flags(FlagContext.new("user-1"))
+        assert c.flush().sent == 1
+        let _ = c.shutdown()
+        assert http.ClientStubCtrl.requests()[0].url == "https://eu.i.posthog.com/flags/?v=4"
+        assert header(1, "Authorization") == "Bearer phc_env"
+        assert unzipped(1).contains("\"$$is_server\":false")
+        let lines = Recorded.warnings()
+        assert lines[0] == "debug: client ready: host=https://eu.i.posthog.com runtime=client flush_at=100 lib=posthog-blood/$LIB_VERSION"
+        assert lines[1].starts_with("debug: queued `A` as ")
+        assert lines[2].starts_with("debug: POST https://eu.i.posthog.com/flags/?v=4: 200 with 0 flag(s), attempt 1")
+        assert lines[3] == "debug: POST https://eu.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1"
+        assert lines[4] == "debug: flush: 1 event(s) sent, 0 lost, 0 still queued"
+        assert lines[5] == "debug: flush: 0 event(s) sent, 0 lost, 0 still queued"
+        assert lines[6] == "debug: shutdown: 0 queued event(s) given up"
+
+        // The code wins over the environment.
+        let server = Client.new("phc_code", Config { runtime: .Some(.Server), ..config() })
+        let _ = server.capture(named("B"))
+        let _ = server.shutdown()
+        assert at(2, "batch/0/properties/$$is_server") == "true"
+        assert requests_host(2) == "https://us.i.posthog.com"
+    }
+}
+
+priv fn unzipped(i: u64) -> str needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    let .Bytes { data } = requests[i].body else { return "" }
+    std.text.from_utf8_lossy(std.compress.gzip.decompress(data, std.compress.gzip.DEFAULT_MAX_OUT) ?? [])
+}
+
+priv fn requests_host(i: u64) -> str needs { http.ClientStubCtrl } {
+    let url = http.ClientStubCtrl.requests()[i].url.clone()
+    url[0..url.len() - CAPTURE_PATH.len()].clone()
+}
+
+test "without the environment a client from it is disabled, and quiet without debugging" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        assert Config.from_env().host == DEFAULT_HOST
+        let c = Client.from_env()
+        assert c.capture(named("A")) == .Disabled
+        let _ = c.shutdown()
+        assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("POSTHOG_PROJECT_TOKEN")
+    }
+}

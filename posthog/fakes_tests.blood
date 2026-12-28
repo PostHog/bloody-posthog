@@ -14,7 +14,7 @@ priv struct Record { losses: Vec<str> = [], warnings: Vec<str> = [] }
 
 /// Writes a loss as `Kind status event:reason,...`.
 priv fn describe(loss: Loss) -> str {
-    let parts = ["${e.event}:${e.reason}" for e in loss.events]
+    let parts = ["${e.event}:${e.reason.code()}" for e in loss.events]
     let kind = match loss.kind { .Local => "Local", .Dropped => "Dropped", .Failed => "Failed", .Exhausted => "Exhausted" }
     "$kind ${loss.status.unwrap_or(0)} ${std.text.join(parts, ",")}"
 }

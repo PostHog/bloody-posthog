@@ -7,10 +7,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$root/posthog/package.blood")
 grep -qF "LIB_VERSION: str = \"$version\"" "$root/posthog/config.blood" ||
   { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; exit 1; }
-grep -qF "version: \"$version\"" "$root/web/package.blood" ||
-  { echo "web/package.blood is not at $version, the version in posthog/package.blood" >&2; exit 1; }
-[ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 2 ] ||
-  { echo "the README does not install v$version of both packages" >&2; exit 1; }
+for member in native web; do
+  grep -qF "version: \"$version\"" "$root/$member/package.blood" ||
+    { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; exit 1; }
+done
+[ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 3 ] ||
+  { echo "the README does not install v$version of all three packages" >&2; exit 1; }
 "$root/scripts/changelog.sh" "$version" > /dev/null
 skill="$root/skills/posthog"
 if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
@@ -22,7 +24,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/sdk" "$work/app"
-cp -R "$root/posthog" "$root/web" "$root/workspace.blood" "$root/README.md" "$work/sdk"
+cp -R "$root/posthog" "$root/native" "$root/web" "$root/workspace.blood" "$root/README.md" "$work/sdk"
 git -C "$work/sdk" init -q
 git -C "$work/sdk" add -A
 git -C "$work/sdk" -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "v$version"
@@ -36,16 +38,30 @@ cp "$root/example/main.blood" "$work/app/example.blood"
 
 cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1
+"$skill/scripts/check-install.sh" .
+# The script names what a manifest is missing.
+sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' package.blood > "$work/broken.blood"
+mkdir "$work/broken" && mv "$work/broken.blood" "$work/broken/package.blood"
+if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
+  echo "check-install.sh accepted a manifest without .Stdio and the tls.io grant" >&2; exit 1
+fi
+grep -qF 'caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]' "$work/missing"
+grep -qF 'Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }' "$work/missing"
 blood pkg lock
 blood check
 blood build app.main -o "$work/out"
 blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"
+# The SDK names the request it could not make, and what to change.
+POSTHOG_PROJECT_TOKEN=phc_test POSTHOG_HOST=http://127.0.0.1:9 POSTHOG_DEBUG=1 "$work/out" > "$work/log" 2>&1
+grep -qF 'debug: queued `Signed Up`' "$work/log"
+grep -qF '(http_not_allowed)' "$work/log"
+grep -qF '`host` must start with https://' "$work/log"
 
 # The README's browser example. CI builds and runs one for WebAssembly in the `web` job.
 mkdir "$work/web"
 sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/README.md" |
-  awk '/^Dep \{$/ { on = 1 } on { print } /^}$/ { on = 0 }' > "$work/dep"
+  awk '/^Dep \{$/ { on = 1; dep = "" } on { dep = dep $0 "\n" } /^}$/ { if (on && dep ~ /posthog\.web/) printf "%s", dep; on = 0 }' > "$work/dep"
 sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    ffi: Ffi { symbols: ["checkout"] }\n&/' package.blood |
   awk '{ gsub(/\\n/, "\n"); print }' > "$work/web/package.blood"
 { echo "namespace app"; awk '/^@export/ { on = 1 } /^```$/ { on = 0 } on' "$root/README.md"; } > "$work/web/main.blood"
@@ -57,6 +73,7 @@ for name in native web; do
   cp -R "$skill/examples/$name" "$work/skill-$name"
   cd "$work/skill-$name"
   sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$skill/examples/$name/package.blood" > package.blood
+  "$skill/scripts/check-install.sh" .
   blood pkg lock
   blood check
 done

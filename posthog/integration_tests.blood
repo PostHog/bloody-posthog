@@ -4,9 +4,9 @@ namespace posthog
 test "a capture reaches the v1 endpoint with its headers and envelope" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { host: " https://eu.i.posthog.com// ", ..config() })
-        let uuid = c.capture(named("Signed Up").with("plan", "pro").with("seats", 3u64)) ?? "none"
+        let uuid = c.capture(named("Signed Up").with("plan", "pro").with("seats", 3u64)).uuid() ?? "none"
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
 
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 1
@@ -39,8 +39,8 @@ test "a capture reaches the v1 endpoint with its headers and envelope" {
 test "nothing queued sends nothing" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
-        c.flush()
-        c.shutdown()
+        let _ = c.flush()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
@@ -49,14 +49,14 @@ test "blank and personal tokens and the disabled setting send nothing" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         for token in ["  ", "phx_secret"] {
             let c = Client.new(token, flush_at: 1)
-            assert c.capture(named("Ignored")).is_none()
-            c.shutdown()
+            assert c.capture(named("Ignored")).uuid().is_none()
+            let _ = c.shutdown()
         }
         assert Recorded.warnings().len() == 2
         assert !std.text.join(Recorded.warnings(), " ").contains("phx_secret")
         let c = Client.new("phc_test", Config { disabled: true, ..config() })
-        assert c.capture(named("Ignored")).is_none()
-        c.shutdown()
+        assert c.capture(named("Ignored")).uuid().is_none()
+        let _ = c.shutdown()
         assert Recorded.warnings().len() == 2
         assert http.ClientStubCtrl.request_count() == 0
     }
@@ -69,14 +69,14 @@ test "invalid events are dropped without failing the caller" {
         for _ in 0..200 { deep.push("]") }
         let nested = std.json.decode_value_bytes(deep, 300)?
         let c = Client.new("phc_test", config())
-        assert c.capture(named("")).is_none()
-        assert c.capture(named("Deep").with("x", nested)).is_none()
+        assert c.capture(named("")).uuid().is_none()
+        assert c.capture(named("Deep").with("x", nested)).uuid().is_none()
         for e in [
             named("Deep").with_person_property("x", nested), named("Deep").with_person_property_once("x", nested),
             named("Deep").with_group_property("x", nested), named("Deep").with_option("x", nested),
-        ] { assert c.capture(e.clone()).is_none() }
-        assert c.capture(named("Good")).is_some()
-        c.shutdown()
+        ] { assert c.capture(e.clone()).uuid().is_none() }
+        assert c.capture(named("Good")).is_queued()
+        let _ = c.shutdown()
         assert names(0) == "Good"
         let deep_losses = Recorded.losses().filter({ l => l == "Local 0 Deep:unserializable_property" })
         assert deep_losses.len() == 5
@@ -92,7 +92,7 @@ test "the body is strict JSON" {
         let _ = c.capture(
             named("quote \" and \u{1F600}").with("nan", zero / zero).with("messy", messy).with("k", 1u64).with("k", 2u64)
         )
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/nan") == "null"
         assert at(0, "batch/0/properties/messy") == r#"{"b":[null,{"c":null}],"a":2,"big":null}"#
         assert at(0, "batch/0/properties/k") == "2"
@@ -105,7 +105,7 @@ test "an event timestamp with an offset is sent in UTC" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with_timestamp(at_event))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/timestamp") == "\"2025-01-02T03:04:05.000Z\""
     }
 }
@@ -113,8 +113,8 @@ test "an event timestamp with an offset is sent in UTC" {
 test "an unusable uuid is replaced" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
-        let uuid = c.capture(named("E").with_uuid("private-value")) ?? ""
-        c.shutdown()
+        let uuid = c.capture(named("E").with_uuid("private-value")).uuid() ?? ""
+        let _ = c.shutdown()
         assert canonical_uuid(uuid).is_some()
         assert at(0, "batch/0/uuid") == "\"$uuid\""
         assert Recorded.warnings().len() == 1
@@ -128,7 +128,7 @@ test "options win over legacy properties, which never reach the wire" {
         let null = std.json.Value.Null
         let _ = c.capture(named("A").with("$$process_person_profile", true).with("$$cookieless_mode", true)
             .with_option("process_person_profile", "no").with_option("cookieless_mode", null).with_option("custom", 7u64))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/options/process_person_profile") == "\"no\""
         assert at(0, "batch/0/options/cookieless_mode") == "true"
         assert at(0, "batch/0/options/custom") == "7"
@@ -144,7 +144,7 @@ test "person processing defaults" {
         let _ = c.capture(Event.new("  ", "$$set"))
         let _ = c.capture(named("$$set").with_person_property("plan", "pro"))
         let _ = c.capture(named("$$identify").with("$$process_person_profile", false))
-        c.shutdown()
+        let _ = c.shutdown()
         assert canonical_uuid(at(0, "batch/0/distinct_id").replace("\"", "")).is_some()
         assert at(0, "batch/0/options/process_person_profile") == "false"
         assert at(0, "batch/1/options/process_person_profile") == "false"
@@ -159,7 +159,7 @@ test "typed person and group values merge over the same property" {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with("$$set", set).with_person_property("source", "typed").with_person_property_once("first", 1u64)
             .with_group("company", "acme"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/$$set") == r#"{"tier":"gold","source":"typed"}"#
         assert at(0, "batch/0/properties/$$set_once") == r#"{"first":1}"#
         assert at(0, "batch/0/properties/$$groups") == r#"{"company":"acme"}"#
@@ -173,7 +173,7 @@ test "an event names its own library" {
         let _ = c.capture(named("A").with("$$lib", "custom"))
         let _ = c.capture(named("B").with("$$lib", "").with("$$lib_version", "9.9.9"))
         let _ = c.capture(named("C").with("$$lib", LIB_NAME))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/$$lib") == "\"custom\""
         assert at(0, "batch/0/properties/$$lib_version") == "absent"
         assert at(0, "batch/1/properties/$$lib_version") == "\"$LIB_VERSION\""
@@ -186,7 +186,7 @@ test "session ids are lifted only as text" {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with("$$session_id", "s-1").with("$$window_id", "w-1"))
         let _ = c.capture(named("B").with("$$session_id", 123u64))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/session_id") == "\"s-1\""
         assert at(0, "batch/0/window_id") == "\"w-1\""
         assert at(0, "batch/0/properties/$$session_id") == "absent"
@@ -203,7 +203,7 @@ test "GeoIP is disabled by default, per call, and by property" {
         let _ = c.capture(named("A"))
         let _ = c.capture(named("B").with_geoip_disabled(false))
         let _ = c.capture(named("C").with_geoip_disabled(true).with("$$geoip_disable", false))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/$$geoip_disable") == "true"
         assert at(0, "batch/1/properties/$$geoip_disable") == "false"
         assert at(0, "batch/2/properties/$$geoip_disable") == "false"
@@ -216,7 +216,7 @@ test "the release id comes from the environment unless the event has one" {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with_person_property("x", 1u64))
         let _ = c.capture(named("B").with("$$release_id", "mine"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/$$release_id") == "\"rel-1\""
         assert at(0, "batch/0/properties/$$set") == "{\"x\":1}"
         assert at(0, "batch/1/properties/$$release_id") == "\"mine\""
@@ -227,7 +227,7 @@ test "a retry keeps the batch identity and restamps the attempt" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), ok("{\"results\":{}}")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
         assert header(0, "PostHog-Request-Id") == header(1, "PostHog-Request-Id")
         assert header(1, "PostHog-Attempt") == "2"
@@ -242,7 +242,7 @@ test "every retryable status is retried and every other one is final" {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, "")]) } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 2
             assert Recorded.losses().is_empty()
         }
@@ -252,7 +252,7 @@ test "every retryable status is retried and every other one is final" {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
             let _ = c.capture(named("B"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 1
             assert Recorded.losses() == ["Failed $status A:http_$status,B:http_$status"]
         }
@@ -264,11 +264,11 @@ test "attempts are bounded and then reported" {
     provide { Fakes, http.Client.Stub(.empty()), Script([down.clone(), down.clone(), down.clone(), down.clone()]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.flush()
+        let _ = c.flush()
         assert http.ClientStubCtrl.request_count() == 4
         assert Recorded.losses() == ["Exhausted 0 A:connection_failed"]
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 4
     }
 }
@@ -277,10 +277,10 @@ test "a cancelled send keeps its events in order for the next flush" {
     provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: .Cancelled }]) } {
         let c = Client.new("phc_test", Config { max_batch_size: 2, ..config() })
         for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
-        c.flush()
+        let _ = c.flush()
         assert c.pending() == 3
         let _ = c.capture(named("D"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "A,B"
         assert names(2) == "C,D"
         assert Recorded.losses().is_empty()
@@ -302,13 +302,13 @@ test "an outage costs one batch and keeps the rest queued" {
     provide { Fakes, http.Client.Stub(.empty()), Script([slow_down("30") for _ in 0..40]) } {
         let c = Client.new("phc_test", Config { flush_at: 2_000, ..config() })
         for i in 0..1_000 { let _ = c.capture(named("$i")) }
-        c.flush()
+        let _ = c.flush()
         assert http.ClientStubCtrl.request_count() == 4
         assert std.sys.Clock.Test.reading() == 90_000_000_000
         assert c.pending() == 900
         assert Recorded.losses().len() == 1
         assert lost_names() == names(0)
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -316,12 +316,12 @@ test "a stopped flush keeps the order and the queue limit" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new("phc_test", Config { max_batch_size: 2, max_queue_size: 5, request_capture_max_retries: 0, ..config() })
         for name in ["A", "B", "C", "D", "E"] { let _ = c.capture(named(name)) }
-        c.flush()
+        let _ = c.flush()
         assert Recorded.losses() == ["Exhausted 503 A:http_503,B:http_503"]
-        for name in ["F", "G"] { assert c.capture(named(name)).is_some() }
-        assert c.capture(named("H")).is_none()
+        for name in ["F", "G"] { assert c.capture(named(name)).is_queued() }
+        assert c.capture(named("H")).uuid().is_none()
         assert c.pending() == 5
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "C,D"
         assert names(2) == "E,F"
         assert names(3) == "G"
@@ -336,11 +336,11 @@ test "a refused batch or an unfinished verdict does not stop the flush" {
             let c = Client.new("phc_test", Config { max_batch_size: 1, request_capture_max_retries: 0, ..config() })
             let _ = c.capture(named("A").with_uuid(U0))
             let _ = c.capture(named("B"))
-            c.flush()
+            let _ = c.flush()
             assert names(1) == "B"
             assert c.pending() == 0
             assert Recorded.losses() == [loss.clone()]
-            c.shutdown()
+            let _ = c.shutdown()
         }
     }
 }
@@ -363,7 +363,7 @@ test "captures stay off the network until the cooldown ends" {
             assert c.pending() == 0
             assert "${names(2)},${names(3)},${names(4)},${names(5)}" == "B,C,D,E"
             assert lost_names() == "A"
-            c.shutdown()
+            let _ = c.shutdown()
         }
     }
 }
@@ -373,19 +373,19 @@ test "a queue that an outage filled recovers after the cooldown" {
         provide { Fakes, http.Client.Stub(.empty()), Script([ok(r#"{"flags":{}}"#), reply(503, "")]) } {
             let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, max_queue_size: 3, request_capture_max_retries: 0, ..config() })
             let flags = c.evaluate_flags(FlagContext.new("user-1"))
-            for name in ["A", "B", "C", "D"] { assert c.capture(named(name)).is_some() }
+            for name in ["A", "B", "C", "D"] { assert c.capture(named(name)).is_queued() }
             std.sys.Clock.Test.advance(std.time.millis(29_999))
-            assert c.capture(named("E")).is_none()
+            assert c.capture(named("E")).uuid().is_none()
             assert http.ClientStubCtrl.request_count() == 2
             std.sys.Clock.Test.advance(std.time.millis(1))
             let _ = flags.is_enabled("beta")
             assert http.ClientStubCtrl.request_count() == 2
             if evaluate { let _ = c.evaluate_flags(FlagContext.new("user-1")) }
-            else { assert c.capture(named("F")).is_some() }
+            else { assert c.capture(named("F")).is_queued() }
             assert "${names(2)},${names(3)},${names(4)}" == "B,C,D"
             assert c.pending() == if evaluate { 0 } else { 1 }
             assert lost_names() == "A"
-            c.shutdown()
+            let _ = c.shutdown()
         }
     }
 }
@@ -401,7 +401,7 @@ test "a short Retry-After ends the cooldown after many retries" {
             std.sys.Clock.Test.advance(std.time.millis(1))
             let _ = c.capture(named("D"))
             assert c.pending() == 0
-            c.shutdown()
+            let _ = c.shutdown()
         }
     }
 }
@@ -417,7 +417,7 @@ test "late sleeps do not add up, and a clock that stands still ends them" {
         provide { Late } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
         }
         assert header(1, "PostHog-Request-Timestamp") == "1970-01-01T00:00:03.001Z"
     }
@@ -425,7 +425,7 @@ test "late sleeps do not add up, and a clock that stands still ends them" {
         provide { std.sys.Clock.Fixed } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
         }
         assert http.ClientStubCtrl.request_count() == 2
     }
@@ -436,11 +436,11 @@ test "an explicit flush ignores the cooldown and ends it" {
         let c = Client.new("phc_test", Config { flush_at: 2, max_batch_size: 1, request_capture_max_retries: 0, ..config() })
         for name in ["A", "B"] { let _ = c.capture(named(name)) }
         assert c.pending() == 1
-        c.flush()
+        let _ = c.flush()
         assert names(1) == "B"
         for name in ["C", "D"] { let _ = c.capture(named(name)) }
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -460,7 +460,7 @@ test "shutdown bounds its waits and reports every event once" {
         let c = Client.new("phc_test", Config { flush_at: 2_000, ..config() })
         let all: Vec<str> = []
         for i in 0..1_000 { let _ = c.capture(named("$i")); all.push("$i") }
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
         assert http.ClientStubCtrl.requests()[1].timeout.total_ms == 10_000
         assert std.sys.Clock.Test.reading() == 20_000_000_000
@@ -476,7 +476,7 @@ test "shutdown bounds the requests it makes" {
     provide { Fakes, http.Client.Stub(.empty()), Slow(60_000) } {
         let c = Client.new("phc_test", Config { max_batch_size: 1, ..config() })
         for name in ["A", "B"] { let _ = c.capture(named(name)) }
-        c.shutdown()
+        let _ = c.shutdown()
         assert std.sys.Clock.Test.reading() / 1_000_000 == 30_000
         assert Recorded.losses() == ["Exhausted 0 A:shutdown_timeout", "Local 0 B:shutdown_timeout"]
     }
@@ -484,7 +484,7 @@ test "shutdown bounds the requests it makes" {
     provide { Fakes, http.Client.Stub(.empty()), Slow(400) } {
         let c = Client.new("phc_test", Config { max_batch_size: 1, shutdown_timeout_ms: 800, ..config() })
         for name in ["A", "B", "C", "D"] { let _ = c.capture(named(name)) }
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
         assert Recorded.losses() == ["Local 0 C:shutdown_timeout,D:shutdown_timeout"]
     }
@@ -498,7 +498,7 @@ test "shutdown reports what an outage or a cancellation leaves" {
         provide { Fakes, http.Client.Stub(.empty()), Script([failure.clone()]) } {
             let c = Client.new("phc_test", Config { max_batch_size: 1, request_capture_max_retries: 0, ..config() })
             for name in ["A", "B"] { let _ = c.capture(named(name)) }
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 1
             assert std.text.join(Recorded.losses(), "; ") == losses
         }
@@ -510,7 +510,7 @@ test "a shutdown timeout can be zero or endless" {
         provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
             let c = Client.new("phc_test", Config { shutdown_timeout_ms: timeout_ms, ..config() })
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == requests
             assert Recorded.losses().len() == losses
         }
@@ -524,7 +524,7 @@ test "only retry verdicts are resent, and drops are reported" {
         let _ = c.capture(named("A").with_uuid(U0))
         let _ = c.capture(named("B").with_uuid(U1))
         let _ = c.capture(named("C").with_uuid(U2))
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "C"
         assert header(1, "PostHog-Attempt") == "2"
         assert at(0, "created_at") == at(1, "created_at")
@@ -537,7 +537,7 @@ test "an event still on retry after the last attempt is exhausted" {
     provide { Fakes, http.Client.Stub(.empty()), Script([again.clone(), again.clone()]) } {
         let c = Client.new("phc_test", Config { request_capture_max_retries: 1, ..config() })
         let _ = c.capture(named("A").with_uuid(U0))
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 2
         assert Recorded.losses() == ["Exhausted 200 A:not_persisted"]
     }
@@ -547,7 +547,7 @@ test "duplicate copies are reported and not resent" {
     provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"results\":{\"$U0\":{\"result\":\"ok\",\"duplicates_dropped\":2}}}")]) } {
         let c = Client.new("phc_test", config())
         for name in ["A", "B", "C"] { let _ = c.capture(named(name).with_uuid(U0)) }
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 1
         assert Recorded.losses() == ["Dropped 200 B:duplicate_event_uuid,C:duplicate_event_uuid"]
     }
@@ -557,14 +557,14 @@ test "an unknown verdict counts as delivered, an unreadable body as lost" {
     provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"results\":{\"$U0\":{\"result\":\"later\"}}}")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with_uuid(U0))
-        c.shutdown()
+        let _ = c.shutdown()
         assert Recorded.losses().is_empty()
     }
     for body in ["", "ok", "{}", "{\"results\":null}", "{\"results\":[]}"] {
         provide { Fakes, http.Client.Stub(.empty()), Script([ok(body)]) } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 1
             assert Recorded.losses() == ["Failed 200 A:unreadable_response"]
         }
@@ -575,7 +575,7 @@ test "a retry waits for Retry-After" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(503, "Retry-After", "3", "")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert header(1, "PostHog-Request-Timestamp") == "1970-01-01T00:00:03.000Z"
     }
 }
@@ -584,7 +584,7 @@ test "only same-origin 307 and 308 redirects are followed, five times at most" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(308, "Location", "/moved", "")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 2
         assert requests[1].url == "https://us.i.posthog.com/moved"
@@ -595,7 +595,7 @@ test "only same-origin 307 and 308 redirects are followed, five times at most" {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(307, "Location", target, "")]) } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 1
             assert Recorded.losses() == ["Failed 307 A:http_307"]
         }
@@ -603,7 +603,7 @@ test "only same-origin 307 and 308 redirects are followed, five times at most" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(307, "Location", "/again", "") for _ in 0..8]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 6
         assert Recorded.losses() == ["Failed 0 A:too_many_redirects"]
     }
@@ -613,7 +613,7 @@ test "batches split by count and by bytes, in order" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { max_batch_size: 2, ..config() })
         for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(0) == "A,B"
         assert names(1) == "C"
         assert header(0, "PostHog-Request-Id") != header(1, "PostHog-Request-Id")
@@ -624,7 +624,7 @@ test "batches split by count and by bytes, in order" {
         let _ = c.capture(named("before"))
         let _ = c.capture(named("huge").with("filler", filler))
         let _ = c.capture(named("after"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 3
         assert names(0) == "before"
         assert names(1) == "huge"
@@ -639,15 +639,15 @@ test "the queue flushes at flush_at and is bounded" {
         assert http.ClientStubCtrl.request_count() == 0
         let _ = c.capture(named("B"))
         assert names(0) == "A,B"
-        c.shutdown()
+        let _ = c.shutdown()
     }
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { max_queue_size: 1, ..config() })
-        assert c.capture(named("A")).is_some()
-        assert c.capture(named("B")).is_none()
-        assert c.capture(named("C")).is_none()
+        assert c.capture(named("A")).is_queued()
+        assert c.capture(named("B")).uuid().is_none()
+        assert c.capture(named("C")).uuid().is_none()
         assert Recorded.warnings().len() == 1
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(0) == "A"
     }
 }
@@ -656,7 +656,7 @@ test "gzip is the default" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test")
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert header(0, "Content-Encoding") == "gzip"
         let requests = http.ClientStubCtrl.requests()
         let raw: Vec<u8> = if requests[0].body is .Bytes { data } { data.clone() } else { [] }
@@ -681,7 +681,7 @@ test "a background flush sends on the interval and at flush_at" {
         }
         assert answer == 42
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
         let all: Vec<str> = []
         for i in 0..http.ClientStubCtrl.request_count() { all.push(names(i)) }
         assert std.text.join(all, ",") == "A,B,C,D"
@@ -696,7 +696,7 @@ test "tasks can capture through one client" {
         std.tasks.par_for(workers, { w =>
             for i in 0..25 { let _ = c.capture(named("$w-$i")) }
         })
-        c.shutdown()
+        let _ = c.shutdown()
         let total: u64 = 0
         for i in 0..http.ClientStubCtrl.request_count() { total = total + names(i).split(",").len() }
         assert total == 200
@@ -724,7 +724,7 @@ test "defaults fill only what the event leaves unset" {
         let _ = c.capture(named("A").with("plan", "pro").with("blocked", null).with_person_property("source", "call")
             .with_group("team", "sdk").with_option("cookieless_mode", null))
         let _ = c.capture(named("B").with("$$set", "not an object").with_option("cookieless_mode", false))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/plan") == "\"pro\""
         assert at(0, "batch/0/properties/region") == "\"eu\""
         assert at(0, "batch/0/properties/blocked") == "null"
@@ -750,7 +750,7 @@ test "personless defaults do not reach identify-style events" {
             let _ = c.capture(named("$$set"))
             let _ = c.capture(named("$$identify").with("$$process_person_profile", false))
             let _ = c.capture(named("Signed Up"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert at(0, "batch/0/options/process_person_profile") == "true"
             assert at(0, "batch/1/options/process_person_profile") == "false"
             assert at(0, "batch/2/options/process_person_profile") == "false"
@@ -766,8 +766,8 @@ test "a default that is not JSON is reported and skipped" {
         for _ in 0..200 { deep.push("]") }
         let nested = std.json.decode_value_bytes(deep, 300)?
         let c = Client.new("phc_test", Config { defaults: Defaults.new().with("deep", nested), ..config() })
-        assert c.capture(named("A")).is_some()
-        c.shutdown()
+        assert c.capture(named("A")).is_queued()
+        let _ = c.shutdown()
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("deep")
         assert at(0, "batch/0/properties/deep") == "absent"
     }
@@ -784,9 +784,9 @@ test "before_send sees the filled event and has the last word" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         provide { Rewrite } {
             let c = Client.new("phc_test", Config { compression: .None, defaults: Defaults.new().with("plan", "free") })
-            assert c.capture(named("Secret")).is_none()
-            assert (c.capture(named("A").with_person_property("own", 1u64)) ?? "") == U0
-            c.shutdown()
+            assert c.capture(named("Secret")).uuid().is_none()
+            assert (c.capture(named("A").with_person_property("own", 1u64)).uuid() ?? "") == U0
+            let _ = c.shutdown()
         }
         assert names(0) == "A"
         assert at(0, "batch/0/uuid") == "\"$U0\""
@@ -811,7 +811,7 @@ test "before_send can clear the person processing option" {
         provide { DropPersonOption } {
             let c = Client.new("phc_test", Config { defaults: Defaults.new().with("$$process_person_profile", false), ..config() })
             let _ = c.capture(named("$$identify"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert at(0, "batch/0/options/process_person_profile") == "absent"
             assert at(0, "batch/0/properties/saw_legacy") == "false"
             assert at(0, "batch/0/properties/$$process_person_profile") == "absent"
@@ -832,11 +832,11 @@ test "an event the hook leaves invalid is dropped alone" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         provide { BreakEvent } {
             let c = Client.new("phc_test", config())
-            assert c.capture(named("NoName")).is_none()
-            assert c.capture(named("NoId")).is_none()
-            let kept = c.capture(named("BadUuid")) ?? ""
-            let replaced = c.capture(named("Any")) ?? ""
-            c.shutdown()
+            assert c.capture(named("NoName")).uuid().is_none()
+            assert c.capture(named("NoId")).uuid().is_none()
+            let kept = c.capture(named("BadUuid")).uuid() ?? ""
+            let replaced = c.capture(named("Any")).uuid() ?? ""
+            let _ = c.shutdown()
             assert names(0) == "BadUuid,Replaced"
             assert at(0, "batch/0/uuid") == "\"$kept\""
             assert at(0, "batch/1/uuid") == "\"$replaced\""
@@ -851,7 +851,7 @@ test "a client needs only a token, and options can be named" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(" phc_test ")
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         let eu = Client.new("phc_test", host: "https://eu.i.posthog.com", compression: .None)
         let _ = eu.capture(named("B"))
         eu.shutdown()
@@ -869,7 +869,7 @@ test "the timeout covers every phase of a request" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test")
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         let quick = Client.new("phc_test", request_capture_timeout_ms: 1_234)
         let _ = quick.capture(named("A"))
         quick.shutdown()
@@ -890,7 +890,7 @@ test "the default threshold sends the hundredth event" {
         assert http.ClientStubCtrl.request_count() == 1
         assert names(0).split(",").len() == 100
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -901,7 +901,7 @@ test "zero thresholds behave as one" {
         let _ = c.capture(named("B"))
         assert names(0) == "A"
         assert names(1) == "B"
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -911,8 +911,8 @@ test "retries can be turned off and are capped at ten" {
         provide { Fakes, http.Client.Stub(.empty()), Script([down.clone() for _ in 0..20]) } {
             let c = Client.new("phc_test", Config { request_capture_max_retries: retries, ..config() })
             let _ = c.capture(named("A"))
-            c.flush()
-            c.shutdown()
+            let _ = c.flush()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == attempts
             assert Recorded.losses() == ["Exhausted 0 A:timeout"]
         }
@@ -927,7 +927,7 @@ test "a request that cannot succeed is sent once" {
         provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: kind.clone() }]) } {
             let c = Client.new("phc_test", config())
             let _ = c.capture(named("A"))
-            c.shutdown()
+            let _ = c.shutdown()
             assert http.ClientStubCtrl.request_count() == 1
             assert Recorded.losses() == ["Failed 0 A:$reason"]
         }
@@ -938,7 +938,7 @@ test "a token that cannot be a header is reported" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_a\nb", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 0
         assert Recorded.losses() == ["Failed 0 A:invalid_project_token"]
     }
@@ -948,10 +948,10 @@ test "the queue accepts events again after it drains" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { max_queue_size: 2, ..config() })
         for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
-        c.flush()
-        assert c.capture(named("D")).is_some()
+        let _ = c.flush()
+        assert c.capture(named("D")).is_queued()
         for name in ["E", "F"] { let _ = c.capture(named(name)) }
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(0) == "A,B"
         assert names(1) == "D,E"
         assert Recorded.warnings().len() == 2
@@ -966,9 +966,9 @@ test "events are sent without system randomness" {
     provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new("phc_test", config())
         std.sys.Clock.Test.set_step(std.time.millis(1))
-        let a = c.capture(named("A")) ?? ""
-        let b = c.capture(named("B")) ?? ""
-        c.shutdown()
+        let a = c.capture(named("A")).uuid() ?? ""
+        let b = c.capture(named("B")).uuid() ?? ""
+        let _ = c.shutdown()
         assert canonical_uuid(a).is_some() && canonical_uuid(b).is_some() && a != b
         assert http.ClientStubCtrl.request_count() == 2
         assert Recorded.losses().is_empty()
@@ -982,9 +982,9 @@ test "the default reporter writes one line per loss to stderr" {
     } {
         let c = Client.new("phc_test", config())
         for _ in 0..2 { let _ = c.capture(named("Secret").with("key", "value")) }
-        c.shutdown()
+        let _ = c.shutdown()
         Client.new("phx_secret").shutdown()
-        assert std.sys.Stdio.Capture.stderr_text()? == "posthog: 2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events\nposthog: this is a personal API key, not a project token; the client is disabled\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "posthog: 2 event(s) lost, the request failed (http_401) for /i/v1/analytics/events: the project token is wrong, or belongs to the other region: check `host`\nposthog: this is a personal API key, not a project token; the client is disabled: use the `phc_...` token from the project's settings\n"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }
@@ -998,7 +998,7 @@ test "reaching flush_at wakes the background flush before its interval" {
             while c.pending() > 0 && waited < 5_000 { std.sys.Clock.sleep(std.time.millis(5)); waited = waited + 5 }
             c.pending()
         }
-        c.shutdown()
+        let _ = c.shutdown()
         assert left == 0
         assert names(0) == "A,B"
     }
@@ -1017,7 +1017,7 @@ test "a background flush in an outage waits out the cooldown" {
         }
         assert requests == 1
         assert c.pending() == 3
-        c.shutdown()
+        let _ = c.shutdown()
         assert "${names(1)},${names(2)},${names(3)}" == "B,C,D"
         assert Recorded.losses() == ["Exhausted 503 A:http_503"]
     }
@@ -1037,7 +1037,7 @@ test "the last background flush gives up a retry in progress" {
         assert timer.elapsed_ms() < 5_000
         assert c.pending() == 4
         assert Recorded.losses().is_empty()
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "A,B,C,D"
         assert Recorded.losses().is_empty()
     }
@@ -1058,7 +1058,7 @@ test "a cancelled background flush does not start another batch" {
         assert http.ClientStubCtrl.requests()[0].timeout.total_ms <= 100
         assert c.pending() == 3
         assert Recorded.losses().is_empty()
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -1082,7 +1082,7 @@ test "a background flush delivers and passes on a failure of its body" {
         assert Recorded.losses() == ["Failed 400 A:http_400"]
         // The client still works on its own afterwards.
         let _ = c.capture(named("B"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "B"
     }
 }
@@ -1095,7 +1095,7 @@ test "identify, alias and group identify build their events" {
         let _ = c.capture(Event.group_identify("company", "acme").with_group_property("tier", "team").with_group_property("$$group_key", "literal"))
         let _ = c.capture(Event.group_identify("company", "bare").with_distinct_id("user-1"))
         let _ = c.capture(Event.identify(" ").with_person_property("a", 1u64))
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(0) == "$$identify,$$create_alias,$$groupidentify,$$groupidentify,$$identify"
         for i in ["0", "1", "2", "3"] { assert at(0, "batch/$i/options/process_person_profile") == "true" }
         assert at(0, "batch/0/distinct_id") == "\"user-1\""
@@ -1119,9 +1119,9 @@ test "an alias or group without its ids is dropped" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         for e in [Event.alias("", "a"), Event.alias("a", " "), Event.group_identify("", "k"), Event.group_identify("t", "")] {
-            assert c.capture(e.clone()).is_none()
+            assert c.capture(e.clone()).uuid().is_none()
         }
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() == 0
         assert Recorded.losses() == [
             "Local 0 $$create_alias:missing_distinct_id", "Local 0 $$create_alias:missing_distinct_id",
@@ -1149,7 +1149,7 @@ test "events left by a cancelled send are reported at shutdown" {
     provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: .Cancelled }]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert Recorded.losses().len() == 1
     }
 }
@@ -1158,7 +1158,7 @@ test "an alias follows a change of its distinct id" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(Event.alias("real", "other").with_distinct_id("pseudonym"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert !sent(0).contains("real")
     }
 }
@@ -1167,7 +1167,7 @@ test "an event without a person stays without one whatever the defaults" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", Config { defaults: Defaults.new().with_option("process_person_profile", true), ..config() })
         let _ = c.capture(Event.new("", "A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/options/process_person_profile") == "false"
     }
 }
@@ -1188,7 +1188,7 @@ test "defaults merge into every property that holds members" {
         let event = named("A")
         for key in ["$$set", "$$set_once", "$$groups", "$$group_set", "plain"] { event = event.with(key, json(r#"{"b":2}"#)) }
         let _ = c.capture(event)
-        c.shutdown()
+        let _ = c.shutdown()
         for key in ["$$set", "$$set_once", "$$groups", "$$group_set"] {
             assert at(0, "batch/0/properties/$key") == r#"{"b":2,"a":1}"#
         }
@@ -1200,7 +1200,7 @@ test "only an alias carries its distinct id in its properties" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A").with("distinct_id", "mine").with_distinct_id("user-2"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert at(0, "batch/0/properties/distinct_id") == "\"mine\""
         assert at(0, "batch/0/distinct_id") == "\"user-2\""
     }
@@ -1210,7 +1210,7 @@ test "a response that is not a success is never read as one" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(300, "{\"results\":{}}")]) } {
         let c = Client.new("phc_test", config())
         let _ = c.capture(named("A"))
-        c.shutdown()
+        let _ = c.shutdown()
         assert Recorded.losses() == ["Failed 300 A:http_300"]
         assert http.ClientStubCtrl.request_count() == 1
     }
@@ -1223,7 +1223,7 @@ test "the last background flush gives its requests no more than the shutdown tim
         c.with_background_flush() { let _ = c.capture(named("A")) }
         let timeout = http.ClientStubCtrl.requests()[0].timeout.total_ms
         assert timeout > 0 && timeout <= 5_000
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -1251,7 +1251,7 @@ priv layer CapturingClock(client: Client): std.sys.Clock needs { std.sys.Clock, 
 }
 
 priv fn flush_with_capturing_clock(client: Client) needs { Services } {
-    provide { CapturingClock(client) } { client.flush() }
+    provide { CapturingClock(client) } { let _ = client.flush() }
 }
 
 @timeout(ms: 10_000)
@@ -1262,7 +1262,7 @@ test "a flush does not wait for itself when its clock captures an event" {
         flush_with_capturing_clock(c)
         assert names(0) == "Read"
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -1291,7 +1291,7 @@ test "a background flush that passes on a wake sends nothing without its own dea
         assert names(0) == "A"
         let timeout = http.ClientStubCtrl.requests()[0].timeout.total_ms
         assert timeout > 0 && timeout <= 5_000
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -1299,7 +1299,7 @@ test "a background flush that passes on a wake sends nothing without its own dea
 priv layer CapturingHttp(client: Client): http.Client needs { http.Client, Services } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let _ = client.capture(named("Sent"))
-        client.flush()
+        let _ = client.flush()
         http.Client.open(req)?
     }
     ..
@@ -1318,7 +1318,7 @@ test "an HTTP client that captures while it sends does not stop the SDK" {
         assert http.ClientStubCtrl.request_count() == 1
         // Not lost, only left for the next flush.
         assert c.pending() == 1
-        c.shutdown()
+        let _ = c.shutdown()
         assert names(1) == "Sent"
         assert Recorded.losses().is_empty()
     }
@@ -1334,7 +1334,7 @@ test "a clock that captures during an automatic flush does not stop the SDK" {
         // An automatic flush reads the clock while it holds the permit, and this capture is due.
         let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
         flush_automatically_with_capturing_clock(c)
-        c.shutdown()
+        let _ = c.shutdown()
         assert http.ClientStubCtrl.request_count() > 0
         assert Recorded.losses().is_empty()
     }
@@ -1351,13 +1351,13 @@ priv layer ForkingHttp(client: Client): http.Client needs { http.Client, Service
 
 priv fn flush_in_task(client: Client) needs { Services, std.tasks.Tasks } {
     scope {
-        let task = fork { client.flush() }
+        let task = fork { let _ = client.flush() }
         std.tasks.Task.join_ok(move task)
     }
 }
 
 priv fn flush_with_forking_http(client: Client) needs { Services, std.tasks.Tasks } {
-    provide { ForkingHttp(client) } { client.flush() }
+    provide { ForkingHttp(client) } { let _ = client.flush() }
 }
 
 @timeout(ms: 20_000)
@@ -1368,7 +1368,7 @@ test "a flush in a task that a send waits for gives up" {
         flush_with_forking_http(c)
         assert names(0) == "A"
         assert c.pending() == 0
-        c.shutdown()
+        let _ = c.shutdown()
         assert Recorded.losses().is_empty()
     }
 }
@@ -1383,11 +1383,11 @@ test "a flush waits for another task's send for as long as that makes progress" 
             let first = fork { c.flush() }
             while http.ClientStubCtrl.request_count() == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
             let _ = c.capture(named("B"))
-            c.flush()
+            let _ = c.flush()
             assert http.ClientStubCtrl.request_count() == 3 && names(2) == "B"
             std.tasks.Task.join_ok(move first)
         }
-        c.shutdown()
+        let _ = c.shutdown()
     }
 }
 
@@ -1404,7 +1404,7 @@ test "a flush gives up on a send that only the shutdown timeout limits" {
         let c = Client.new("phc_test", Config { request_capture_timeout_ms: 0, shutdown_timeout_ms: 300, ..config() })
         capture_with_forking_http(c)
         assert names(0) == "A"
-        c.shutdown()
+        let _ = c.shutdown()
         assert Recorded.losses().is_empty()
     }
 }

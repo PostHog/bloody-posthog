@@ -4,16 +4,21 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.3", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "posthog" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+        // For stack traces and crash reports. Leave it out, and provide `posthog.Live`, to go without.
+        Dep {
+            name: "posthog.native"
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "native" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
-        // A direct dependency because the tests stub it.
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

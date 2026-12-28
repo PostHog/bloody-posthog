@@ -54,7 +54,7 @@ test "any event reaches the wire as valid JSON with its text intact" {
             let c = Client.new("phc_test", config())
             defer c.shutdown()
             let _ = c.capture(Event.new(id, name).with(key, value).with_person_property(key, value).with_group("team", id))
-            c.flush()
+            let _ = c.flush()
             let doc = std.json.Doc.parse(sent(0)) ?? return false
             let event = doc.root().get("batch") ?? return false
             let first = event.at(0) ?? return false
@@ -206,10 +206,10 @@ test "the queue never holds more than its limit, and loses nothing it accepted" 
             defer c.shutdown()
             let accepted: u64 = 0
             for step in steps {
-                if step == 0 { c.flush() } else if c.capture(named("E")).is_some() { accepted += 1 }
+                if step == 0 { c.flush() } else if c.capture(named("E")).is_queued() { accepted += 1 }
                 if c.pending() > limit { return false }
             }
-            c.flush()
+            let _ = c.flush()
             let arrived: u64 = 0
             for i in 0..http.ClientStubCtrl.request_count() { arrived += names(i).split(",").len() }
             arrived == accepted && Recorded.losses().is_empty()
@@ -308,18 +308,6 @@ test "stderr passes through the same however it is cut" {
     }
 }
 
-test "any bytes are read as binary headers without a trap" {
-    verify.property(seed: 13, trials: 400) { mut t =>
-        let bytes = t.bytes(200)
-        let header = Vec.filled<u8>(32, 0)
-        let _ = read_mach_o(header, bytes, 0x1000)
-        let segments = read_segments(bytes)
-        let _ = load_bias(segments, t.draw<u64>())
-        let _ = loaded_range(segments)
-        read_build_id(bytes).len() <= bytes.len() && elf_debug_id(bytes).len() == 36
-    }
-}
-
 test "a host never ends in a slash, and normalizing it twice changes nothing" {
     verify.property(seed: 14, trials: 300) { mut t =>
         let host = normalize_host(any_text(mut t))
@@ -408,12 +396,12 @@ test "through any outage each event ends delivered or reported lost, and shutdow
                     0 => c.flush(),
                     1 => std.sys.Clock.Test.advance(std.time.millis(900)),
                     2 => std.sys.Clock.Test.advance(std.time.millis(31_000)),
-                    _ => if c.capture(named("E$i")).is_some() { accepted.push("E$i") },
+                    _ => if c.capture(named("E$i")).is_queued() { accepted.push("E$i") },
                 }
                 within = within && c.pending() <= limit && c.state.with({ mut s => s.outside.is_empty() })
             }
             let before = std.sys.Clock.Test.reading()
-            c.shutdown()
+            let _ = c.shutdown()
             let took = std.sys.Clock.Test.reading() - before
             within && took <= timeout_ms * 1_000_000 && all_accounted_for(accepted, turns)
         }
@@ -440,7 +428,7 @@ test "captures leave an outage the time that the server asked for" {
             }
             let quiet = (if asked == 0 { 30 } else { std.num.min(asked, 30) }) * 1_000
             for i in 1..sent_at.len() { kept = kept && sent_at[i] - sent_at[i - 1] >= quiet && sent_at[i] - sent_at[i - 1] < quiet + 12_000 }
-            c.shutdown()
+            let _ = c.shutdown()
             kept && !sent_at.is_empty()
         }
     }
@@ -461,7 +449,7 @@ test "an exception carries the newest steps that fit, whole and in order" {
             let c = Client.new("phc_test", config())
             log_all(c, messages)
             let _ = c.capture_exception("boom", "user-1")
-            c.shutdown()
+            let _ = c.shutdown()
             // Counted from the newest, without the ones that no budget holds.
             let expected: Vec<str> = []
             let size: u64 = 0

@@ -2,23 +2,13 @@
 
 ## macOS and Linux
 
-Everything works. Stack traces on Linux need glibc and a build with `--symbols`: see [error-tracking.md](error-tracking.md#readable-stack-traces).
+Everything works. Stack traces and crash reports need the `posthog.native` package: see [error-tracking.md](error-tracking.md#stack-traces-and-crashes-need-posthognative). Stack traces on Linux also need glibc and a build with `--symbols`: see [error-tracking.md](error-tracking.md#readable-stack-traces).
 
 A desktop app or command-line tool on a person's own device is a client, not a server:
 
 - Set `disable_geoip: false` for the person's location.
 - The project token is public, so it may be in the binary. Never put a personal API key (`phx_...`) there.
-- Set `POSTHOG_RUNTIME=client` in its environment, for client flags. There is no config field for it. An app that people start themselves can answer it from a layer, provided inside `posthog.Live` around `Client.new`:
-
-```blood
-layer OnDevice: std.sys.Env needs { std.sys.Env } {
-    fn var(name: str) -> Option<str> {
-        if name == "POSTHOG_RUNTIME" { return .Some("client") }
-        std.sys.Env.var(name)
-    }
-    ..
-}
-```
+- Set `runtime: .Some(.Client)`, for client flags: `posthog.Client.new(token, disable_geoip: false, runtime: .Some(.Client))`. `POSTHOG_RUNTIME=client` in the environment does the same for a client without the field.
 
 ## Windows
 
@@ -34,11 +24,13 @@ Add `posthog.web` next to `posthog`, at the same tag. The `grants` stay the same
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.3", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
 ```
+
+`allow_ffi` is for its calls into JavaScript. Do not add `posthog.native`.
 
 Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [examples/web](../examples/web) has the whole module.
 
@@ -52,7 +44,7 @@ The target has to be `wasm32-unknown-unknown`. WASI builds have no network.
 
 ### Pick a loader
 
-Copy it from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.6.3/web) at the tag of the package. A loader of another version may miss imports.
+Copy it from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.7.0/web) at the tag of the package. A loader of another version may miss imports.
 
 | Runs in | Loader | Needs |
 |---|---|---|
@@ -70,8 +62,8 @@ With `posthog-async.js`:
 
 ### What is different
 
-- **Nothing is sent in the background.** `with_background_flush` sends when the queue is full and when its block ends, never on a timer. Call `flush` or `shutdown` in every export that captures: what is queued when the page closes is lost.
-- **There are no environment variables.** Pass the token and host as arguments. `POSTHOG_RELEASE_ID` has no effect. The runtime, client or server, is detected.
+- **Nothing is sent in the background.** `run` and `with_background_flush` send when the queue is full and when their block ends, never on a timer. Use `run`, or call `flush` or `shutdown`, in every export that captures: what is queued when the page closes is lost.
+- **There are no environment variables.** Pass the token and host as arguments to `Client.new`: `Client.from_env` gives a client that sends nothing, and `POSTHOG_DEBUG` and `POSTHOG_RELEASE_ID` have no effect. Use `debug: true` instead. The runtime, client or server, is detected.
 - In a browser set `disable_geoip: false`, since requests come from the person's own address. On Node and other servers leave the default.
 - The project token is visible to visitors, which is fine for `phc_...` and never for `phx_...`.
 - Caught errors have a type and message, but no stack trace. There is no `supervise`: a trap reaches JavaScript as a `WebAssembly.RuntimeError`, which this SDK does not report.

@@ -5,7 +5,10 @@ pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, 
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
 /// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
-pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.Live, Dyld, Glibc, Environment }
+///
+/// Errors have no stack trace, and `supervise` is not provided for. Both need the `posthog.native`
+/// package, whose `posthog.native.Live` takes the place of this bundle.
+pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.None }
 
 priv struct State {
     queue: std.VecDeque<Queued>,
@@ -35,6 +38,7 @@ pub struct Client {
     priv release_id: Option<str>,
     /// Whether this runs on a server, rather than on the device of the person it tracks.
     priv on_server: bool,
+    priv debug: bool,
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
@@ -47,7 +51,10 @@ pub struct Client {
 }
 
 /// `project_token` is the project's `phc_...` token. Never fails: an empty token or a personal API
-/// key (`phx_...`) gives a client that sends nothing.
+/// key (`phx_...`) gives a client that sends nothing, and says so through `Reporter.warn`.
+///
+/// Reads `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `POSTHOG_DEBUG` from the environment, and
+/// nothing else: see `Client.from_env` for the token and the host.
 ///
 ///     posthog.Client.new(token)
 ///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
@@ -56,29 +63,75 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
     config.max_batch_size = std.num.max(config.max_batch_size, 1)
     let enabled = !config.disabled
     if enabled && token.is_empty() {
-        Reporter.warn("no project token; the client is disabled")
+        Reporter.warn("no project token; the client is disabled: pass the project's `phc_...` token, or set POSTHOG_PROJECT_TOKEN and use `Client.from_env`")
         enabled = false
     } else if enabled && token.starts_with("phx_") {
-        Reporter.warn("this is a personal API key, not a project token; the client is disabled")
+        Reporter.warn("this is a personal API key, not a project token; the client is disabled: use the `phc_...` token from the project's settings")
         enabled = false
     }
     for key in config.defaults.unserializable {
         Reporter.warn("default `$key` cannot be written as JSON; events are sent without it")
     }
     let release_id = std.sys.Env.var("POSTHOG_RELEASE_ID") ?? ""
-    let runtime = std.sys.Env.var("POSTHOG_RUNTIME") ?? ""
+    let on_server = match config.runtime {
+        .Some(runtime) => runtime == .Server,
+        .None => (std.sys.Env.var("POSTHOG_RUNTIME") ?? "").trim() != "client",
+    }
+    let debug = config.debug || is_on(std.sys.Env.var("POSTHOG_DEBUG") ?? "")
+    let host = normalize_host(config.host)
+    if debug {
+        let state = if enabled { "ready" } else { "disabled" }
+        let runtime = if on_server { "server" } else { "client" }
+        Reporter.debug("client $state: host=$host runtime=$runtime flush_at=${config.flush_at} lib=$LIB_NAME/$LIB_VERSION")
+    }
     Client {
         project_token: token,
-        host: normalize_host(config.host),
+        host,
         config: move config,
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
-        on_server: runtime.trim() != "client",
+        on_server,
+        debug,
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
         steps: std.sync.Mutex.new(Steps {}),
         sending: std.sync.Semaphore.new(1),
         wake: std.sync.Channel.new<()>(1),
+    }
+}
+
+/// A client from the environment: `POSTHOG_PROJECT_TOKEN` and, when set, `POSTHOG_HOST`. Without
+/// a token it sends nothing, like `Client.new`.
+///
+/// For other settings, write
+/// `posthog.Client.new(posthog.project_token_from_env(), Config { flush_at: 20, ..posthog.Config.from_env() })`.
+pub fn Client.from_env() -> Client needs { Reporter, std.sys.Env } {
+    Client.new(project_token_from_env(), Config.from_env())
+}
+
+/// Runs `body` with `client`, flushing in the background, and shuts the client down when `body`
+/// ends, also by failing. This is all a program needs around its work:
+///
+///     pub fn main() {
+///         provide { posthog.Live } {
+///             posthog.run(posthog.Client.from_env()) { client => serve(client) }
+///         }
+///     }
+///
+/// It is `Client.with_background_flush` and `Client.shutdown` together, so `capture` never waits
+/// for the network, and the end takes at most twice `Config.shutdown_timeout_ms`.
+@inline
+pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R
+    needs { Services, std.tasks.Tasks } fails E {
+    defer client.shutdown()
+    // The body of `with_background_flush`, which the compiler cannot expand inside another block.
+    let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
+    let stopped = std.sync.Semaphore.new(0)
+    if has_threads() { client.state.with { mut s => s.background += 1 } }
+    scope {
+        let worker = fork { flush_loop(client, stop_at_ns, stopped) }
+        defer stop_background(client, stop_at_ns, stopped, move worker)
+        body(client)?
     }
 }
 
@@ -100,7 +153,11 @@ priv fn come_back(c: Client) {
 
 priv fn report_warning(c: Client, message: str) needs { Reporter } { call_out(c) { Reporter.warn(message) } }
 
-priv fn refuse(c: Client, name: str, reason: str) needs { Reporter } {
+priv fn report_debug(c: Client, message: str) needs { Reporter } {
+    if c.debug { call_out(c) { Reporter.debug(message) } }
+}
+
+priv fn refuse(c: Client, name: str, reason: LossReason) -> Captured needs { Reporter } {
     call_out(c) {
         Reporter.lost(Loss {
             kind: .Local,
@@ -108,46 +165,49 @@ priv fn refuse(c: Client, name: str, reason: str) needs { Reporter } {
             events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
         })
     }
+    .Refused { reason: reason.clone() }
 }
 
-/// Reports an event that cannot be sent.
-priv fn is_refused(c: Client, event: Event) -> bool needs { Reporter } {
-    if event.name.is_empty() {
-        refuse(c, "", "missing_event_name")
-        return true
-    }
-    if !event.invalid.is_empty() {
-        refuse(c, event.name, event.invalid)
-        return true
-    }
-    if event.unserializable {
-        refuse(c, event.name, "unserializable_property")
-        return true
-    }
-    false
+/// Reports an event that cannot be sent, and returns why.
+priv fn refusal(c: Client, event: Event) -> Option<Captured> needs { Reporter } {
+    if event.name.is_empty() { return .Some(refuse(c, "", .MissingEventName)) }
+    if event.invalid is .Some(reason) { return .Some(refuse(c, event.name, reason)) }
+    if event.unserializable { return .Some(refuse(c, event.name, .UnserializableProperty)) }
+    .None
 }
 
-/// Queues `event` and returns its uuid, or `None` when it was not accepted or `BeforeSend`
-/// dropped it. Never fails.
+/// What `Client.capture` did with an event.
+@derive(Eq, Show)
+pub enum Captured {
+    /// Queued under this uuid. It is not delivered yet: `Client.flush` reports that.
+    Queued { uuid: str },
+    /// The client sends nothing: `Config.disabled` is set, or it has no usable project token.
+    Disabled,
+    /// `BeforeSend` returned `None` for the event.
+    Dropped,
+    /// The event cannot be sent as it is, or the queue is full. `Reporter.lost` got it too.
+    Refused { reason: LossReason },
+}
+
+/// The uuid of a queued event.
+pub fn Captured.uuid(c: Captured) -> Option<str> {
+    if c is .Queued { uuid } { .Some(uuid.clone()) } else { .None }
+}
+
+pub fn Captured.is_queued(c: Captured) -> bool { c is .Queued { .. } }
+
+/// Queues `event` and says what became of it. Never fails, and never needs handling: write
+/// `let _ = client.capture(..)` where it is the last line of a block.
 ///
 /// The event that fills the queue to `Config.flush_at` sends the queue before returning, unless
-/// `with_background_flush` is running to do it on another task, or an outage made a flush stop
+/// `run` or `with_background_flush` does it on another task, or an outage made a flush stop
 /// within the last 30 seconds.
-pub fn Client.capture(c: Client, move event: Event) -> Option<str> needs { Services } {
+pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services } {
     // An outage can leave the queue full, and then no event is accepted that would send it.
     if c.state.with({ mut s => is_full(c, s) }) { send_if_due(c) }
-    let submitted = submit(c, move event, Shape {})
-    if submitted is .Queued { uuid } {
-        send_if_due(c)
-        .Some(uuid.clone())
-    } else { .None }
-}
-
-priv enum Submitted {
-    Queued { uuid: str },
-    /// `BeforeSend` dropped it.
-    Discarded,
-    Refused,
+    let captured = submit(c, move event, Shape {})
+    if captured is .Queued { .. } { send_if_due(c) }
+    captured
 }
 
 priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
@@ -177,9 +237,9 @@ priv fn wake_background(c: Client) -> bool needs { std.sys.Clock } {
 }
 
 /// Queues `event`, trimmed to `shape` before `BeforeSend` sees it.
-priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { Services } {
-    if !c.enabled { return .Refused }
-    if is_refused(c, event) { return .Refused }
+priv fn submit(c: Client, move event: Event, shape: Shape) -> Captured needs { Services } {
+    if !c.enabled { return .Disabled }
+    if refusal(c, event) is .Some(refused) { return refused }
     let uuid = new_uuid()
     if event.uuid is .Some(raw) {
         if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
@@ -188,12 +248,10 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id, c.on_server)
     attach_steps(c, mut assembled)
     trim(mut assembled, shape)
-    let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
-    if is_refused(c, final) { return .Refused }
-    if blank(final.distinct_id) {
-        refuse(c, final.name, "missing_distinct_id")
-        return .Refused
-    }
+    let .Some(final) = BeforeSend.before_send(move assembled) else { return .Dropped }
+    if refusal(c, final) is .Some(refused) { return refused }
+    if blank(final.distinct_id) { return refuse(c, final.name, .MissingDistinctId) }
+    let name = final.name.clone()
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
     let queued = call_out(c) { to_wire(move final, uuid) }
     let (accepted, warn) = c.state.with { mut s =>
@@ -207,10 +265,27 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
             (true, false)
         }
     }
-    if warn { report_warning(c, "the event queue is full; dropping new events") }
-    if !accepted { return .Refused }
+    if warn { report_warning(c, "the event queue is full; dropping new events: ${LossReason.QueueFull.hint() ?? ""}") }
+    if !accepted { return .Refused { reason: .QueueFull } }
+    report_debug(c, "queued `$name` as $uuid")
     .Queued { uuid }
 }
+
+/// What a `flush` or a `shutdown` did with the queue.
+@derive(Eq, Show)
+pub struct FlushReport {
+    /// Events that PostHog accepted.
+    pub sent: u64,
+    /// Events lost for good. `Reporter.lost` got each with its reason.
+    pub lost: u64,
+    /// Events still queued. After `shutdown` there are none.
+    pub queued: u64,
+    /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
+    pub stopped: Option<LossReason>,
+}
+
+/// Whether everything went out: nothing was lost and nothing is left.
+pub fn FlushReport.is_complete(r: FlushReport) -> bool { r.lost == 0 && r.queued == 0 }
 
 /// Events accepted and not yet delivered or lost.
 pub fn Client.pending(c: Client) -> u64 {
@@ -219,9 +294,28 @@ pub fn Client.pending(c: Client) -> u64 {
 
 /// Sends every event queued before the call, and returns once each is delivered or reported
 /// lost. When PostHog cannot be reached it stops after the first batch that is lost for that
-/// reason, and the rest stay queued. Never fails.
-pub fn Client.flush(c: Client) needs { Services } {
-    let _ = send_queue(c, deadline_in(std.u64.MAX), .Asked)
+/// reason, and the rest stay queued. Never fails. The report says how many events PostHog
+/// accepted, which is how a program checks that its events arrive.
+pub fn Client.flush(c: Client) -> FlushReport needs { Services } {
+    let done = send_queue(c, deadline_in(std.u64.MAX), .Asked)
+    FlushReport { sent: done.sent, lost: done.lost, queued: c.pending(), stopped: done.left.clone() }
+}
+
+/// What a send did.
+priv struct Sent {
+    /// Why events were left in the queue, as a shutdown reports it.
+    left: Option<LossReason> = .None,
+    sent: u64 = 0,
+    lost: u64 = 0,
+}
+
+/// Says what a send did. One that nobody asked for and that had nothing to do stays quiet.
+priv fn report_sent(c: Client, done: Sent, trigger: Trigger) needs { Reporter } {
+    if !c.debug { return }
+    if trigger is .Automatic && done.sent == 0 && done.lost == 0 && done.left.is_none() { return }
+    let what = if trigger is .Asked { "flush" } else { "automatic flush" }
+    let why = if done.left is .Some(reason) { ", stopped by ${reason.code()}" } else { "" }
+    report_debug(c, "$what: ${done.sent} event(s) sent, ${done.lost} lost, ${c.pending()} still queued$why")
 }
 
 priv fn flush_automatically(c: Client) needs { Services } {
@@ -241,36 +335,41 @@ priv fn note_progress(c: Client) { c.state.with { mut s => s.progress += 1 } }
 /// How much longer than its timeout a request may take before its send counts as stuck.
 priv const STUCK_GRACE_MS: u64 = 1_000
 
-/// Sends the queue. Returns why events were left in it, as a shutdown reports it.
-priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<str> needs { Services } {
+/// Sends the queue.
+priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent needs { Services } {
     // Called by the HTTP client or clock of a send, which would wait for itself. That send, or the
     // next one, takes the events.
     let job = std.tasks.job_id()
-    if c.state.with({ mut s => s.sender == job }) { return .None }
+    if c.state.with({ mut s => s.sender == job }) { return Sent {} }
     let losses: Vec<Loss> = []
     // A cancelled task must not wait for another task's retries, nor the only thread for itself.
     let seen = c.state.with { mut s => s.progress }
     let still_ms: u64 = 0
     while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
-        if !has_threads() || std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
+        if !has_threads() || std.tasks.scope_cancelled() { return Sent { left: .Some(.ShutdownCancelled) } }
         // A send that outlasts its request may be waiting for this task, which its HTTP client
         // started. The events stay queued. Without a request timeout there is no telling.
         let progress = c.state.with { mut s => s.progress }
         still_ms = if progress == seen { still_ms + CANCEL_POLL_MS } else { 0 }
         seen = progress
         let timeout_ms = c.config.request_capture_timeout_ms
-        if timeout_ms > 0 && still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .Some("shutdown_cancelled") }
+        if timeout_ms > 0 && still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return Sent { left: .Some(.ShutdownCancelled) } }
     }
     c.state.with { mut s => s.sender = job }
     let ready = trigger is .Asked || is_outage_over(c)
-    let left = if ready { drain(c, deadline, mut losses) } else { .None }
+    let sent: u64 = 0
+    let left: Option<LossReason> = if ready { drain(c, deadline, mut losses, mut sent) } else { .None }
     c.state.with { mut s => s.sender = 0 }
     c.sending.release(1)
+    let lost: u64 = 0
+    for loss in losses { lost = lost + loss.events.len() }
     call_out(c) { for loss in losses { Reporter.lost(loss) } }
-    left
+    let done = Sent { left, sent, lost }
+    report_sent(c, done, trigger)
+    done
 }
 
-priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>) -> Option<str> needs { Services } {
+priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64) -> Option<LossReason> needs { Services } {
     let work = c.state.with { mut s =>
         let taken = std.mem.replace(mut s.queue, std.VecDeque.new<Queued>())
         s.in_flight = taken.len()
@@ -280,16 +379,16 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>) -> Option<st
         let cancelled = std.tasks.scope_cancelled()
         if cancelled || left_ms(deadline) == 0 {
             requeue(c, [], mut work)
-            return .Some(if cancelled { "shutdown_cancelled" } else { "shutdown_timeout" })
+            return .Some(if cancelled { LossReason.ShutdownCancelled } else { LossReason.ShutdownTimeout })
         }
-        match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses) {
+        match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses, mut sent) {
             .Done => c.state.with { mut s =>
                 s.in_flight = work.len()
                 s.retry_at_ns = 0
             },
             .Cancelled { events } => {
                 requeue(c, events, mut work)
-                return .Some("shutdown_cancelled")
+                return .Some(.ShutdownCancelled)
             },
             .Outage { reason, cooldown_ms, kept } => {
                 let retry_at_ns = std.sys.Clock.now() + cooldown_ms * 1_000_000
@@ -404,17 +503,22 @@ priv fn flush_loop(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.syn
 
 /// Sends what is queued and releases the client. Takes at most `Config.shutdown_timeout_ms`, and
 /// reports what it could not send as lost.
-pub fn Client.shutdown(move c: Client) needs { Services } {
-    let left = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
-    if left is .Some(reason) {
+pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
+    let done = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
+    let abandoned: u64 = 0
+    if done.left is .Some(reason) {
         let queue = c.state.with { mut s => std.mem.replace(mut s.queue, std.VecDeque.new<Queued>()) }
         let events: Vec<LostEvent> = []
         while queue.pop_front() is .Some(e) { events.push(lost_event(e, reason)) }
+        abandoned = events.len()
         if !events.is_empty() { call_out(c) { Reporter.lost(Loss { kind: .Local, status: .None, events }) } }
     }
+    let out = FlushReport { sent: done.sent, lost: done.lost + abandoned, queued: 0, stopped: done.left.clone() }
+    report_debug(c, "shutdown: $abandoned queued event(s) given up")
     let Client { state, reported, steps, wake, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move reported)
     let _ = std.sync.Mutex.into_inner(move steps)
     std.sync.Channel.release(move wake)
+    out
 }

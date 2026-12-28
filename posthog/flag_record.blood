@@ -37,6 +37,8 @@ priv struct FlagsResponse {
     evaluated_at: Option<std.json.Value> = .None,
     /// Errors that apply to every read, as `$feature_flag_error` names them.
     errors: Vec<str> = [],
+    /// The first of them, as `FeatureFlagEvaluations.error` gives it.
+    failure: Option<FlagsError> = .None,
     minimal_events: bool = false,
 }
 
@@ -189,13 +191,17 @@ priv fn read_flags(body: [u8], wanted: Option<Vec<str>>) -> Option<FlagsResponse
     if member(root, "evaluatedAt") is .Some(at) { response.evaluated_at = .Some(at.to_value()) }
     if member(root, "minimalFlagCalledEvents") is .Some(on) { response.minimal_events = on.as_bool() ?? false }
     if member(root, "errorsWhileComputingFlags") is .Some(bad) {
-        if bad.as_bool() ?? false { response.errors.push("errors_while_computing_flags") }
+        if bad.as_bool() ?? false {
+            response.errors.push(FlagsError.ErrorsWhileComputing.code())
+            response.failure = .Some(.ErrorsWhileComputing)
+        }
     }
     if member(root, "quotaLimited") is .Some(limited) {
         for i in 0..limited.len() {
             if limited.at(i) is .Some(name) {
                 if (name.as_str() ?? "") == "feature_flags" {
-                    response.errors.push("quota_limited")
+                    response.errors.push(FlagsError.QuotaLimited.code())
+                    response.failure = .Some(.QuotaLimited)
                     return .Some(response)
                 }
             }

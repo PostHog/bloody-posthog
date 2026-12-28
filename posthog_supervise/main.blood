@@ -2,7 +2,7 @@
 namespace posthog_supervise
 
 pub fn main() -> u8 {
-    provide { posthog.Live } { run(std.os.args()) }
+    provide { posthog.native.Live } { run(std.os.args()) }
 }
 
 /// Returns the program's status, or a shell's: 2 for wrong usage, 127 when the program is not
@@ -13,10 +13,9 @@ fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServ
         return 2
     }
     let name = std.path.file_name(command[0]) ?? command[0].clone()
-    let token = std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? ""
-    let host = std.sys.Env.var("POSTHOG_HOST") ?? ""
+    let config = posthog.Config { defaults: posthog.Defaults.new().with("program", name), ..posthog.Config.from_env() }
     try {
-        posthog.supervise_program(command, token, host: host, defaults: posthog.Defaults.new().with("program", name))?
+        posthog.supervise_program(command, posthog.project_token_from_env(), move config)?
     } catch {
         std.sys.IoError { kind, .. } => {
             let missing = kind == .NotFound
