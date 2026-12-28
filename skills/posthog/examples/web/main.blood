@@ -6,12 +6,14 @@ namespace app
 @derive(Copy, Show)
 enum PayError { Declined { code: u32 } }
 
-fn pay() fails { PayError } { fail .Declined { code: 51 } }
+fn pay(amount: u32) fails { PayError } {
+    if amount == 0 { fail .Declined { code: 51 } }
+}
 
 /// Returns whether the person got the new checkout. The token and host are arguments because
 /// WebAssembly has no environment variables.
 @export("checkout")
-pub fn checkout(token: [u8], host: [u8], user: [u8]) -> bool {
+pub fn checkout(token: [u8], host: [u8], user: [u8], amount: u32) -> bool {
     provide { posthog.web.Live } {
         let user_id = std.text.from_utf8_lossy(user)
         // In a browser `disable_geoip: false` locates the person. Leave it out on a server.
@@ -20,8 +22,13 @@ pub fn checkout(token: [u8], host: [u8], user: [u8]) -> bool {
         defer client.shutdown()
         let flags = client.evaluate_flags(posthog.FlagContext.new(user_id))
         let is_new = flags.is_enabled("new-checkout")
-        try { pay()? } catch { e => { let _ = client.capture_exception(e, user_id) }, }
-        let _ = client.capture(posthog.Event.new(user_id, "Checked Out").with_flags(flags))
+        try { pay(amount)? } catch {
+            e => {
+                let _ = client.capture_exception(e, user_id)
+                return is_new
+            },
+        }
+        let _ = client.capture(posthog.Event.new(user_id, "Checked Out").with("amount", amount).with_flags(flags))
         is_new
     }
 }

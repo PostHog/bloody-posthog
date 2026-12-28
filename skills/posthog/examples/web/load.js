@@ -19,6 +19,7 @@ export async function load(module) {
 
   const checkout = posthog.wrap(app.checkout);
   return {
-    checkout: async (token, host, user) => Boolean(await checkout(...pass(token), ...pass(host), ...pass(user))),
+    checkout: async (token, host, user, amount) =>
+      Boolean(await checkout(...pass(token), ...pass(host), ...pass(user), amount)),
   };
 }
