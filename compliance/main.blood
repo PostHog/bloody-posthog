@@ -66,11 +66,17 @@ struct Report {
 shareable service Ledger {
     fn drops() -> Vec<Drop>
     fn lines() -> Vec<str>
+    fn traffic() -> Traffic
+    /// Notes an answer to a capture request, or `error` when there was none.
+    fn note_request(retry: bool, error: Option<str>)
     /// Drops what was recorded, and makes `BeforeSend` set each member of `set_properties`.
     fn restart(set_properties: std.json.Value)
 }
 
-struct Entries { drops: Vec<Drop> = [], lines: Vec<str> = [], set_properties: std.json.Value = .Null }
+struct Entries { drops: Vec<Drop> = [], lines: Vec<str> = [], traffic: Traffic = Traffic {}, set_properties: std.json.Value = .Null }
+
+/// What the capture requests did, as the wire shows it.
+struct Traffic { retries: u64 = 0, last_error: Option<str> = .None }
 
 layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
     let entries: std.sync.Shared<std.sync.Mutex<Entries>> = std.sync.Shared.new_mutex<Entries>(Entries {})
@@ -85,6 +91,13 @@ layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
     fn warn(message: str) { std.sync.Shared.with_mutex(entries, { mut s => s.lines.push(message.clone()) }) }
     fn drops() -> Vec<Drop> { std.sync.Shared.with_mutex(entries, { mut s => s.drops.clone() }) }
     fn lines() -> Vec<str> { std.sync.Shared.with_mutex(entries, { mut s => s.lines.clone() }) }
+    fn traffic() -> Traffic { std.sync.Shared.with_mutex(entries, { mut s => s.traffic.clone() }) }
+    fn note_request(retry: bool, error: Option<str>) {
+        std.sync.Shared.with_mutex(entries, { mut s =>
+            if retry { s.traffic.retries += 1 }
+            if error.is_some() { s.traffic.last_error = error.clone() }
+        })
+    }
     fn restart(set_properties: std.json.Value) {
         std.sync.Shared.with_mutex(entries, { mut s => s = Entries { set_properties: set_properties.clone() } })
     }
@@ -97,7 +110,24 @@ layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
     }
 }
 
-struct Session { client: Option<posthog.Client>, captured: u64 = 0 }
+/// Counts the SDK's capture requests on their way out. Flags requests have no attempt.
+layer Counted: http.Client needs { http.Client, Ledger } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let .Some(attempt) = req.headers.get("PostHog-Attempt") else { return http.Client.open(req)? }
+        let retry = attempt != "1"
+        let answer = try { http.Client.open(req)? } catch {
+            e => {
+                Ledger.note_request(retry, .Some("no response"))
+                fail e
+            },
+        }
+        Ledger.note_request(retry, if answer.is_ok() { .None } else { .Some("HTTP ${answer.status}") })
+        answer
+    }
+    ..
+}
+
+struct Session { client: Option<posthog.Client>, captured: u64 = 0, accepted: u64 = 0 }
 
 fn new_session() -> std.sync.Mutex<Session> { std.sync.Mutex.new(Session { client: .None }) }
 
@@ -143,6 +173,7 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
         }
         let defaults = posthog.Config {}
         s.captured = 0
+        s.accepted = 0
         close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(req.api_key, posthog.Config {
             host: req.host.clone(),
             flush_at: req.flush_at ?? defaults.flush_at,
@@ -190,7 +221,9 @@ fn capture(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response n
     if req.uuid is .Some(uuid) { event = event.with_uuid(uuid) }
     let uuid = session.with { mut s =>
         s.captured = s.captured + 1
-        with_client(mut s, Option<str>.None, { c => c.capture(move event) })
+        let uuid = with_client(mut s, Option<str>.None, { c => c.capture(move event) })
+        if uuid.is_some() { s.accepted = s.accepted + 1 }
+        uuid
     }
     http.Response.json(200, Done { success: true, uuid, events_flushed: 0 })
 }
@@ -241,16 +274,19 @@ fn read_flag(session: view std.sync.Mutex<Session>, body: [u8], payload: bool) -
 }
 
 fn report(session: view std.sync.Mutex<Session>) -> http.Response needs { Ledger } {
-    let (pending, captured) = session.with { mut s =>
-        (with_client(mut s, 0u64, { c => c.pending() }), s.captured)
+    let (pending, captured, accepted) = session.with { mut s =>
+        (with_client(mut s, 0u64, { c => c.pending() }), s.captured, s.accepted)
     }
     let drops = Ledger.drops()
+    // An event refused by `capture` was never accepted, and its drop has no uuid.
+    let lost = drops.filter({ d => !d.uuid.is_empty() }).len()
+    let Traffic { retries, last_error } = Ledger.traffic()
     http.Response.json(200, Report {
         pending_events: pending,
         total_events_captured: captured,
-        total_events_sent: captured - std.num.min(captured, pending + drops.len()),
-        total_retries: 0,
-        last_error: .None,
+        total_events_sent: std.u64.saturating_sub(accepted, pending + lost),
+        total_retries: retries,
+        last_error,
         reported_drops: drops,
         log_lines: Ledger.lines(),
     })
@@ -294,6 +330,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
                 session.with { mut s =>
                     close_client(std.mem.replace(mut s.client, .None))
                     s.captured = 0
+                    s.accepted = 0
                 }
                 Ledger.restart(.Null)
                 done()
@@ -306,7 +343,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide {
         std.sys.Host, http.DnsLookup, Recorder, posthog.StackTrace.None,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        Adapter,
+        Counted, Adapter,
     } {
         let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
         std.sys.Stdio.eprintln("posthog-blood adapter on port $port")
