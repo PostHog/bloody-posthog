@@ -72,6 +72,10 @@ mkdir "$work/shared/network"
 printf 'Package {\n    name: "network"\n    deps: [Dep { name: "http", source: .Blood }]\n}\n' > "$work/shared/network/package.blood"
 sed -i.bak 's/members: \["app"\]/members: ["app","network"]/' "$work/shared/workspace.blood"
 "$skill/scripts/check-install.sh" "$work/shared/app"
+# And with one member on a line.
+awk '/members:/ { print "    members: ["; print "        \"app\""; print "        \"network\""; print "    ]"; next } { print }' \
+  "$work/shared/workspace.blood" > "$work/shared/lines" && mv "$work/shared/lines" "$work/shared/workspace.blood"
+"$skill/scripts/check-install.sh" "$work/shared/app"
 # A dependency of the tests alone does not install the SDK for the program.
 mkdir "$work/tests-only"
 sed -e 's/^    deps: \[/    test_deps: [/' package.blood > "$work/tests-only/package.blood"

@@ -96,8 +96,12 @@ BEGIN {
   # What the program itself may use. A dependency of its tests alone is not installed for it.
   package = list(load(ARGV[1]), "deps")
   if (mode == "members") {
-    count = split(list(load(ARGV[1]), "members"), names, ",")
-    for (i = 1; i <= count; i++) { gsub(/^[ \t]*"|"[ \t]*$/, "", names[i]); if (names[i] != "") print names[i] }
+    # Each quoted name, whether commas or line breaks separate them.
+    rest = list(load(ARGV[1]), "members")
+    while (match(rest, /"[^"]*"/)) {
+      print substr(rest, RSTART + 1, RLENGTH - 2)
+      rest = substr(rest, RSTART + RLENGTH)
+    }
     exit
   }
   if (mode == "has_http") { exit block(package, "Dep", "name: \"http\"") == "" }
