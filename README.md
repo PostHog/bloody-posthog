@@ -6,7 +6,7 @@ A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analy
 
 ## Coding agents
 
-[`skills/posthog`](skills/posthog/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags and error tracking on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It has a script that checks the install, `scripts/check-install.sh`.
+[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags and error tracking on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
 
 ## Install
 
@@ -34,7 +34,7 @@ Package {
 
 The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. The SDK is tested with Blood 0.0.25.
 
-`skills/posthog/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
+`posthog/skill/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
 
 Stack traces and crash reports call into the operating system, so they are in a package of their own: see [Stack traces and crashes](#stack-traces-and-crashes).
 
@@ -54,7 +54,7 @@ pub fn main() {
 }
 ```
 
-- `Client.new()` takes the project token from `POSTHOG_PROJECT_TOKEN` and the host from `POSTHOG_HOST`. What you pass in code wins: `Client.new(token, host: "https://eu.i.posthog.com")`.
+- `Client.new()` takes the project token from `POSTHOG_PROJECT_TOKEN` and the host from `POSTHOG_HOST`. What you pass in code wins: `Client.new(project_token: token, host: "https://eu.i.posthog.com")`.
 - `run` sends the queue from another task while its block runs, and shuts the client down when the block ends. `capture` then never waits for the network.
 - `capture` queues the event and says what became of it: `.Queued { uuid }`, `.Disabled`, `.Dropped` by `BeforeSend`, or `.Refused { reason }`. It never fails.
 - Functions that capture declare `needs { posthog.Services }`. `posthog.Live` gives `main` the network, clock and other machine access the SDK uses; Blood requires that line.
@@ -90,7 +90,7 @@ assert report.is_complete() && report.sent == 1
 `run` is `with_background_flush` and `shutdown` together. A program that needs them apart, for example to create the client in one place and use it in another, writes:
 
 ```blood
-let client = posthog.Client.new(token)
+let client = posthog.Client.new(project_token: token)
 defer client.shutdown()
 let _ = client.capture(posthog.Event.new("user-1", "Signed Up"))
 ```
@@ -136,16 +136,17 @@ Write `$$` for a dollar sign in a Blood string: `"$$session_id"`.
 
 ### Config
 
-Every argument is optional. Without a token in the code, the client reads `POSTHOG_PROJECT_TOKEN`. Without one there either, or with a personal API key (`phx_`), it sends nothing.
+Every setting has a name and is optional. Without a `project_token` in the code, the client reads `POSTHOG_PROJECT_TOKEN`. Without one there either, or with a personal API key (`phx_`), it sends nothing.
 
 ```blood
-let client = posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+let client = posthog.Client.new(project_token: token, host: "https://eu.i.posthog.com", flush_at: 20)
 ```
 
-To change a setting and still take the token from the environment, pass an empty token: `posthog.Client.new("", flush_at: 20)`.
+`posthog.Client.new(flush_at: 20)` changes a setting and still takes the token from the environment.
 
 | Field | Default | |
 | --- | --- | --- |
+| `project_token` | `POSTHOG_PROJECT_TOKEN` | the project's `phc_...` token |
 | `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | for EU projects, `https://eu.i.posthog.com` |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush` |
@@ -241,7 +242,7 @@ A layer can only borrow the client from a function that takes it, so provide it 
 ```blood
 pub fn main() {
     provide { posthog.Live, std.Log.Null, log.Stderr(.{}) } {
-        let client = posthog.Client.new(std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "")
+        let client = posthog.Client.new()
         defer client.shutdown()
         run_app(client)
     }
@@ -302,11 +303,11 @@ pub fn main() -> u8 {
 }
 ```
 
-`supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same arguments as `Client.new` and reads the same environment variables, so give both the same token and `host`, or neither.
+`supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same settings as `Client.new` and reads the same environment variables, so give both the same token and `host`, or neither.
 
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
 - The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
-- The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(token, defaults: ...) { ... }`.
+- The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
 - `SIGKILL`, which an out-of-memory kill uses, is not reported.
 
 #### Without changing the program
@@ -356,7 +357,7 @@ Only error tracking is limited on Windows:
 
 ```blood
 let client = posthog.Client.new(
-    token,
+    project_token: token,
     defaults: posthog.Defaults.new().with("region", "eu").with_option("process_person_profile", false),
 )
 ```
@@ -405,7 +406,7 @@ layer Alerts: posthog.Reporter {
 }
 ```
 
-`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. `warn` receives everything else as text: a failed flags request, a token that disables the client, or a full queue, once for as long as it stays full and not for every event it refuses. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
+`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. An event that a full queue refuses arrives in `lost` too, with the reason `.QueueFull`. `warn` receives everything else as text: a failed flags request, a token that disables the client, and once for as long as it stays full, a full queue. The default reporter writes that one line and none for the refused events. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 
@@ -417,7 +418,7 @@ Provide `posthog.Test` instead of `posthog.Live`. Nothing leaves the process: a 
 test "a checkout is captured with its flag" {
     provide { posthog.Test } {
         posthog.Test.set_flag("new-checkout", true)
-        let client = posthog.Client.new("phc_test")
+        let client = posthog.Client.new(project_token: "phc_test")
         assert checkout(client, "user-1", 5)
         assert client.shutdown().is_complete()
         let events = posthog.Test.events_named("Checked Out")
@@ -459,7 +460,7 @@ Provide `posthog.web.Live` instead of `posthog.Live`. The rest of the API is the
 @export("checkout")
 pub fn checkout(token: [u8], user: [u8]) {
     provide { posthog.web.Live } {
-        let client = posthog.Client.new(std.text.from_utf8_lossy(token), disable_geoip: false)
+        let client = posthog.Client.new(project_token: std.text.from_utf8_lossy(token), disable_geoip: false)
         defer client.shutdown()
         let _ = client.capture(posthog.Event.new(std.text.from_utf8_lossy(user), "Checked Out"))
     }

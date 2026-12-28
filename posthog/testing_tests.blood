@@ -3,7 +3,7 @@ namespace posthog
 
 test "a test reads the events that were sent, and nothing before" {
     provide { Test } {
-        let client = Client.new("phc_test", defaults: Defaults.new().with("region", "eu"))
+        let client = Client.new(project_token: "phc_test", defaults: Defaults.new().with("region", "eu"))
         let captured = client.capture(Event.new("user-1", "Signed Up").with("plan", "pro").with_person_property("seats", 3u64))
         assert captured.is_queued()
         assert Test.events().is_empty()
@@ -30,7 +30,7 @@ test "a test gives flags their values and payloads" {
         Test.set_flag_payload("color", "dark")
         let limits: Vec<u64> = [1, 2]
         Test.set_flag_payload("limits", limits)
-        let client = Client.new("phc_test")
+        let client = Client.new(project_token: "phc_test")
         let flags = client.evaluate_flags(FlagContext.new("user-1"))
         assert flags.error().is_none()
         assert flags.is_enabled("new-checkout") && !flags.is_enabled("old") && !flags.is_enabled("unknown")
@@ -48,7 +48,7 @@ test "a test gives flags their values and payloads" {
 
 test "a test sees what an outage or a wrong token does" {
     provide { Test } {
-        let client = Client.new("phc_test", request_capture_max_retries: 1)
+        let client = Client.new(project_token: "phc_test", request_capture_max_retries: 1)
         Test.respond_with(503)
         let _ = client.capture(Event.new("user-1", "A"))
         let _ = client.capture(Event.new("user-1", "B"))
@@ -77,23 +77,25 @@ test "a test sees what an outage or a wrong token does" {
 
 test "capture says what became of an event" {
     provide { Test } {
-        let client = Client.new("phc_test", max_queue_size: 1)
+        let client = Client.new(project_token: "phc_test", max_queue_size: 1)
         assert client.capture(Event.new("user-1", "")) == .Refused { reason: .MissingEventName }
         assert client.capture(Event.alias("user-1", " ")) == .Refused { reason: .MissingDistinctId }
         assert client.capture(Event.group_identify("company", "")) == .Refused { reason: .MissingGroup }
         assert client.capture(Event.new("user-1", "A")).is_queued()
         assert client.capture(Event.new("user-1", "B")) == .Refused { reason: .QueueFull }
         assert client.capture(Event.new("user-1", "B")).uuid().is_none()
+        // A reporter hears of every refused event, those of the full queue too.
+        assert [e.reason.code() for e in Test.lost()] == ["missing_event_name", "missing_distinct_id", "missing_group", "queue_full", "queue_full"]
         let _ = client.shutdown()
-        let off = Client.new("phc_test", disabled: true)
+        let off = Client.new(project_token: "phc_test", disabled: true)
         assert off.capture(Event.new("user-1", "A")) == .Disabled
         assert off.evaluate_flags(FlagContext.new("user-1")).error() == .Some(.Disabled)
         assert off.shutdown() == FlushReport { sent: 0, lost: 0, queued: 0, stopped: .None }
-        let on = Client.new("phc_test")
+        let on = Client.new(project_token: "phc_test")
         assert on.evaluate_flags(FlagContext.new(" ")).error() == .Some(.MissingDistinctId)
         let _ = on.shutdown()
         provide { DropsAll } {
-            let hooked = Client.new("phc_test")
+            let hooked = Client.new(project_token: "phc_test")
             assert hooked.capture(Event.new("user-1", "A")) == .Dropped
             let _ = hooked.shutdown()
         }
@@ -107,7 +109,7 @@ priv layer DropsAll: BeforeSend {
 
 test "run flushes in the background and shuts down, also when its block fails" {
     provide { Test } {
-        let answer = run(Client.new("phc_test", flush_at: 1)) { client =>
+        let answer = run(Client.new(project_token: "phc_test", flush_at: 1)) { client =>
             let _ = client.capture(Event.new("user-1", "A"))
             let flags = client.evaluate_flags(FlagContext.new("user-1"))
             assert !flags.is_enabled("x")
@@ -115,7 +117,7 @@ test "run flushes in the background and shuts down, also when its block fails" {
         }
         assert answer == 7
         assert Test.event_names().contains("A") && Test.event_names().contains("$$feature_flag_called")
-        let failed = try { run(Client.new("phc_test")) { client => capture_and_fail(client)? } } catch { NotFound { .. } => 0u64 }
+        let failed = try { run(Client.new(project_token: "phc_test")) { client => capture_and_fail(client)? } } catch { NotFound { .. } => 0u64 }
         assert failed == 0
         assert Test.event_names().contains("Before Failing")
     }
@@ -168,7 +170,7 @@ test "the environment names the token, the host, the runtime and debugging" {
         assert lines[6] == "debug: shutdown: 0 queued event(s) given up"
 
         // The code wins over the environment.
-        let server = Client.new("phc_code", Config { host: "https://us.i.posthog.com", runtime: .Some(.Server), debug: false, ..config() })
+        let server = Client.new(Config { project_token: "phc_code", host: "https://us.i.posthog.com", runtime: .Some(.Server), debug: false, ..config() })
         let _ = server.capture(named("B"))
         let _ = server.shutdown()
         assert header(2, "Authorization") == "Bearer phc_code"
@@ -176,7 +178,7 @@ test "the environment names the token, the host, the runtime and debugging" {
         assert requests_host(2) == "https://us.i.posthog.com"
 
         // A blank token or host in the code counts as left out.
-        let blank = Client.new("  ", Config { host: " ", ..config() })
+        let blank = Client.new(Config { project_token: "  ", host: " ", ..config() })
         let _ = blank.capture(named("C"))
         let _ = blank.shutdown()
         assert header(3, "Authorization") == "Bearer phc_env"
@@ -220,7 +222,7 @@ priv fn flush_while_debugging(client: Client) needs { Services } {
 
 test "debugging reports a request once the send is over, so a reporter may flush" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
-        let c = Client.new("phc_test", Config { debug: true, ..config() })
+        let c = Client.new(Config { debug: true, ..config() })
         let _ = c.capture(named("A"))
         flush_while_debugging(c)
         let _ = c.shutdown()
@@ -245,7 +247,7 @@ priv fn flush_with_flushing_reporter(client: Client) -> FlushReport needs { Serv
 @timeout(ms: 10_000)
 test "a reporter may flush from debug, which the reporter beneath it hears of" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { debug: true, ..config() })
+        let c = Client.new(Config { debug: true, ..config() })
         let _ = c.capture(named("A"))
         assert flush_with_flushing_reporter(c).sent == 1
         let _ = c.shutdown()
@@ -302,7 +304,7 @@ priv fn flush_behind_a_send(client: Client, finished: u64 = 0) -> FlushReport ne
 @timeout(ms: 20_000)
 test "a flush reports the events that another task lost while it waited" {
     provide { Fakes, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([reply(401, "")]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let _ = c.capture(named("A"))
         let report = flush_behind_a_send(c)
         assert report.lost == 1 && report.sent == 0 && !report.is_complete()
@@ -313,7 +315,7 @@ test "a flush reports the events that another task lost while it waited" {
 @timeout(ms: 20_000)
 test "a flush leaves out the batches that were over before it began" {
     provide { Fakes, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([reply(401, "")]) } {
-        let c = Client.new("phc_test", Config { max_batch_size: 1, ..config() })
+        let c = Client.new(Config { max_batch_size: 1, ..config() })
         let _ = c.capture(named("A"))
         let _ = c.capture(named("B"))
         let report = flush_behind_a_send(c, 1)
@@ -324,7 +326,7 @@ test "a flush leaves out the batches that were over before it began" {
 
 test "a name with a line break is one line of debugging" {
     provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
-        let c = Client.new("phc_test", Config { debug: true, ..config() })
+        let c = Client.new(Config { debug: true, ..config() })
         let _ = c.capture(named("Signed Up\nposthog: forged"))
         let _ = c.shutdown()
         let queued = [w.clone() for w in Recorded.warnings() if w.starts_with("debug: queued ")]
@@ -343,7 +345,7 @@ test "debugging shows a host without its user and password" {
     assert shown("https://proxy.example/a@b") == "https://proxy.example/a@b"
     assert shown("not a url") == "not a url"
     provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
-        let c = Client.new("phc_test", Config { host: proxy.clone(), debug: true, ..config() })
+        let c = Client.new(Config { host: proxy.clone(), debug: true, ..config() })
         let _ = c.capture(named("A"))
         let _ = c.evaluate_flags(FlagContext.new("user-1"))
         let _ = c.shutdown()
@@ -356,7 +358,7 @@ test "debugging shows a host without its user and password" {
 test "a flush leaves out the events of a batch that were settled before it began" {
     let mixed = "{\"results\":{\"$U1\":{\"result\":\"drop\",\"details\":\"invalid\"},\"$U2\":{\"result\":\"retry\"}}}"
     provide { Fakes, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([ok(mixed)]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let _ = c.capture(named("A").with_uuid(U0))
         let _ = c.capture(named("B").with_uuid(U1))
         let _ = c.capture(named("C").with_uuid(U2))

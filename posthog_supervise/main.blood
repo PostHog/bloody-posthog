@@ -14,7 +14,7 @@ fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServ
     }
     let name = std.path.file_name(command[0]) ?? command[0].clone()
     try {
-        posthog.supervise_program(command, "", defaults: posthog.Defaults.new().with("program", name))?
+        posthog.supervise_program(command, defaults: posthog.Defaults.new().with("program", name))?
     } catch {
         std.sys.IoError { kind, .. } => {
             let missing = kind == .NotFound

@@ -22,7 +22,7 @@ priv bundle NoStackFakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std
 
 test "a caught error is captured with the stack of the caller" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         assert c.capture_exception(PayError.Declined { code: 51 }, "user-1").is_queued()
         let _ = c.shutdown()
         assert names(0) == "$$exception"
@@ -43,7 +43,7 @@ test "a caught error is captured with the stack of the caller" {
 
 test "without a stack or a person, the event says neither" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let _ = c.capture_exception("the card was declined")
         let _ = c.shutdown()
         assert at(0, "batch/0/options/process_person_profile") == "false"
@@ -54,7 +54,7 @@ test "without a stack or a person, the event says neither" {
 
 test "an exception event takes context, and only the SDK sets its reserved properties" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { defaults: Defaults.new().with("$$exception_source", "mine").with("region", "eu"), ..config() })
+        let c = Client.new(Config { defaults: Defaults.new().with("$$exception_source", "mine").with("region", "eu"), ..config() })
         let _ = c.capture(Event.exception(PayError.Offline).with_distinct_id("user-1").with("cart", 7u64)
             .with("$$exception_level", "mine").with("$$exception_list", 1u64)
             .with_exception_level(.Warning).with_exception_type("Payment").with_fingerprint("payments"))
@@ -234,9 +234,9 @@ test "an uncaught failure is read by name" {
 test "the end of a supervised program becomes a fatal exception" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
         let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.g (0x5010)\n  #1 0x99999\n"
-        report_exit("phc_test", config(), .Code { code: 101 }, text, .Some(0x5000))
-        report_exit("phc_test", config(), .Code { code: 101 }, text, .None)
-        report_exit("phc_test", config(), .Code { code: 0 }, text, .Some(0x5000))
+        report_exit(config(), .Code { code: 101 }, text, .Some(0x5000))
+        report_exit(config(), .Code { code: 101 }, text, .None)
+        report_exit(config(), .Code { code: 0 }, text, .Some(0x5000))
         assert http.ClientStubCtrl.request_count() == 2
         let p = "batch/0/properties"
         assert at(0, "$p/$$exception_level") == "\"fatal\""
@@ -295,12 +295,12 @@ test "only the end of a long stderr is kept, and all of it is shown" {
 test "the end of another program is reported without this program's image" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
         let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.f (0x1100)\n"
-        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
-        assert report_program("phc_test", config(), 77, Ended { exit: .Signal { number: 11 }, stderr: "", greeting: .None }) == 139
+        assert report_program(config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
+        assert report_program(config(), 77, Ended { exit: .Signal { number: 11 }, stderr: "", greeting: .None }) == 139
         // Took over the report.
-        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .Some(77) }) == 101
-        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 0 }, stderr: "", greeting: .None }) == 0
-        assert report_program("", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
+        assert report_program(config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .Some(77) }) == 101
+        assert report_program(config(), 77, Ended { exit: .Code { code: 0 }, stderr: "", greeting: .None }) == 0
+        assert report_program(Config { project_token: "", ..config() }, 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
         assert http.ClientStubCtrl.request_count() == 2
         assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"bounds_check","value":"index 9 out of bounds for len 2 at a.blood:3","mechanism":{"type":"trap","handled":false,"synthetic":false,"exception_id":0},"stacktrace":{"type":"raw","frames":[{"platform":"native","lang":"blood","function":"a.f","filename":"a.blood","lineno":3,"in_app":true,"client_resolved":true}]}}]"#
         assert at(0, "batch/0/properties/$$exception_level") == "\"fatal\""
@@ -333,7 +333,7 @@ priv layer HookException: BeforeSend {
 test "before_send can change an exception" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         provide { HookException } {
-            let c = Client.new("phc_test", config())
+            let c = Client.new(config())
             let _ = c.capture_exception("boom", "u")
             let _ = c.shutdown()
             assert at(0, "batch/0/properties/$$exception_level") == "\"warning\""
@@ -350,7 +350,7 @@ priv layer MakeException: BeforeSend needs { StackTrace } {
 test "before_send can return a new exception" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         provide { MakeException } {
-            let c = Client.new("phc_test", config())
+            let c = Client.new(config())
             let _ = c.capture(named("Broke"))
             let _ = c.shutdown()
             assert at(0, "batch/0/event") == "\"$$exception\""
