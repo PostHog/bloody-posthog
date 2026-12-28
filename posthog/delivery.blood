@@ -11,9 +11,14 @@ priv const MAX_REDIRECTS: u64 = 5
 /// How soon a wait notices that its task was cancelled.
 priv const CANCEL_POLL_MS: u64 = 100
 
-/// When `Client.shutdown` gives up. A `timeout_ms` of `std.u64.MAX` never does.
+/// When sending gives up. A `timeout_ms` of `std.u64.MAX` never does.
 @derive(Copy)
-priv struct Deadline { timer: std.time.Timer, timeout_ms: u64 }
+priv struct Deadline {
+    timer: std.time.Timer,
+    timeout_ms: u64,
+    /// Whether a batch that runs out of time stays queued, instead of being lost.
+    keeps: bool = false,
+}
 
 priv fn deadline_in(timeout_ms: u64) -> Deadline needs { std.sys.Clock } {
     Deadline { timer: std.time.Timer.start(), timeout_ms }
@@ -28,9 +33,9 @@ priv enum Delivery {
     Done,
     /// The surrounding task was cancelled: these events were not delivered.
     Cancelled { events: Vec<Queued> },
-    /// The batch was lost because its requests kept failing, so the next batch would be too.
-    /// `reason` is what a shutdown reports for the events it leaves.
-    Outage { reason: str, cooldown_ms: u64 },
+    /// The requests of the batch kept failing, so those of the next would too. `kept` are its
+    /// events that were not lost. `reason` is what a shutdown reports for the events it leaves.
+    Outage { reason: str, cooldown_ms: u64, kept: Vec<Queued> },
 }
 
 priv enum Reply {
@@ -275,10 +280,16 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             },
         }
         if pending.is_empty() { return .Done }
+        // The failure may come from the cancellation, so it must not cost these events.
+        if std.tasks.scope_cancelled() { return .Cancelled { events: pending } }
         let jitter: u64 = 750 + (std.rand.below(501) ?? 250)
         let last = attempt == attempts
         let wait = if last { 0 } else { backoff_ms(attempt, jitter, retry_after) }
         let late = left_ms(deadline) <= wait
+        if late && deadline.keeps {
+            return if answered { .Cancelled { events: pending } }
+                else { .Outage { reason: "shutdown_timeout", cooldown_ms: cooldown_ms(retry_after), kept: pending } }
+        }
         if last || late {
             if late { reasons = ["shutdown_timeout" for _ in pending] }
             losses.push(Loss {
@@ -290,6 +301,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             return .Outage {
                 reason: if late { "shutdown_timeout" } else { "shutdown_outage" },
                 cooldown_ms: cooldown_ms(retry_after),
+                kept: [],
             }
         }
         if pause(wait) { return .Cancelled { events: pending } }

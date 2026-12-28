@@ -15,7 +15,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.1", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -135,6 +135,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 
 - `evaluate_flags` sends one request and waits for it. It never fails: if the request does, every flag reads as missing.
 - `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
+- Inside `with_background_flush`, evaluate the flags in the block that reads them. Blood refuses a block that uses flags from outside it.
 - `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
 
 `is_enabled` and `get_flag` never wait for the network. They queue a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also queue `$experiment_exposure`. Without `with_background_flush`, a full queue is sent by the next `capture` or `evaluate_flags`. For a read that should not count, pass `send_feature_flag_events: false`:
@@ -331,7 +332,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.1", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -392,7 +393,7 @@ app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.mem
 
 Some things differ from other platforms:
 
-- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. If that last flush runs into `shutdown_timeout_ms`, the batch it was sending is lost. Call `flush` before the page or program can close: events still in the queue are lost.
+- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
 - Redirects are followed only within the same origin, except that a browser hides them from a page, where they fail, and follows them anywhere for a worker.
 - In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
@@ -409,7 +410,9 @@ scripts/test-package.sh # installs the SDK from a Git tag, as a user does
 `supervise` is tested with real processes that crash:
 
 ```sh
-blood build supervised.main -o supervised && node scripts/test-supervise.mjs ./supervised
+blood build supervised.main --release --symbols -o supervised
+blood build posthog_supervise.main -o posthog-supervise
+node scripts/test-supervise.mjs ./supervised ./posthog-supervise
 ```
 
 The WebAssembly tests need Clang, `wasm-ld` and something to run in, listed in `scripts/test-web.mjs`:
@@ -431,7 +434,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 ### Release
 
 1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
-2. After merging, tag the commit: `git tag v0.6.0 && git push origin v0.6.0`. The tag is the release.
+2. After merging, tag the commit: `git tag v0.6.1 && git push origin v0.6.1`. The tag is the release.
 
 ## License
 

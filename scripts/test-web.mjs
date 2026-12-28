@@ -168,7 +168,7 @@ check("requests carry the token and SDK version", attempts[0]?.headers.authoriza
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
-check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One Two");
+check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One One,Two");
 // A browser hides redirects from a page, and follows them for a worker whatever the SDK wants.
 check("redirects within the origin are followed", sentTo(`/arrived${CAPTURE}`).length === (host === "page" ? 0 : 1));
 if (host !== "worker") check("nothing follows a redirect to another origin", sentTo("/elsewhere").length === 0);

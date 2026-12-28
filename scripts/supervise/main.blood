@@ -33,6 +33,7 @@ fn start(script: str) needs { std.sys.Process } {
 
 pub fn main() -> u8 fails { PayError } {
     provide { posthog.Live } {
+        if std.sys.Env.var("EARLY") is .Some(text) { std.sys.Stdio.write_err_bytes(text) ?? () }
         // The mock server has no TLS.
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             posthog.supervise("phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }

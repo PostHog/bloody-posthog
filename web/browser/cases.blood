@@ -115,7 +115,7 @@ fn outage(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Ta
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Two")) }
     let left = client.pending()
     client.shutdown()
-    left == 1 && timer.elapsed_ms() < 1_500
+    left == 2 && timer.elapsed_ms() < 1_500
 }
 
 fn flags(base: str) -> bool needs { posthog.Services, std.sys.Env } {

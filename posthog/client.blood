@@ -13,6 +13,8 @@ priv struct State {
     full_warned: bool = false,
     /// Background flushes running.
     background: u64 = 0,
+    /// Those that were told to stop and have not yet.
+    stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
     outside: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
@@ -147,19 +149,26 @@ priv enum Submitted {
 priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
 
 /// Whether the queue is full enough to send, and not waiting for an outage to pass.
-priv fn is_due(c: Client, s: State) -> bool needs { std.sys.Clock } {
-    s.queue.len() >= c.config.flush_at && std.sys.Clock.now() >= s.retry_at_ns
+priv fn is_due(c: Client) -> bool needs { std.sys.Clock } {
+    // Read before taking the lock, which a clock that logs would take again.
+    let now = std.sys.Clock.now()
+    c.state.with { mut s => s.queue.len() >= c.config.flush_at && now >= s.retry_at_ns }
+}
+
+priv fn is_outage_over(c: Client) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.state.with { mut s => now >= s.retry_at_ns }
 }
 
 /// Sends the queue once it holds `Config.flush_at` events, on the background task if there is one.
 priv fn send_if_due(c: Client) needs { Services } {
-    if !wake_background(c) && c.state.with({ mut s => is_due(c, s) }) { flush_automatically(c) }
+    if !wake_background(c) && is_due(c) { flush_automatically(c) }
 }
 
 /// Wakes the background flush when the queue is full enough. Returns whether there is one.
 priv fn wake_background(c: Client) -> bool needs { std.sys.Clock } {
-    let (due, background) = c.state.with { mut s => (is_due(c, s), s.background > 0) }
-    if due && background { let _ = c.wake.try_send(()) }
+    let background = c.state.with { mut s => s.background > 0 }
+    if background && is_due(c) { let _ = c.wake.try_send(()) }
     background
 }
 
@@ -230,7 +239,7 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<st
     while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
         if !has_threads() || std.tasks.scope_cancelled() { return .Some("shutdown_cancelled") }
     }
-    let ready = trigger is .Asked || c.state.with { mut s => std.sys.Clock.now() >= s.retry_at_ns }
+    let ready = trigger is .Asked || is_outage_over(c)
     let left = if ready { drain(c, deadline, mut losses) } else { .None }
     c.sending.release(1)
     call_out(c) { for loss in losses { Reporter.lost(loss) } }
@@ -258,10 +267,10 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>) -> Option<st
                 requeue(c, events, mut work)
                 return .Some("shutdown_cancelled")
             },
-            .Outage { reason, cooldown_ms } => {
+            .Outage { reason, cooldown_ms, kept } => {
                 let retry_at_ns = std.sys.Clock.now() + cooldown_ms * 1_000_000
                 c.state.with { mut s => s.retry_at_ns = retry_at_ns }
-                requeue(c, [], mut work)
+                requeue(c, kept, mut work)
                 return .Some(reason.clone())
             },
         }
@@ -285,15 +294,18 @@ priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) 
 @inline
 pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
     needs { Services, std.tasks.Tasks } fails E {
-    let stopping = std.sync.Atomic.new(false)
+    let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
     let stopped = std.sync.Semaphore.new(0)
     if has_threads() { c.state.with { mut s => s.background += 1 } }
     scope {
-        let worker = fork { flush_loop(c, stopping, stopped) }
-        defer stop_background(c, stopping, stopped, move worker)
+        let worker = fork { flush_loop(c, stop_at_ns, stopped) }
+        defer stop_background(c, stop_at_ns, stopped, move worker)
         body()?
     }
 }
+
+/// The value of a scope's `stop_at_ns` while it runs. Later it is when its last flush gives up.
+priv const NOT_STOPPING: u64 = 0
 
 /// How long to wait before waking a background flush again that has to stop.
 priv const WAKE_AGAIN_MS: u64 = 10
@@ -301,16 +313,22 @@ priv const WAKE_AGAIN_MS: u64 = 10
 /// WebAssembly has one thread, on which a forked task runs to its end before the fork returns.
 priv fn has_threads() -> bool { !(std.os.target() is .Wasm) }
 
-priv fn stop_background(c: Client, stopping: std.sync.Atomic<bool>, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>)
+priv fn stop_background(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>)
     needs { Services, std.tasks.Tasks } {
     if !has_threads() {
-        let _ = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Automatic)
+        flush_last(c, c.config.shutdown_timeout_ms)
         std.tasks.Task.join_ok(move worker)
         return
     }
-    c.state.with { mut s => s.background -= 1 }
-    stopping.store(true, .Release)
-    if wait_for_stop(c, stopped) { std.tasks.Task.join_ok(move worker) }
+    c.state.with { mut s =>
+        s.background -= 1
+        s.stopping += 1
+    }
+    let timeout_ns = std.u64.saturating_mul(c.config.shutdown_timeout_ms, 1_000_000)
+    stop_at_ns.store(std.num.max(std.u64.saturating_add(std.sys.Clock.now(), timeout_ns), 1), .Release)
+    let in_time = wait_for_stop(c, stopped)
+    c.state.with { mut s => s.stopping -= 1 }
+    if in_time { std.tasks.Task.join_ok(move worker) }
     else { std.tasks.Task.cancel(move worker) }
 }
 
@@ -318,23 +336,44 @@ priv fn stop_background(c: Client, stopping: std.sync.Atomic<bool>, stopped: std
 /// worker of another scope may take a wake, so one is not enough.
 priv fn wait_for_stop(c: Client, stopped: std.sync.Semaphore) -> bool {
     let left = c.config.shutdown_timeout_ms
-    loop {
+    // Longer each time, because every wait runs a little late.
+    loop (again: u64 = WAKE_AGAIN_MS) {
         let _ = c.wake.try_send(())
-        let slice = std.num.min(left, WAKE_AGAIN_MS)
+        let slice = std.num.min(left, again)
         if stopped.acquire_timeout(1, std.time.millis(slice.to_i64())) { return true }
         left = left - slice
         if left == 0 { return false }
+        continue(std.num.min(again * 2, 1_000))
     }
 }
 
-priv fn flush_loop(c: Client, stopping: std.sync.Atomic<bool>, stopped: std.sync.Semaphore) needs { Services } {
+/// The flush at the end of a scope. What it has no time for stays queued.
+priv fn flush_last(c: Client, timeout_ms: u64) needs { Services } {
+    let _ = send_queue(c, Deadline { keeps: true, ..deadline_in(timeout_ms) }, .Automatic)
+}
+
+priv fn flush_loop(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore) needs { Services } {
     if !has_threads() { return }
     let interval_ns = std.u64.saturating_mul(std.num.max(c.config.flush_interval_ms, 1), 1_000_000)
     while true {
-        let _ = c.wake.recv_timeout(interval_ns)
-        let stop = stopping.load(.Acquire)
-        flush_automatically(c)
-        if stop || std.tasks.scope_cancelled() { break }
+        let woken = c.wake.recv_timeout(interval_ns).is_ok()
+        let stop_at = stop_at_ns.load(.Acquire)
+        if stop_at != NOT_STOPPING {
+            // Reaching this may have taken part of the time already.
+            let left_ns = std.u64.saturating_sub(stop_at, std.sys.Clock.now())
+            flush_last(c, if stop_at == std.u64.MAX { std.u64.MAX } else { left_ns / 1_000_000 })
+            break
+        }
+        if woken && c.state.with({ mut s => s.stopping > 0 }) {
+            // Meant for another scope's worker. Not waiting for a moment lets that one take it.
+            let _ = c.wake.try_send(())
+            let _ = stopped.acquire_timeout(1, std.time.millis(1))
+            if std.tasks.scope_cancelled() { break }
+            // This scope may have ended meanwhile, which only the start of the loop checks.
+            continue
+        }
+        if !woken || is_due(c) { flush_automatically(c) }
+        if std.tasks.scope_cancelled() { break }
     }
     stopped.release(1)
 }

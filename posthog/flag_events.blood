@@ -40,44 +40,37 @@ priv fn trim(mut e: Event, shape: Shape) {
     e.properties = move kept
 }
 
-/// The reads already reported, oldest first.
+/// The reads already reported, and those being reported now.
 priv struct Remembered {
     keys: Set<str> = Set.new<str>(),
+    /// The reported ones, oldest first. A read that may still be refused is not among them, so it
+    /// cannot cost another its place.
     order: std.VecDeque<str> = std.VecDeque.new<str>(),
+    limit: u64 = MAX_REMEMBERED_READS,
 }
 
-/// Remembers `key`, or returns `false` when it already is.
-priv fn remember(mut r: Remembered, key: str) -> bool {
-    if !r.keys.insert(key.clone()) { return false }
+/// Claims `key` for one report, or returns `false` when it already is claimed or reported. Every
+/// claim ends in `settle`.
+priv fn claim(mut r: Remembered, key: str) -> bool { r.keys.insert(key.clone()) }
+
+/// Remembers a claimed `key`, forgetting the oldest beyond the limit, or gives it back.
+priv fn settle(mut r: Remembered, key: str, accepted: bool) {
+    if !accepted {
+        let _ = r.keys.remove(key)
+        return
+    }
     r.order.push_back(key.clone())
-    true
-}
-
-/// Forgets the oldest reads beyond the limit. Only for a read that was accepted: a refused one
-/// must not cost another its place.
-priv fn drop_oldest(mut r: Remembered) {
-    while r.order.len() > MAX_REMEMBERED_READS {
+    while r.order.len() > r.limit {
         if r.order.pop_front() is .Some(oldest) { let _ = r.keys.remove(oldest) }
     }
-}
-
-/// Undoes `remember`. Other reads may have been remembered since.
-priv fn forget(mut r: Remembered, key: str) {
-    if !r.keys.remove(key) { return }
-    let later: Vec<str> = []
-    while r.order.pop_back() is .Some(k) {
-        if k == key { break }
-        later.push(k.clone())
-    }
-    while !later.is_empty() { r.order.push_back(later.pop() ?? break) }
 }
 
 /// Sends `event` unless `key` was reported before. The key is held while capturing, so that
 /// concurrent reads send one event, and given back when the event was not accepted.
 priv fn capture_once(c: Client, key: str, move event: Event, shape: Shape) needs { Services } {
-    if !c.reported.with({ mut r => remember(mut r, key) }) { return }
-    let refused = submit(c, move event, shape) is .Refused
-    c.reported.with { mut r => if refused { forget(mut r, key) } else { drop_oldest(mut r) } }
+    if !c.reported.with({ mut r => claim(mut r, key) }) { return }
+    let accepted = !(submit(c, move event, shape) is .Refused)
+    c.reported.with { mut r => settle(mut r, key, accepted) }
     // A read must not wait for the network, so without a background flush the events stay
     // queued for the next `capture`, `evaluate_flags`, `flush` or `shutdown`.
     let _ = wake_background(c)

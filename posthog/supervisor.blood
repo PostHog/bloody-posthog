@@ -4,7 +4,7 @@ namespace posthog
 priv const SUPERVISED: str = "POSTHOG_SUPERVISED"
 /// Set for a program run by `supervise_program`, and removed when that program calls `supervise`.
 priv const WRAPPED: str = "POSTHOG_WRAPPED"
-/// The first line the supervised copy writes to stderr, followed by its load address. A program
+/// The line with which the supervised copy greets on stderr, followed by its load address. A program
 /// that takes over the report from its wrapper writes it with its process id, because the programs
 /// it starts inherit both `WRAPPED` and stderr.
 priv const HELLO: str = "posthog-supervised "
@@ -75,7 +75,7 @@ pub fn supervise_program(command: Vec<str>, project_token: str, move config: Con
     if !supported { return run_only(move program)? }
     let child = start(move program, .Some(WRAPPED), .Capture)?
     let pid = child.pid().to_u64()
-    report_program(project_token, move config, pid, watch(move child))
+    report_program(project_token, move config, pid, watch(move child, .Some(pid)))
 }
 
 priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
@@ -135,10 +135,10 @@ priv struct Ended {
 }
 
 /// Passes the copy's stderr on, and signals to it, until it ends.
-priv fn watch(move child: std.sys.IoChild) -> Ended needs { SupervisorServices } {
+priv fn watch(move child: std.sys.IoChild, expected: Option<u64> = .None) -> Ended needs { SupervisorServices } {
     // A terminal sends Ctrl-C to the copy as well. This process only has to outlive it.
     let signals: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Quit, .Term, .Hup, .Usr1, .Usr2])?) } catch { std.sys.IoError { .. } => .None }
-    let relay = Relay {}
+    let relay = Relay { expected }
     let exit: Option<std.sys.Exit> = .None
     let open = true
     while exit.is_none() {
@@ -194,8 +194,10 @@ priv fn forward(watcher: std.sys.SignalWatcher, pid: u32) needs { std.sys.Signal
     std.sys.Process.kill(pid.to_u64(), number) ?? ()
 }
 
-/// Copies stderr through, holding back the greeting, and keeps the end of it.
+/// Copies stderr through without the greeting, and keeps the end of it.
 priv struct Relay {
+    /// The only number to wait for, when others may be greeted too.
+    expected: Option<u64> = .None,
     kept: std.bytes.Bytes = std.bytes.Bytes.new(),
     chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Bytes held back while they may still be the greeting.
@@ -212,6 +214,8 @@ priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { 
     let count = try { child.read_stderr_within(mut relay.chunk, POLL_NS)? } catch {
         std.sys.IoError { kind, .. } => {
             relay.idle = relay.idle + 1
+            // A greeting arrives whole, so this is only text that starts like one.
+            pass_all(mut relay)
             return kind == .TimedOut
         },
     }
@@ -222,32 +226,49 @@ priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { 
 }
 
 priv fn relay_chunk(mut r: Relay) needs { std.sys.Stdio } {
-    if r.greeted {
-        std.sys.Stdio.write_err_bytes(r.chunk) ?? ()
-        r.kept.push_bytes(r.chunk)
-    } else {
-        r.held.push_bytes(r.chunk)
+    r.held.push_bytes(r.chunk)
+    // The program may write before the greeting, and not end its line.
+    while !r.greeted {
+        let start = greeting_start(r.held)
+        pass_on(mut r, start)
+        if r.held.len() < HELLO.len() { return }
         let end = std.bytes.find_byte(r.held, 0, r.held.len(), '\n')
-        if end < r.held.len() || !may_be_greeting(r.held) { end_greeting(mut r, end + 1) }
+        if end == r.held.len() && end <= MAX_GREETING_BYTES { return }
+        let line = std.num.min(end + 1, r.held.len())
+        if line <= MAX_GREETING_BYTES && frame_address(std.text.from_utf8_lossy(r.held.view_of()[..line])) is .Some(number) {
+            r.held.consume(line)
+            r.greeted = r.expected.is_none() || r.expected == .Some(number)
+            if r.greeted { r.greeting = .Some(number) }
+        } else { pass_on(mut r, HELLO.len()) }
     }
+    pass_all(mut r)
+}
+
+/// `HELLO`, an address and the end of the line.
+priv const MAX_GREETING_BYTES: u64 = 40
+
+/// Where a greeting starts, or may start once more is read, and otherwise the end.
+priv fn greeting_start(held: [u8]) -> u64 {
+    for i in 0..held.len() {
+        if held[i] != HELLO.byte(0) { continue }
+        let count = std.num.min(held.len() - i, HELLO.len())
+        if std.bytes.cmp(held[i..i + count], HELLO[0..count]) == .Equal { return i }
+    }
+    held.len()
+}
+
+priv fn pass_on(mut r: Relay, length: u64) needs { std.sys.Stdio } {
+    if length == 0 { return }
+    std.sys.Stdio.write_err_bytes(r.held.view_of()[..length]) ?? ()
+    r.kept.push_bytes(r.held.view_of()[..length])
+    r.held.consume(length)
     if r.kept.len() > 2 * MAX_REPORT_BYTES { r.kept.consume(r.kept.len() - MAX_REPORT_BYTES) }
 }
 
-priv fn may_be_greeting(held: [u8]) -> bool {
-    let count = std.num.min(held.len(), HELLO.len())
-    std.bytes.cmp(held[0..count], HELLO[0..count]) == .Equal
+priv fn pass_all(mut r: Relay) needs { std.sys.Stdio } {
+    let length = r.held.len()
+    pass_on(mut r, length)
 }
 
-/// Ends the wait for the greeting: reads it, and passes on what is not it.
-priv fn end_greeting(mut r: Relay, line: u64) needs { std.sys.Stdio } {
-    r.greeted = true
-    let from = if may_be_greeting(r.held) { std.num.min(line, r.held.len()) } else { 0 }
-    r.greeting = frame_address(std.text.from_utf8_lossy(r.held.view_of()[..from]))
-    std.sys.Stdio.write_err_bytes(r.held.view_of()[from..]) ?? ()
-    r.kept.push_bytes(r.held.view_of()[from..])
-    r.held.clear()
-}
-
-priv fn finish_relay(mut r: Relay) needs { std.sys.Stdio } {
-    if !r.greeted { end_greeting(mut r, 0) }
-}
+/// Passes on what looked like the start of a greeting.
+priv fn finish_relay(mut r: Relay) needs { std.sys.Stdio } { pass_all(mut r) }

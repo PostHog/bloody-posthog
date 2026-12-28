@@ -1054,7 +1054,9 @@ test "a cancelled background flush does not start another batch" {
         let c = Client.new("phc_test", Config { max_batch_size: 1, flush_interval_ms: 60_000, shutdown_timeout_ms: 100, ..config() })
         capture_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1
-        assert c.pending() == 2
+        // The request ends with the timeout, and its event stays queued as well.
+        assert http.ClientStubCtrl.requests()[0].timeout.total_ms <= 100
+        assert c.pending() == 3
         assert Recorded.losses().is_empty()
         c.shutdown()
     }
@@ -1211,5 +1213,30 @@ test "a response that is not a success is never read as one" {
         c.shutdown()
         assert Recorded.losses() == ["Failed 300 A:http_300"]
         assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the last background flush gives its requests no more than the shutdown timeout" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        // Without a request timeout of their own, nothing else would end them.
+        let c = Client.new("phc_test", Config { shutdown_timeout_ms: 5_000, request_capture_timeout_ms: 0, ..config() })
+        c.with_background_flush() { let _ = c.capture(named("A")) }
+        let timeout = http.ClientStubCtrl.requests()[0].timeout.total_ms
+        assert timeout > 0 && timeout <= 5_000
+        c.shutdown()
+    }
+}
+
+test "an inner background flush delivers before its scope ends, not with the outer one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", Config { flush_interval_ms: 600_000, ..config() })
+        defer c.shutdown()
+        c.with_background_flush() {
+            for _ in 0..20 {
+                c.with_background_flush() { let _ = c.capture(named("A")) }
+                assert c.pending() == 0
+            }
+        }
+        assert c.state.with({ mut s => s.stopping + s.background }) == 0
     }
 }

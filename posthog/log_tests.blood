@@ -278,3 +278,22 @@ test "a disabled client only passes records on" {
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+priv layer LogsTime: std.sys.Clock needs { std.sys.Clock, std.Log } {
+    fn now() -> u64 { std.Log.info("read the time"); std.sys.Clock.now() }
+    ..
+}
+
+priv fn capture_with_logging_clock(client: Client) -> Option<str> needs { std.Log, Services } {
+    provide { Log(client) } { provide { LogsTime } { client.capture(named("A")) } }
+}
+
+@timeout(ms: 10_000)
+test "a clock may log while the client reads it" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        assert capture_with_logging_clock(c).is_some()
+        assert names(0) == "A"
+        c.shutdown()
+    }
+}

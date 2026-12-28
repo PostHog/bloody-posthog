@@ -270,7 +270,10 @@ test "any flags response is read without a trap, and only the wanted flags are k
 
 test "random crash reports are read without a trap, whatever the exit" {
     verify.property(seed: 11, trials: 400) { mut t =>
-        let text = any_report(mut t)
+        // A backtrace right after the report is what the frames are read from.
+        let frames = ["  #0 0xffffffffffffffff", "  #1 app.main (0xffffffffffffffff)", "  #2 app_app.f (0x10)", "  #3 0x", "  #"]
+        let trace = std.text.join([frames[t.pick(frames.len())].clone() for _ in 0..t.pick(5)], "\n")
+        let text = "${any_report(mut t)}\nblood crash: SIGSEGV (signal 11)\nbacktrace:\n$trace\n${any_report(mut t)}"
         for code in [0u8, 1, 101, 134, 139, 255] { let _ = read_crash_report(text, .Code { code }) }
         let crash = read_crash_report(text, .Signal { number: 11 })
         crash.is_some() && read_crash_report(text, .Signal { number: 15 }).is_none()
@@ -280,12 +283,16 @@ test "random crash reports are read without a trap, whatever the exit" {
 test "stderr passes through the same however it is cut" {
     verify.property(seed: 12, trials: 300) { mut t =>
         let greeted = t.bool()
-        let output = any_report(mut t)
-        // Without a greeting, output that starts like one would be taken for it.
-        t.assume(greeted || !output.starts_with(HELLO))
-        let all = std.bytes.of_str(if greeted { "${HELLO}0x1000\n$output" } else { output.clone() })
+        // The program may write before its greeting, and a program it started may greet as well.
+        let early = std.text.join([any_report(mut t).replace(HELLO, "posthog-").replace("\n", " ") for _ in 0..t.pick(3)], "\n")
+        let before = if t.bool() { "$early\n" } else { early }
+        let after = any_report(mut t)
+        t.assume(greeted || !after.contains(HELLO))
+        let output = "$before$after"
+        let other = if t.bool() { "${HELLO}0x2000\n" } else { "" }
+        let all = std.bytes.of_str(if greeted { "$before$other${HELLO}0x1000\n$after" } else { "$before$other$after" })
         provide { std.sys.Stdio.Capture } {
-            let r = Relay {}
+            let r = Relay { expected: .Some(0x1000) }
             let at: u64 = 0
             while at < all.len() {
                 let to = std.num.min(at + 1 + t.pick(12), all.len())
@@ -329,5 +336,215 @@ test "different flag reads never share a key" {
         let (a, b, c, d) = (whole[0..cut].clone(), whole[cut..].clone(), whole[0..other].clone(), whole[other..].clone())
         let same = a == c && b == d
         (read_key("e", [text_value(a), text_value(b)], []) == read_key("e", [text_value(c), text_value(d)], [])) == same
+    }
+}
+
+/// How long a request takes and how the server then answers it, or 0 when it is cancelled.
+@derive(Copy)
+priv struct Turn { ms: u64, status: u16, retry_after: u64 }
+
+priv fn any_turns(mut t: std.Tape, count: u64) -> Vec<Turn> {
+    [Turn {
+        ms: [0u64, 0, 0, 40, 700, 5_000][t.pick(6)],
+        status: [200u16, 200, 200, 503, 503, 429, 400, 0][t.pick(8)],
+        retry_after: [0u64, 0, 1, 7, 60][t.pick(5)],
+    } for _ in 0..count]
+}
+
+/// Answers each request with the next turn, or times out when the turn is too slow for it.
+priv layer Weather(turns: Vec<Turn>): http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let turn = turns[http.ClientStubCtrl.request_count()]
+        let late = turn.ms > req.timeout.total_ms
+        std.sys.Clock.sleep(std.time.millis(std.num.min(turn.ms, req.timeout.total_ms).to_i64()))
+        let answer = if turn.status == 0 { http.StubReply.Err { kind: .Cancelled } }
+            else if turn.status == 200 { ok("{\"results\":{}}") }
+            else if turn.retry_after > 0 { reply_with(turn.status, "Retry-After", "${turn.retry_after}", "") }
+            else { reply(turn.status, "") }
+        http.ClientStubCtrl.set_default_reply(.Some(if late { .Err { kind: .Timeout { phase: .Total } } } else { answer }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// Checks each accepted event against the server's own record: it was delivered or reported lost,
+/// never both, and never sent again after its outcome was final.
+priv fn all_accounted_for(accepted: Vec<str>, turns: Vec<Turn>) -> bool needs { http.ClientStubCtrl, Recorded } {
+    let requests = http.ClientStubCtrl.requests()
+    let sent_names = [names(r).split(",") for r in 0..requests.len()]
+    let reported = std.text.join(Recorded.losses(), " ").replace(",", " ")
+    for name in accepted {
+        let delivered = false
+        let settled = false
+        for r in 0..requests.len() {
+            if !sent_names[r].contains(name) { continue }
+            if settled { return false }
+            let on_time = turns[r].ms <= requests[r].timeout.total_ms
+            delivered = on_time && turns[r].status == 200
+            settled = delivered || (on_time && turns[r].status == 400)
+        }
+        if reported.split(" $name:").len() - 1 != (if delivered { 0 } else { 1 }) { return false }
+    }
+    true
+}
+
+test "through any outage each event ends delivered or reported lost, and shutdown keeps its time" {
+    verify.property(seed: 16, trials: 250) { mut t =>
+        let steps = [t.pick(8) for _ in 0..t.pick(24)]
+        let turns = any_turns(mut t, 400)
+        let timeout_ms = [0u64, 1, 300, 2_000, 30_000][t.pick(5)]
+        let limit = 1 + t.pick(8)
+        let settings = Config {
+            max_batch_size: 1 + t.pick(3), flush_at: 1 + t.pick(4), max_queue_size: limit,
+            request_capture_max_retries: t.pick(3), request_capture_timeout_ms: [50u64, 1_000, 15_000][t.pick(3)],
+            shutdown_timeout_ms: timeout_ms, ..config()
+        }
+        provide { Fakes, http.Client.Stub(.empty()), Weather(turns) } {
+            let c = Client.new("phc_test", settings)
+            let accepted: Vec<str> = []
+            let within = true
+            for i in 0..steps.len() {
+                match steps[i] {
+                    0 => c.flush(),
+                    1 => std.sys.Clock.Test.advance(std.time.millis(900)),
+                    2 => std.sys.Clock.Test.advance(std.time.millis(31_000)),
+                    _ => if c.capture(named("E$i")).is_some() { accepted.push("E$i") },
+                }
+                within = within && c.pending() <= limit && c.state.with({ mut s => s.outside.is_empty() })
+            }
+            let before = std.sys.Clock.Test.reading()
+            c.shutdown()
+            let took = std.sys.Clock.Test.reading() - before
+            within && took <= timeout_ms * 1_000_000 && all_accounted_for(accepted, turns)
+        }
+    }
+}
+
+test "captures leave an outage the time that the server asked for" {
+    verify.property(seed: 17, trials: 200) { mut t =>
+        let asked = t.pick(45)
+        let waits = [t.pick(12_000) for _ in 0..40]
+        let turns = [Turn { ms: 0, status: 503, retry_after: asked } for _ in 0..80]
+        provide { Fakes, http.Client.Stub(.empty()), Weather(turns) } {
+            let c = Client.new("phc_test", Config { flush_at: 1, request_capture_max_retries: 0, ..config() })
+            let sent_at: Vec<u64> = []
+            let kept = true
+            for wait in waits {
+                let before = http.ClientStubCtrl.request_count()
+                let _ = c.capture(named("A"))
+                let now = std.sys.Clock.Test.reading() / 1_000_000
+                // One batch at most, and none before the last one's time is up.
+                kept = kept && http.ClientStubCtrl.request_count() <= before + 1
+                if http.ClientStubCtrl.request_count() > before { sent_at.push(now) }
+                std.sys.Clock.Test.advance(std.time.millis(wait.to_i64()))
+            }
+            let quiet = (if asked == 0 { 30 } else { std.num.min(asked, 30) }) * 1_000
+            for i in 1..sent_at.len() { kept = kept && sent_at[i] - sent_at[i - 1] >= quiet && sent_at[i] - sent_at[i - 1] < quiet + 12_000 }
+            c.shutdown()
+            kept && !sent_at.is_empty()
+        }
+    }
+}
+
+priv fn log_all(client: Client, messages: Vec<str>) needs { std.Log, Services } {
+    provide { Log(client) } { for m in messages { std.Log.info(m, [.Str("$$message", "forged"), .Str("note", m)]) } }
+}
+
+test "an exception carries the newest steps that fit, whole and in order" {
+    verify.property(seed: 18, trials: 60) { mut t =>
+        let messages: Vec<str> = []
+        for i in 0..t.pick(14) {
+            let filler = std.text.repeat("x", [0u64, 10, 3_000, 9_000, 40_000][t.pick(5)])
+            messages.push(if t.pick(6) == 0 { " " } else { "$i${any_text(mut t)}$filler" })
+        }
+        provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+            let c = Client.new("phc_test", config())
+            log_all(c, messages)
+            let _ = c.capture_exception("boom", "user-1")
+            c.shutdown()
+            // Counted from the newest, without the ones that no budget holds.
+            let expected: Vec<str> = []
+            let size: u64 = 0
+            for i in 0..messages.len() {
+                let m = messages[messages.len() - 1 - i]
+                if blank(m) { continue }
+                let step = std.json.object()
+                step.push("$$message", text_value(m))
+                step.push("$$timestamp", text_value(wire_time(std.time.Timestamp { ns: 0 })))
+                step.push("$$level", text_value("info"))
+                step.push("note", text_value(m))
+                let text = std.bytes.Bytes.new()
+                push_value(mut text, step.finish())
+                if text.len() > MAX_STEPS_BYTES { continue }
+                if size + text.len() > MAX_STEPS_BYTES { break }
+                size += text.len()
+                expected.push(m.clone())
+            }
+            let found: Vec<str> = []
+            loop (i: u64 = 0) {
+                let step = at(0, "batch/0/properties/$$exception_steps/$i/$$message")
+                if step == "absent" { break }
+                found.push(std.json.decode<str>(step) ?? return false)
+                continue(i + 1)
+            }
+            expected.reverse()
+            found == expected
+        }
+    }
+}
+
+test "events captured by many tasks in nested background flushes all arrive once" {
+    verify.property(seed: 19, trials: 25) { mut t =>
+        let flush_at = 1 + t.pick(5)
+        let count = 1 + t.pick(12)
+        provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+            let c = Client.new("phc_test", Config { flush_at, ..config() })
+            defer c.shutdown()
+            c.with_background_flush() {
+                scope {
+                    let a = fork { capture_some(c, "a", count) }
+                    let b = fork { capture_nested(c, "b", count) }
+                    std.tasks.Task.join_ok(move a)
+                    std.tasks.Task.join_ok(move b)
+                }
+            }
+            let arrived: Vec<str> = []
+            for r in 0..http.ClientStubCtrl.request_count() { for n in names(r).split(",") { arrived.push(n.clone()) } }
+            let once = arrived.len() == 2 * count
+            for i in 0..count { once = once && arrived.contains("a$i") && arrived.contains("b$i") }
+            once && c.pending() == 0 && Recorded.losses().is_empty()
+        }
+    }
+}
+
+priv fn capture_some(c: Client, prefix: str, count: u64) needs { Services } {
+    for i in 0..count { let _ = c.capture(named("$prefix$i")) }
+}
+
+priv fn capture_nested(c: Client, prefix: str, count: u64) needs { Services, std.tasks.Tasks } {
+    c.with_background_flush() { capture_some(c, prefix, count) }
+}
+
+test "however reads overlap, one is reported again only after enough newer ones" {
+    verify.property(seed: 20, trials: 400) { mut t =>
+        let limit = 1 + t.pick(4)
+        let r = Remembered { limit }
+        let reported: Vec<str> = []
+        let open: Vec<str> = []
+        for _ in 0..t.pick(60) {
+            if open.is_empty() || t.bool() {
+                let key = "k${t.pick(8)}"
+                let from = std.u64.saturating_sub(reported.len(), limit)
+                let known = open.contains(key) || reported.slice(from, reported.len()).contains(key)
+                if claim(mut r, key) == known { return false }
+                if !known { open.push(key) }
+            } else {
+                let key = open.try_remove(t.pick(open.len())) ?? return false
+                let accepted = t.pick(3) > 0
+                settle(mut r, key, accepted)
+                if accepted { reported.push(key) }
+            }
+        }
+        r.keys.len() == open.len() + std.num.min(reported.len(), limit)
     }
 }
