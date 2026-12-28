@@ -1,0 +1,333 @@
+/// Properties that hold for any input. `verify` draws the inputs and shrinks a failing one.
+namespace posthog
+
+/// Text that a wire format can get wrong: quotes, control characters and every UTF-8 length.
+priv fn any_text(mut t: std.Tape) -> str {
+    let parts = ["a", "\"", "\\", "\n", "\0", "\u{1f}", "é", "\u{2028}", "🎄", "{", "}", "/", " ", "0", "$$"]
+    std.text.join([parts[t.pick(parts.len())].clone() for _ in 0..t.pick(8)], "")
+}
+
+priv fn any_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => .Null,
+        1 => bool_value(t.bool()),
+        2 => int_value(t.int_span(std.i64.MIN, std.i64.MAX)),
+        3 => text_value(any_text(mut t)),
+        4 => {
+            let items: Vec<std.json.Value> = []
+            for _ in 0..t.pick(4) { items.push(any_value(mut t, depth - 1)) }
+            list_value(items)
+        },
+        _ => {
+            let object = std.json.object()
+            for i in 0..t.pick(4) { object.push("$i${any_text(mut t)}", any_value(mut t, depth - 1)) }
+            object.finish()
+        },
+    }
+}
+
+/// Pieces of what the parsers look for, so that random input gets past their first check.
+priv fn any_report(mut t: std.Tape) -> str {
+    let parts = [
+        "blood trap: ", "blood crash: ", "blood failure: ", "backtrace:\n", "  #1 app.main (0x100ff5e20)\n", "  #2 0xffffffffffffffff\n",
+        "  [... 9 frames repeated]\n", " in ", " at ", ": ", "0x", "\n", "é", "bounds_check", "posthog-supervised ", "123456789abcdef01",
+    ]
+    std.text.join([parts[t.pick(parts.len())].clone() for _ in 0..t.pick(14)], "")
+}
+
+test "any JSON value reads back as it was" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let value = any_value(mut t, 4)
+        let out = std.bytes.Bytes.new()
+        push_value(mut out, value)
+        (std.json.decode_value_bytes(out, 100) ?? return false) == value
+    }
+}
+
+test "any event reaches the wire as valid JSON with its text intact" {
+    verify.property(seed: 2, trials: 150) { mut t =>
+        let id = "u${any_text(mut t)}"
+        let name = "n${any_text(mut t)}"
+        let key = "k${any_text(mut t)}"
+        let value = any_value(mut t, 3)
+        provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+            let c = Client.new("phc_test", config())
+            defer c.shutdown()
+            let _ = c.capture(Event.new(id, name).with(key, value).with_person_property(key, value).with_group("team", id))
+            c.flush()
+            let doc = std.json.Doc.parse(sent(0)) ?? return false
+            let event = doc.root().get("batch") ?? return false
+            let first = event.at(0) ?? return false
+            let properties = first.get("properties") ?? return false
+            let own = properties.get(key) ?? return false
+            text_or(first, "event", "") == name && text_or(first, "distinct_id", "") == id && own.to_value() == value
+        }
+    }
+}
+
+test "a time reads back from the wire" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        // Whole seconds, tenths and so on, down to nanoseconds.
+        let unit: i64 = 1
+        for _ in 0..t.pick(10) { unit = unit * 10 }
+        let at = std.time.Timestamp { ns: t.int_span(-4_000_000_000_000_000_000 / unit, 9_000_000_000_000_000_000 / unit) * unit }
+        let text = wire_time(at)
+        let dot = text.find(".") ?? return false
+        text.ends_with("Z") && text.len() - dot >= 5 && (std.time.parse_rfc3339(text) ?? return false) == at
+    }
+}
+
+test "every spelling of a uuid is the same uuid, and nothing else is one" {
+    verify.property(seed: 4, trials: 400) { mut t =>
+        let hex = std.text.join([std.text.fmt_hex_u64(t.pick(16), 1) for _ in 0..32], "")
+        let plain = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+        for spelling in [hex.clone(), plain.clone(), "{$plain}", "urn:uuid:$plain", " ${std.text.ascii_upper_str(plain)}\n"] {
+            if canonical_uuid(spelling) != .Some(plain.clone()) { return false }
+        }
+        let at = t.pick(36)
+        canonical_uuid("${plain[0..at]}g${plain[at + 1..36]}").is_none() && canonical_uuid(any_text(mut t)).is_none()
+    }
+}
+
+test "batches keep every event in order and within their limits" {
+    verify.property(seed: 5, trials: 200) { mut t =>
+        let sizes = [t.pick(3 * 1024 * 1024) for _ in 0..t.pick(8)]
+        let limit = 1 + t.pick(5)
+        let queue = std.VecDeque.new<Queued>()
+        for i in 0..sizes.len() {
+            let json = std.bytes.Bytes.new()
+            json.push_bytes(Vec.filled<u8>(sizes[i], ' '))
+            queue.push_back(Queued { uuid: "$i", name: "", json })
+        }
+        let next: u64 = 0
+        while !queue.is_empty() {
+            let batch = next_batch(mut queue, limit)
+            let bytes = ENVELOPE_BYTES
+            for e in batch {
+                if e.uuid != "$next" { return false }
+                next += 1
+                bytes += e.json.len() + 1
+            }
+            if batch.is_empty() || batch.len() > limit || (batch.len() > 1 && bytes > BATCH_BYTES_TARGET) { return false }
+        }
+        next == sizes.len()
+    }
+}
+
+test "a wait is within its ceiling and never shorter than the server asked" {
+    verify.property(seed: 6, trials: 400) { mut t =>
+        let asked = t.draw<u64>()
+        let wait = backoff_ms(1 + t.pick(11), 750 + t.pick(501), .Some(asked))
+        wait <= BACKOFF_CEILING_MS && wait >= std.num.min(asked, BACKOFF_CEILING_MS / 1000) * 1000 && wait >= 75
+    }
+}
+
+/// A server's answer, and for each event whether it is lost if no later request carries it, and
+/// whether a later request may.
+priv struct Answered { reply: http.StubReply, lost: Vec<bool>, again: Vec<bool> }
+
+priv fn any_answer(mut t: std.Tape, uuids: Vec<str>) -> Answered {
+    let every = [true for _ in uuids]
+    let none = [false for _ in uuids]
+    match t.pick(6) {
+        0 => Answered { reply: reply([500u16, 503, 429, 408][t.pick(4)], ""), lost: every.clone(), again: every },
+        1 => Answered { reply: reply([400u16, 401, 413][t.pick(3)], ""), lost: every, again: none },
+        2 => Answered { reply: ok(["", "{}", "[]", "{\"results\":7}", "nonsense"][t.pick(5)]), lost: every, again: none },
+        _ => {
+            let results = std.json.object()
+            let lost: Vec<bool> = []
+            let again: Vec<bool> = []
+            for id in uuids {
+                let result = ["ok", "drop", "retry", "warning", ""][t.pick(5)]
+                let verdict = std.json.object()
+                verdict.push("result", text_value(result))
+                if t.bool() { verdict.push("details", text_value("why")) }
+                let answered = t.pick(8) > 0
+                if answered { results.push(id, verdict.finish()) }
+                lost.push(answered && (result == "drop" || result == "retry"))
+                again.push(answered && result == "retry")
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"results\":")
+            push_value(mut out, results.finish())
+            out.push_byte('}')
+            Answered { reply: ok(std.text.from_utf8_lossy(out)), lost, again }
+        },
+    }
+}
+
+test "whatever the server answers, each event ends delivered or reported lost, once" {
+    let uuids: Vec<str> = [U0.clone(), U1.clone(), U2.clone()]
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let count = 1 + t.pick(3)
+        let size = 1 + t.pick(3)
+        let retries = t.pick(4)
+        let batches = (count + size - 1) / size
+        let replies: Vec<http.StubReply> = []
+        let lost: Vec<Vec<bool>> = []
+        let again: Vec<Vec<bool>> = []
+        for _ in 0..batches * (retries + 1) {
+            let Answered { reply: answer, lost: gone, again: resent } = any_answer(mut t, uuids)
+            replies.push(move answer)
+            lost.push(move gone)
+            again.push(move resent)
+        }
+        provide { Fakes, http.Client.Stub(.empty()), Script(move replies) } {
+            let c = Client.new("phc_test", Config { compression: .None, max_batch_size: size, request_capture_max_retries: retries })
+            defer c.shutdown()
+            for i in 0..count { let _ = c.capture(named("E$i").with_uuid(uuids[i])) }
+            // An outage ends a flush early, and leaves the later batches for the next.
+            for _ in 0..batches { c.flush() }
+            let reported = std.text.join(Recorded.losses(), " ")
+            let requests = http.ClientStubCtrl.request_count()
+            for i in 0..count {
+                let last: Option<u64> = .None
+                for r in 0..requests {
+                    if !names(r).contains("E$i") { continue }
+                    if last is .Some(before) { if !again[before][i] { return false } }
+                    last = .Some(r)
+                }
+                let .Some(r) = last else { return false }
+                let times = reported.split("E$i:").len() - 1
+                if times != (if lost[r][i] { 1 } else { 0 }) { return false }
+            }
+            c.pending() == 0 && requests <= batches * (retries + 1)
+        }
+    }
+}
+
+test "the queue never holds more than its limit, and loses nothing it accepted" {
+    verify.property(seed: 8, trials: 150) { mut t =>
+        let limit = 1 + t.pick(6)
+        let flush_at = 1 + t.pick(8)
+        let steps = [t.pick(4) for _ in 0..t.pick(30)]
+        provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+            let c = Client.new("phc_test", Config { compression: .None, max_queue_size: limit, flush_at })
+            defer c.shutdown()
+            let accepted: u64 = 0
+            for step in steps {
+                if step == 0 { c.flush() } else if c.capture(named("E")).is_some() { accepted += 1 }
+                if c.pending() > limit { return false }
+            }
+            c.flush()
+            let arrived: u64 = 0
+            for i in 0..http.ClientStubCtrl.request_count() { arrived += names(i).split(",").len() }
+            arrived == accepted && Recorded.losses().is_empty()
+        }
+    }
+}
+
+test "an event's own value wins over the default, which fills the rest" {
+    verify.property(seed: 9, trials: 300) { mut t =>
+        let e = Event.new("user-1", "A")
+        let defaults = Defaults.new()
+        let own: Map<str, u64> = Map.new()
+        let shared: Map<str, u64> = Map.new()
+        for _ in 0..t.pick(6) {
+            let (key, value) = ("k${t.pick(5)}", t.pick(100))
+            e = e.with(key, value)
+            own.insert(key, value)
+        }
+        for _ in 0..t.pick(6) {
+            let (key, value) = ("k${t.pick(5)}", 100 + t.pick(100))
+            defaults = defaults.with(key, value)
+            shared.insert(key, value)
+        }
+        fill_defaults(mut e, defaults)
+        for i in 0..5 {
+            let key = "k$i"
+            let expected = if own.contains(key) { own.lookup(key) } else { shared.lookup(key) }
+            let got = e.property(key)
+            if got != (if expected is .Some(n) { .Some(int_value(n.to_i64())) } else { .None }) { return false }
+        }
+        true
+    }
+}
+
+test "any flags response is read without a trap, and only the wanted flags are kept" {
+    let fields = ["value", "enabled", "variant", "failed", "reason", "metadata", "key"]
+    let inner = ["id", "version", "payload", "config_version", "rule_id", "rule_type", "variant_key", "code", "condition_index", "has_experiment"]
+    let odd = ["1e300", "-1e300", "9223372036854775808", "2.5", "null", "[]", "{}", "\"{\"", "\"x\"", "true", "2"]
+    verify.property(seed: 10, trials: 400) { mut t =>
+        let flags: Vec<str> = []
+        for i in 0..t.pick(4) {
+            let members: Vec<str> = []
+            for f in fields {
+                if t.bool() { continue }
+                let nested = ["\"${inner[t.pick(inner.len())]}\":${odd[t.pick(odd.len())]}" for _ in 0..t.pick(3)]
+                members.push(if t.bool() { "\"$f\":{${std.text.join(nested, ",")}}" } else { "\"$f\":${odd[t.pick(odd.len())]}" })
+            }
+            flags.push("\"f$i\":{${std.text.join(members, ",")}}")
+        }
+        let body = "{\"flags\":{${std.text.join(flags, ",")}}}"
+        let all = read_flags(std.bytes.of_str(body), .None) ?? return false
+        let one = read_flags(std.bytes.of_str(body), .Some(["f1"])) ?? return false
+        let _ = read_flags(t.bytes(40), .None)
+        let _ = read_verdicts(t.bytes(40))
+        all.records.len() == flags.len() && one.records.len() == (if flags.len() > 1 { 1 } else { 0 })
+    }
+}
+
+test "random crash reports are read without a trap, whatever the exit" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let text = any_report(mut t)
+        for code in [0u8, 1, 101, 134, 139, 255] { let _ = read_crash_report(text, .Code { code }) }
+        let crash = read_crash_report(text, .Signal { number: 11 })
+        crash.is_some() && read_crash_report(text, .Signal { number: 15 }).is_none()
+    }
+}
+
+test "stderr passes through the same however it is cut" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let greeted = t.bool()
+        let output = any_report(mut t)
+        // Without a greeting, output that starts like one would be taken for it.
+        t.assume(greeted || !output.starts_with(HELLO))
+        let all = std.bytes.of_str(if greeted { "${HELLO}0x1000\n$output" } else { output.clone() })
+        provide { std.sys.Stdio.Capture } {
+            let r = Relay {}
+            let at: u64 = 0
+            while at < all.len() {
+                let to = std.num.min(at + 1 + t.pick(12), all.len())
+                r.chunk.clear()
+                r.chunk.push_bytes(all.view_of()[at..to])
+                relay_chunk(mut r)
+                at = to
+            }
+            finish_relay(mut r)
+            std.sys.Stdio.CaptureControl.stderr_bytes() == std.bytes.of_str(output) && std.text.from_utf8_lossy(r.kept) == output
+                && r.greeting == (if greeted { .Some(0x1000) } else { .None })
+        }
+    }
+}
+
+test "any bytes are read as binary headers without a trap" {
+    verify.property(seed: 13, trials: 400) { mut t =>
+        let bytes = t.bytes(200)
+        let header = Vec.filled<u8>(32, 0)
+        let _ = read_mach_o(header, bytes, 0x1000)
+        let segments = read_segments(bytes)
+        let _ = load_bias(segments, t.draw<u64>())
+        let _ = loaded_range(segments)
+        read_build_id(bytes).len() <= bytes.len() && elf_debug_id(bytes).len() == 36
+    }
+}
+
+test "a host never ends in a slash, and normalizing it twice changes nothing" {
+    verify.property(seed: 14, trials: 300) { mut t =>
+        let host = normalize_host(any_text(mut t))
+        !host.is_empty() && !host.ends_with("/") && normalize_host(host) == host
+    }
+}
+
+test "different flag reads never share a key" {
+    verify.property(seed: 15, trials: 300) { mut t =>
+        // The same text, cut in two places.
+        let whole = "${any_text(mut t)}${any_text(mut t)}"
+        let cut = whole.floor_char_boundary(t.pick(whole.len() + 1))
+        let other = whole.floor_char_boundary(t.pick(whole.len() + 1))
+        let (a, b, c, d) = (whole[0..cut].clone(), whole[cut..].clone(), whole[0..other].clone(), whole[other..].clone())
+        let same = a == c && b == d
+        (read_key("e", [text_value(a), text_value(b)], []) == read_key("e", [text_value(c), text_value(d)], [])) == same
+    }
+}

@@ -107,6 +107,10 @@ pub fn Event.with_name(move e: Event, name: str) -> Event {
 }
 
 pub fn Event.with_distinct_id(move e: Event, distinct_id: str) -> Event {
+    // An alias names the person in its properties too.
+    if e.name == "$$create_alias" && has_entry(e.properties, "distinct_id") {
+        put_entry(mut e.properties, "distinct_id", text_value(distinct_id))
+    }
     e.distinct_id = distinct_id.clone()
     e
 }
@@ -187,7 +191,8 @@ priv fn new_uuid() -> str needs { std.sys.Clock, std.sys.Random } {
         std.os.Errno { .. } => {
             // No system randomness: unique enough to keep the event.
             let wall = std.sys.Clock.wall().ns.to_u64()
-            let rng = std.rand.seeded(wall ^ std.sys.Clock.now())
+            // The clock may read the same for two events, but the number never is.
+            let rng = std.rand.seeded(wall ^ std.sys.Clock.now() ^ (std.sync.next_unique_id() << 32))
             std.Uuid.v7_from(wall / 1_000_000, rng.below(0x1000), rng.next() & std.uuid.LOW_BITS)
         },
     }
@@ -235,20 +240,22 @@ priv fn assemble(move e: Event, uuid: str, defaults: Defaults, disable_geoip: bo
         } else if !personless { put_entry(mut e.options, PERSON_OPTION, bool_value(true)) }
     }
 
+    // Decided before the defaults, which would give every such event a person of its own.
+    if personless && !is_set(e.options, PERSON_OPTION) && !is_set(e.properties, LEGACY_PERSON_PROPERTY) {
+        put_entry(mut e.options, PERSON_OPTION, bool_value(false))
+    }
+
     fill_defaults(mut e, defaults)
     for flag in std.mem.take(mut e.flags) { fill_entry(mut e.properties, flag.key, flag.value.clone()) }
 
     fill_entry(mut e.properties, "$$is_server", bool_value(on_server))
     if disable_geoip { fill_entry(mut e.properties, "$$geoip_disable", bool_value(true)) }
     if release_id is .Some(id) { fill_entry(mut e.properties, "$$release_id", text_value(id)) }
-    if personless && !is_set(e.options, PERSON_OPTION) && !is_set(e.properties, LEGACY_PERSON_PROPERTY) {
-        put_entry(mut e.options, PERSON_OPTION, bool_value(false))
-    }
     if identify_style && is_set(e.options, PERSON_OPTION) {
         let _ = take_entry(mut e.properties, LEGACY_PERSON_PROPERTY)
     }
     fill_library(mut e.properties)
-    if std.mem.replace(mut e.exception, .None) is .Some(x) { put_exception(mut e.properties, x, e.fingerprint) }
+    fill_exception(mut e)
     e
 }
 
@@ -263,9 +270,16 @@ priv fn fill_library(mut properties: Vec<Entry>) {
     }
 }
 
+/// Turns an exception into properties, which is what `BeforeSend` sees.
+priv fn fill_exception(mut e: Event) {
+    if std.mem.replace(mut e.exception, .None) is .Some(x) { put_exception(mut e.properties, x, e.fingerprint) }
+}
+
 /// Serializes the event as `BeforeSend` left it. Later attempts resend the same bytes.
 priv fn to_wire(move e: Event, uuid: str) -> Queued needs { std.sys.Clock, Reporter } {
     merge_all_typed(mut e)
+    // `BeforeSend` may have made a new exception.
+    fill_exception(mut e)
     for flag in std.mem.take(mut e.flags) { put_entry(mut e.properties, flag.key, flag.value.clone()) }
     let Event { distinct_id, name, properties, options, timestamp, disable_geoip, .. } = move e
     if disable_geoip is .Some(disabled) { put_entry(mut properties, "$$geoip_disable", bool_value(disabled)) }

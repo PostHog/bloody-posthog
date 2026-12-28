@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
-const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "flags", "flags down", "log"];
+const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "redirects", "too large", "flags", "flags down", "log"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
 const requests = [];
@@ -43,6 +43,8 @@ const api = createServer(async (request, response) => {
   if (path === "/large") return reply(200, "0123456789".repeat(30_000));
   if (path === "/slow" || path === `/stuck${CAPTURE}`) return setTimeout(() => reply(200, "late"), 2_000);
   if (path === `/flaky${CAPTURE}` && seen === 0) return reply(503, "", { "Retry-After": "1" });
+  if (path === `/moved${CAPTURE}`) return reply(307, "", { Location: `/arrived${CAPTURE}` });
+  if (path === `/away${CAPTURE}`) return reply(307, "", { Location: `http://localhost:${api.address().port}/elsewhere` });
   if (path === "/flags-up/flags/?v=4") return reply(200, flagsBody);
   if (path === "/down/flags/?v=4") return reply(500, "");
   reply(200, '{"results":{}}');
@@ -73,6 +75,8 @@ async function during(args, results, stdio = ["ignore", "pipe", "inherit"]) {
   }
 }
 
+const served = ["cases.wasm", "posthog.js", "posthog-async.js", "worker.js", "async.js"];
+
 async function inBrowser() {
   let finish;
   const finished = new Promise((resolve) => (finish = resolve));
@@ -102,9 +106,10 @@ async function inBrowser() {
         ${scripts[host]}
       </script>`);
     }
-    const type = request.url.endsWith(".wasm") ? "application/wasm" : "text/javascript";
-    const file = await readFile(join(work, request.url)).catch(() => null);
-    response.writeHead(file ? 200 : 404, { "Content-Type": type }).end(file);
+    const name = request.url.slice(1);
+    if (!served.includes(name)) return response.writeHead(404).end();
+    const type = name.endsWith(".wasm") ? "application/wasm" : "text/javascript";
+    response.writeHead(200, { "Content-Type": type }).end(await readFile(join(work, name)));
   });
   await new Promise((resolve) => page.listen(0, "localhost", resolve));
   const url = `http://localhost:${page.address().port}/`;
@@ -127,7 +132,7 @@ async function printed(child) {
   return JSON.parse(output.trim().split("\n").at(-1) || '{"host":"printed nothing"}');
 }
 
-async function served() {
+async function fromWorkerd() {
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch("http://127.0.0.1:8798/", { method: "POST", body: JSON.stringify(input) });
@@ -143,7 +148,7 @@ const hosts = {
   worker: inBrowser,
   page: inBrowser,
   cli: () => during([...commandArgs, join(work, "cli.mjs"), join(work, "cases.wasm"), JSON.stringify(input)], printed),
-  workerd: () => during(["serve", join(work, "workerd.capnp")], served, ["ignore", "ignore", "inherit"]),
+  workerd: () => during(["serve", join(work, "workerd.capnp")], fromWorkerd, ["ignore", "ignore", "inherit"]),
 };
 const results = await hosts[host]();
 await rm(work, { recursive: true, force: true });
@@ -164,6 +169,9 @@ check("requests carry the token and SDK version", attempts[0]?.headers.authoriza
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
 check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One Two");
+// A browser hides redirects from a page, and follows them for a worker whatever the SDK wants.
+check("redirects within the origin are followed", sentTo(`/arrived${CAPTURE}`).length === (host === "page" ? 0 : 1));
+if (host !== "worker") check("nothing follows a redirect to another origin", sentTo("/elsewhere").length === 0);
 const browser = host === "worker" || host === "page";
 check("PostHog learns whether this is a browser", sentTo("/flags-up/flags/?v=4")[0]?.body.evaluation_runtime === (browser ? "client" : "server")
   && attempts[0]?.body.batch[0].properties.$is_server === !browser);

@@ -85,3 +85,13 @@ test "network errors are retried and configuration errors are not" {
     ] { assert request_failure(kind) is .Unreachable { retryable: false, .. } }
     assert request_failure(.Cancelled) is .Cancelled
 }
+
+test "the whole request stays within the byte target" {
+    let queue = std.VecDeque.new<Queued>()
+    for i in 0..2 {
+        let json = std.bytes.Bytes.new()
+        json.push_bytes(Vec.filled<u8>(BATCH_BYTES_TARGET / 2 - 1, ' '))
+        queue.push_back(Queued { uuid: "$i", name: "", json })
+    }
+    assert envelope(next_batch(mut queue, 10), "2026-01-01T00:00:00.000000000Z").len() <= BATCH_BYTES_TARGET
+}

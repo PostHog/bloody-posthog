@@ -71,10 +71,16 @@ test "invalid events are dropped without failing the caller" {
         let c = Client.new("phc_test", config())
         assert c.capture(named("")).is_none()
         assert c.capture(named("Deep").with("x", nested)).is_none()
+        for e in [
+            named("Deep").with_person_property("x", nested), named("Deep").with_person_property_once("x", nested),
+            named("Deep").with_group_property("x", nested), named("Deep").with_option("x", nested),
+        ] { assert c.capture(e.clone()).is_none() }
         assert c.capture(named("Good")).is_some()
         c.shutdown()
         assert names(0) == "Good"
-        assert Recorded.losses() == ["Local 0 :missing_event_name", "Local 0 Deep:unserializable_property"]
+        let deep_losses = Recorded.losses().filter({ l => l == "Local 0 Deep:unserializable_property" })
+        assert deep_losses.len() == 5
+        assert Recorded.losses()[0] == "Local 0 :missing_event_name"
     }
 }
 
@@ -1119,5 +1125,91 @@ test "an alias or group without its ids is dropped" {
             "Local 0 $$create_alias:missing_distinct_id", "Local 0 $$create_alias:missing_distinct_id",
             "Local 0 $$groupidentify:missing_group", "Local 0 $$groupidentify:missing_group",
         ]
+    }
+}
+
+@timeout(ms: 4000)
+test "background flushes can nest, and one ending leaves the other running" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new("phc_test", config())
+        defer c.shutdown()
+        for _ in 0..20 {
+            c.with_background_flush() {
+                c.with_background_flush() { let _ = c.capture(named("A")) }
+                assert c.state.with({ mut s => s.background }) == 1
+            }
+            assert c.pending() == 0
+        }
+    }
+}
+
+test "events left by a cancelled send are reported at shutdown" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([.Err { kind: .Cancelled }]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert Recorded.losses().len() == 1
+    }
+}
+
+test "an alias follows a change of its distinct id" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(Event.alias("real", "other").with_distinct_id("pseudonym"))
+        c.shutdown()
+        assert !sent(0).contains("real")
+    }
+}
+
+test "an event without a person stays without one whatever the defaults" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", Config { defaults: Defaults.new().with_option("process_person_profile", true), ..config() })
+        let _ = c.capture(Event.new("", "A"))
+        c.shutdown()
+        assert at(0, "batch/0/options/process_person_profile") == "false"
+    }
+}
+
+test "ids differ without randomness even when the clock stands still" {
+    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        defer c.shutdown()
+        assert c.capture(named("A")) != c.capture(named("B"))
+    }
+}
+
+test "defaults merge into every property that holds members" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let defaults = Defaults.new()
+        for key in ["$$set", "$$set_once", "$$groups", "$$group_set", "plain"] { defaults = defaults.with(key, json(r#"{"a":1,"b":1}"#)) }
+        let c = Client.new("phc_test", Config { defaults, ..config() })
+        let event = named("A")
+        for key in ["$$set", "$$set_once", "$$groups", "$$group_set", "plain"] { event = event.with(key, json(r#"{"b":2}"#)) }
+        let _ = c.capture(event)
+        c.shutdown()
+        for key in ["$$set", "$$set_once", "$$groups", "$$group_set"] {
+            assert at(0, "batch/0/properties/$key") == r#"{"b":2,"a":1}"#
+        }
+        assert at(0, "batch/0/properties/plain") == r#"{"b":2}"#
+    }
+}
+
+test "only an alias carries its distinct id in its properties" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(named("A").with("distinct_id", "mine").with_distinct_id("user-2"))
+        c.shutdown()
+        assert at(0, "batch/0/properties/distinct_id") == "\"mine\""
+        assert at(0, "batch/0/distinct_id") == "\"user-2\""
+    }
+}
+
+test "a response that is not a success is never read as one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(300, "{\"results\":{}}")]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(named("A"))
+        c.shutdown()
+        assert Recorded.losses() == ["Failed 300 A:http_300"]
+        assert http.ClientStubCtrl.request_count() == 1
     }
 }

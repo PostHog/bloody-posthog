@@ -1,5 +1,5 @@
 Workspace {
-    members: ["posthog", "posthog_supervise", "web", "web/browser", "example/web", "compliance"]
+    members: ["posthog", "posthog_supervise", "web", "web/browser", "example/web", "compliance", "scripts/supervise"]
     toolchain: "0.0.25"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

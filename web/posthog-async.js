@@ -25,8 +25,12 @@ export function posthogAsync(memory) {
         // Browsers set their own User-Agent.
         headers: headers.filter(([name]) => !inBrowser || name.toLowerCase() !== "user-agent"),
         body,
+        // The SDK follows redirects itself, and only within the same origin. A browser hides where
+        // they lead, so there they fail.
+        redirect: "manual",
         signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       });
+      if (answer.type === "opaqueredirect") return FAILED;
       const content = new Uint8Array(await answer.arrayBuffer());
       response.headers = new TextEncoder().encode([...answer.headers].map((h) => h.join(": ")).join("\n"));
       response.body = content;

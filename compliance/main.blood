@@ -157,12 +157,14 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
     done()
 }
 
+const MAX_PADDED_BYTES: u64 = 64 * 1024 * 1024
+
 /// Text that makes the compact JSON of `properties` exactly `size` bytes once added.
 fn padding(properties: std.json.Value, size: u64, marker: str) -> str {
     let have = std.json.encode(properties).len()
     let member = "\"$$test_padding\":\"$marker\"".len() + (if have > 2 { 1 } else { 0 })
     let text = marker.clone()
-    text.push(std.text.from_utf8_lossy(Vec.filled<u8>(size - have - member, 'x')))
+    text.push(std.text.from_utf8_lossy(Vec.filled<u8>(std.u64.saturating_sub(size, have + member), 'x')))
     text
 }
 
@@ -171,6 +173,7 @@ fn capture(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response n
     let event = posthog.Event.new(req.distinct_id, req.event)
     let properties = req.properties.unwrap_or(std.json.object().finish())
     if req.pad_properties_to_bytes is .Some(size) {
+        if size > MAX_PADDED_BYTES { return bad("pad_properties_to_bytes is too large") }
         event = event.with("$$test_padding", padding(properties, size, req.marker ?? ""))
     }
     if properties is .Object { keys, values } {

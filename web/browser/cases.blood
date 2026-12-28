@@ -17,6 +17,8 @@ pub fn run_case(name: [u8], host: [u8]) -> bool {
             "retry" => retry(base),
             "queue" => queue(base),
             "outage" => outage(base),
+            "redirects" => redirects(base),
+            "too large" => outcome(too_large(base)).contains("BodyTooLarge"),
             "flags" => flags(base),
             "flags down" => flags_down(base),
             "log" => provide { std.Log.Null } { log_feedback(base) },
@@ -60,6 +62,22 @@ fn clock() -> bool needs { std.sys.Clock } {
 fn random() -> bool needs { std.sys.Random } {
     let bytes = std.sys.Random.bytes(70_000) ?? return false
     bytes.len() == 70_000 && !bytes.slice(65_536, 70_000).filter({ b => b != 0 }).is_empty()
+}
+
+fn too_large(base: str) -> http.ClientRequest {
+    let req = http.ClientRequest.get("$base/large")
+    req.max_response_bytes = 10
+    req
+}
+
+/// What arrived is checked on the server.
+fn redirects(base: str) -> bool needs { posthog.Services, std.sys.Env } {
+    for path in ["moved", "away"] {
+        let client = posthog.Client.new("phc_test", host: "$base/$path", request_capture_max_retries: 0)
+        let _ = client.capture(posthog.Event.new("user-1", "Redirected"))
+        client.shutdown()
+    }
+    true
 }
 
 /// The server refuses the first attempt.

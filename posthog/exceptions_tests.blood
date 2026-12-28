@@ -75,6 +75,8 @@ test "error types come from the text of the error" {
     for (text, want) in [
         ("PayError.Declined { code: 7 }", "PayError.Declined"), ("PayError.Offline", "PayError.Offline"), ("Pair(1, 2)", "Pair"),
         ("Timeout", "Timeout"), ("open /tmp/x: not found", "Error"), ("Could not connect", "Error"), ("", "Error"), ("7", "Error"),
+        // The ends of each range a name may use.
+        ("AZaz09_.B", "AZaz09_.B"), ("Zed", "Zed"), ("A@", "Error"), ("A[", "Error"), ("A/", "Error"), ("A:", "Error"),
     ] { assert error_type(text) == want }
 }
 
@@ -395,6 +397,44 @@ test "the running program has a stack and an image" {
             assert canonical_uuid(image.debug_id).is_some()
         } else {
             assert trace_twice().is_empty() && StackTrace.image().is_none()
+        }
+    }
+}
+
+@target(os: "linux")
+test "SIGUSR1 is no crash on Linux, where macOS has SIGBUS" { assert read_crash_report("", .Signal { number: 10 }).is_none() }
+
+priv layer HookException: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> {
+        .Some(event.with_exception_level(.Warning).with_exception_type("Renamed").with_fingerprint("mine"))
+    }
+}
+
+test "before_send can change an exception" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        provide { HookException } {
+            let c = Client.new("phc_test", config())
+            let _ = c.capture_exception("boom", "u")
+            c.shutdown()
+            assert at(0, "batch/0/properties/$$exception_level") == "\"warning\""
+            assert at(0, "batch/0/properties/$$exception_fingerprint") == "\"mine\""
+            assert at(0, "batch/0/properties/$$exception_list/0/type") == "\"Renamed\""
+        }
+    }
+}
+
+priv layer MakeException: BeforeSend needs { StackTrace } {
+    fn before_send(move event: Event) -> Option<Event> { .Some(Event.exception(event.name()).with_distinct_id("u")) }
+}
+
+test "before_send can return a new exception" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        provide { MakeException } {
+            let c = Client.new("phc_test", config())
+            let _ = c.capture(named("Broke"))
+            c.shutdown()
+            assert at(0, "batch/0/event") == "\"$$exception\""
+            assert at(0, "batch/0/properties/$$exception_list/0/value") == "\"Broke\""
         }
     }
 }

@@ -11,6 +11,8 @@ priv const HELLO: str = "posthog-supervised "
 
 /// How long to wait for output before looking for signals and for the end of the program.
 priv const POLL_NS: u64 = 100_000_000
+/// Reads after the program ended, for what is left in the pipe.
+priv const MAX_LAST_READS: u64 = 100
 
 /// What `supervise` needs besides `Services`. `Live` provides it.
 pub bundle SupervisorServices = { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, Environment }
@@ -147,8 +149,12 @@ priv fn watch(move child: std.sys.IoChild) -> Ended needs { SupervisorServices }
             std.sys.IoError { .. } => .Some(.Unknown),
         }
     }
+    // Bounded, because a process that the copy started may write forever.
     relay.idle = 0
-    while open && relay.idle == 0 { open = read_some(mut child, mut relay) }
+    for _ in 0..MAX_LAST_READS {
+        if !open || relay.idle > 0 { break }
+        open = read_some(mut child, mut relay)
+    }
     finish_relay(mut relay)
     if move signals is .Some(watcher) { std.sys.Signals.close(move watcher) ?? () }
     let ended = child.wait() ?? exit.unwrap_or(.Unknown)

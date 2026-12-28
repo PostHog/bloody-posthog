@@ -1,0 +1,41 @@
+/// A program that ends the way its first argument says, for `scripts/test-supervise.mjs`.
+namespace supervised
+
+@derive(Copy, Show)
+enum PayError { Declined }
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { PayError } {
+    std.sys.Stdio.eprintln("started ${std.sys.Env.var("MARK") ?? "-"} ${std.sys.Env.var("POSTHOG_SUPERVISED") ?? "-"}")
+    let empty: Vec<u8> = []
+    match std.sys.Env.arg(0) ?? "" {
+        "trap" => empty[3],
+        "failure" => fail .Declined,
+        // Leaves a process behind that keeps writing to the same stderr.
+        "noisy" => {
+            start("(i=0; while [ $$i -lt 600 ]; do echo tick >&2; i=$$((i+1)); sleep 0.05; done) &")
+            empty[3]
+        },
+        "abort" => {
+            start("kill -ABRT $$PPID; sleep 5")
+            0
+        },
+        _ => 7,
+    }
+}
+
+fn start(script: str) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", script.clone()]
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    let child = std.sys.spawn_io(command, options) ?? return
+    let _ = child.wait() ?? .Unknown
+}
+
+pub fn main() -> u8 fails { PayError } {
+    provide { posthog.Live } {
+        // The mock server has no TLS.
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            posthog.supervise("phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }
+        }
+    }
+}

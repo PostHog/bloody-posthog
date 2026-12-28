@@ -58,13 +58,14 @@ priv fn read_crash(stderr: str, number: u8) -> Option<CrashReport> {
 
 /// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside.
 priv fn crash_signal(number: u8) -> Option<str> {
+    // Linux has SIGUSR1 and SIGUSR2 where macOS has SIGBUS and SIGSYS.
+    if number == (if std.os.target() is .Linux { 7 } else { 10 }) { return .Some("SIGBUS") }
     match number {
         4 => .Some("SIGILL"),
         5 => .Some("SIGTRAP"),
         6 => .Some("SIGABRT"),
         8 => .Some("SIGFPE"),
         11 => .Some("SIGSEGV"),
-        7 | 10 => .Some("SIGBUS"),
         _ => .None,
     }
 }

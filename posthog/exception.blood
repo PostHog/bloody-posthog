@@ -57,18 +57,37 @@ pub fn Client.capture_exception<T: std.Show>(c: Client, error: T, distinct_id: s
 /// Replaces the type, which is the name of the error unless its text does not start with one.
 pub fn Event.with_exception_type(move e: Event, kind: str) -> Event {
     if e.exception is .Some(x) { e.exception = .Some(Exception { kind: kind.clone(), ..x.clone() }) }
+    else { rename_exception(mut e.properties, kind) }
     e
 }
 
 pub fn Event.with_exception_level(move e: Event, level: ExceptionLevel) -> Event {
     if e.exception is .Some(x) { e.exception = .Some(Exception { level, ..x.clone() }) }
+    else if has_entry(e.properties, "$$exception_list") { put_entry(mut e.properties, "$$exception_level", text_value(level_text(level))) }
     e
 }
 
 /// Groups the exception with every other that has the same fingerprint.
 pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event {
     e.fingerprint = fingerprint.clone()
+    if e.exception.is_none() && has_entry(e.properties, "$$exception_list") {
+        put_entry(mut e.properties, "$$exception_fingerprint", text_value(fingerprint))
+    }
     e
+}
+
+/// Changes the type in properties that `BeforeSend` was given.
+priv fn rename_exception(mut properties: Vec<Entry>, kind: str) {
+    let .Some(.List { items }) = entry_value(properties, "$$exception_list") else { return }
+    let changed: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if i == 0 && object_entries(items[i]) is .Some(own) {
+            let first = own.clone()
+            put_entry(mut first, "type", text_value(kind))
+            changed.push(object_of(first))
+        } else { changed.push(items[i].clone()) }
+    }
+    put_entry(mut properties, "$$exception_list", list_value(changed))
 }
 
 priv fn exception_event(text: str, addresses: Vec<u64>) -> Event needs { StackTrace } {

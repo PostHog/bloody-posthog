@@ -436,7 +436,9 @@ test "remembered reads are bounded, oldest first" {
     for i in 0..MAX_REMEMBERED_READS { assert remember(mut r, "k$i") }
     assert !remember(mut r, "k0")
     assert remember(mut r, "one more")
+    drop_oldest(mut r)
     assert remember(mut r, "k0")
+    drop_oldest(mut r)
     assert !remember(mut r, "k5")
     assert r.keys.len() == MAX_REMEMBERED_READS
 }
@@ -493,4 +495,56 @@ test "POSTHOG_RUNTIME tells PostHog that the program runs on a person's device" 
             assert at(1, "batch/0/properties/$$is_server") == is_server
         }
     }
+}
+
+test "a queue that flag reads filled is sent before an event is refused" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([ok("{\"flags\":{\"a\":{\"value\":true}}}")]) } {
+        let c = Client.new("phc_test", Config { flush_at: 1, max_queue_size: 1, ..config() })
+        defer c.shutdown()
+        assert c.evaluate_flags(FlagContext.new("user-1")).is_enabled("a")
+        assert c.capture(named("A")).is_some()
+    }
+}
+
+test "a refused read is forgotten without a trace" {
+    let r = Remembered {}
+    assert remember(mut r, "a")
+    assert remember(mut r, "b")
+    assert remember(mut r, "c")
+    forget(mut r, "a")
+    forget(mut r, "missing")
+    assert remember(mut r, "a")
+    assert !remember(mut r, "b") && !remember(mut r, "c")
+    let order = [r.order.pop_front() ?? "" for _ in 0..3]
+    assert order == ["b", "c", "a"]
+    assert r.order.is_empty()
+}
+
+test "a refused read does not cost the oldest its place" {
+    let r = Remembered {}
+    for i in 0..MAX_REMEMBERED_READS { assert remember(mut r, "$i") }
+    assert remember(mut r, "refused")
+    forget(mut r, "refused")
+    assert !remember(mut r, "0")
+    assert remember(mut r, "accepted")
+    drop_oldest(mut r)
+    assert remember(mut r, "0") && !remember(mut r, "1")
+}
+
+test "a response is read strictly where it matters" {
+    let body = r#"{"minimalFlagCalledEvents":"yes","errorsWhileComputingFlags":"yes","flags":{"none":{},"whole":{"value":true,"metadata":{"id":2.0}},"part":{"value":true,"metadata":{"id":2.5}}}}"#
+    let r = read_flags(std.bytes.of_str(body), .None) ?? FlagsResponse {}
+    assert !r.minimal_events && r.errors.is_empty()
+    assert r.records[0].value == .Some(FlagValue.Bool { value: false })
+    assert r.records[1].id == .Some(2)
+    // A flag with a field of the wrong type is unreadable, and then off.
+    assert r.records[2].id.is_none() && r.records[2].value == .Some(FlagValue.Bool { value: false })
+}
+
+test "each reason allows only its own kinds of rule" {
+    let kinds = ["targeted_release", "percentage_rollout", "experiment", "other"]
+    for (reason, allowed) in [
+        ("targeting_match", "targeted_release,percentage_rollout"), ("rollout_miss", "percentage_rollout,experiment"),
+        ("experiment_split", "experiment"), ("experiment_paused", "experiment"), ("holdout", "experiment"), ("other", ""),
+    ] { assert std.text.join([k.clone() for k in kinds if allows_rule(reason, k)], ",") == allowed }
 }

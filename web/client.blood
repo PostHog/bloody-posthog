@@ -55,22 +55,16 @@ priv fn read_chunk(mut b: Bodies, handle: http.BodyHandle, max_bytes: u64) -> Op
 
 priv fn answer_whole(req: http.ClientRequest) -> http.ClientResponse needs { Browser } fails { http.ClientError } {
     let Answer { status, headers, body } = ask(req)?
-    if body.len() > req.max_response_bytes {
-        fail http.ClientError.Response {
-            method: req.method, url: req.url.clone(), status, headers, body: [],
-            kind: .BodyTooLarge { seen: body.len(), max: req.max_response_bytes },
-        }
-    }
     http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
 }
 
 priv fn ask(req: http.ClientRequest) -> Answer needs { Browser } fails { http.ClientError } {
-    let headers = std.bytes.Bytes.new()
+    let sent = std.bytes.Bytes.new()
     for h in req.headers.entries() {
-        headers.push_str(h.name)
-        headers.push_str(": ")
-        headers.push_bytes(h.value)
-        headers.push_byte('\n')
+        sent.push_str(h.name)
+        sent.push_str(": ")
+        sent.push_bytes(h.value)
+        sent.push_byte('\n')
     }
     let body: Vec<u8> = match req.body {
         .Empty => [],
@@ -78,13 +72,21 @@ priv fn ask(req: http.ClientRequest) -> Answer needs { Browser } fails { http.Cl
         .Text { data } | .Json { data } => std.bytes.of_str(data),
     }
     let timeout = std.num.min(req.timeout.total_ms, 0x7fff_ffff).to_u32()
-    let status = Browser.request(http.method_name(req.method), req.url, headers, body, timeout)
+    let status = Browser.request(http.method_name(req.method), req.url, sent, body, timeout)
     if status < 0 { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: failure(status) } }
     let head = Vec.filled<u8>(Browser.response_headers_len().to_u64(), 0)
     Browser.response_headers(mut head)
-    let content = Vec.filled<u8>(Browser.response_body_len().to_u64(), 0)
+    let headers = read_headers(std.text.from_utf8_lossy(head))
+    let length = Browser.response_body_len().to_u64()
+    if length > req.max_response_bytes {
+        fail http.ClientError.Response {
+            method: req.method, url: req.url.clone(), status: status.to_u16(), headers, body: [],
+            kind: .BodyTooLarge { seen: length, max: req.max_response_bytes },
+        }
+    }
+    let content = Vec.filled<u8>(length, 0)
     Browser.response_body(mut content)
-    Answer { status: status.to_u16(), headers: read_headers(std.text.from_utf8_lossy(head)), body: content }
+    Answer { status: status.to_u16(), headers, body: content }
 }
 
 /// The browser does not say why a request failed.

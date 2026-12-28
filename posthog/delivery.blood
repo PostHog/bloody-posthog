@@ -3,6 +3,8 @@ namespace posthog
 pub const CAPTURE_PATH: str = "/i/v1/analytics/events"
 
 priv const BATCH_BYTES_TARGET: u64 = 5 * 1024 * 1024
+/// Room for what the envelope adds around the events.
+priv const ENVELOPE_BYTES: u64 = 128
 priv const BACKOFF_BASE_MS: u64 = 100
 priv const BACKOFF_CEILING_MS: u64 = 30_000
 priv const MAX_REDIRECTS: u64 = 5
@@ -48,7 +50,7 @@ priv fn whole_batch(kind: LossKind, status: Option<u16>, events: Vec<Queued>, re
 }
 
 priv fn envelope(events: Vec<Queued>, created_at: str) -> std.bytes.Bytes {
-    let size: u64 = 128
+    let size = ENVELOPE_BYTES
     for e in events { size = size + e.json.len() + 1 }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_byte('{')
@@ -66,7 +68,7 @@ priv fn envelope(events: Vec<Queued>, created_at: str) -> std.bytes.Bytes {
 /// unless a single event is larger.
 priv fn next_batch(mut queue: std.VecDeque<Queued>, max_batch_size: u64) -> Vec<Queued> {
     let batch: Vec<Queued> = []
-    let bytes: u64 = 0
+    let bytes = ENVELOPE_BYTES
     while batch.len() < max_batch_size {
         let size = if queue.front() is .Some(e) { e.json.len() + 1 } else { break }
         if !batch.is_empty() && bytes + size > BATCH_BYTES_TARGET { break }
