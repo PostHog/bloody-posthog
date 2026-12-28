@@ -2,7 +2,7 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
-## Unreleased
+## 0.8.0 - 2026-12-28
 
 - Added: `skills/posthog/references/api.txt` lists every public signature, field and variant. CI fails when it is not current.
 - Added: `migrations/to-0.7.0.blood` rewrites a program written for 0.6.3. See "To upgrade" under 0.7.0.

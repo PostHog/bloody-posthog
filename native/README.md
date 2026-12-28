@@ -2,7 +2,7 @@
 
 Stack traces for errors and crash reports for the `posthog` package, on macOS and Linux. It calls into the operating system, so it needs `allow_ffi`.
 
-This is version 0.7.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.7.0#readme>.
+This is version 0.8.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.8.0#readme>.
 
 A `main` provides `posthog.native.Live` instead of `posthog.Live`.
 
@@ -12,7 +12,7 @@ A skill teaches a coding agent to use this version of the SDK, with examples and
 
 ```sh
 sdk=$(mktemp -d) &&
-  git clone --depth 1 --branch v0.7.0 https://github.com/PostHog/bloody-posthog.git "$sdk" &&
+  git clone --depth 1 --branch v0.8.0 https://github.com/PostHog/bloody-posthog.git "$sdk" &&
   cp -R "$sdk/skills/posthog" .claude/skills/posthog
 ```
 

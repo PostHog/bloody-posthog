@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints the notes of a version from CHANGELOG.md. Usage: scripts/changelog.sh 0.7.0
+# Prints the notes of a version from CHANGELOG.md. Usage: scripts/changelog.sh 0.8.0
 set -euo pipefail
 
 notes=$(awk -v version="$1" '/^## / { on = $2 == version; next } on' "$(dirname "$0")/../CHANGELOG.md" | sed '/./,$!d')

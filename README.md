@@ -19,7 +19,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.8.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -64,7 +64,7 @@ pub fn main() {
 Run the program with `POSTHOG_DEBUG=1`. Every request and its answer is written to stderr:
 
 ```
-posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/0.7.0
+posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/0.8.0
 posthog: debug: queued "Signed Up" as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
 posthog: debug: POST https://us.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1
 posthog: debug: automatic flush: 1 event(s) sent, 0 lost, 0 still queued
@@ -278,7 +278,7 @@ Reading the call stack and reporting a crash take calls into the operating syste
 ```blood
 Dep {
     name: "posthog.native"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "native" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.8.0", path: "native" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -445,7 +445,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.7.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.8.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
