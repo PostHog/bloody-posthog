@@ -66,7 +66,7 @@ With `posthog-async.js`:
 - Wrap **every** export that uses the SDK with `posthog.wrap`, and `await` it. An unwrapped export throws a `SuspendError` at the first request.
 - Use one `posthogAsync` for each instance of the module.
 - Calls on one instance run one at a time. On a server, create an instance for each request, or one slow request holds up the rest.
-- Text arguments are a pointer and a length: see `pass` in [examples/web/load.js](../examples/web/load.js).
+- Text arguments are a pointer and a length. Allocate them with `blood_alloc` and release them with `blood_free` once the call has ended: see `withTexts` in [examples/web/load.js](../examples/web/load.js).
 
 ### What is different
 
