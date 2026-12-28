@@ -36,10 +36,10 @@ skill="$root/skills/posthog"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# scripts/release.sh sets every place that the check above reads. Tried on a copy, with a
-# version that no release has.
+# scripts/release.sh sets every place that the check above reads. Tried on a copy of what Git
+# tracks, with a version that no release has.
 mkdir "$work/release"
-(cd "$root" && git ls-files -z | tar -cf - --null -T -) | tar -xf - -C "$work/release"
+git -C "$root" checkout-index -a --prefix="$work/release/"
 git -C "$work/release" init -q
 git -C "$work/release" add -A
 grep -q '^## Unreleased$' "$work/release/CHANGELOG.md" ||
