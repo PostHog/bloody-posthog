@@ -86,7 +86,7 @@ pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> C
     if debug {
         let state = if enabled { "ready" } else { "disabled" }
         let runtime = if on_server { "server" } else { "client" }
-        Reporter.debug("client $state: host=$host runtime=$runtime flush_at=${config.flush_at} lib=$LIB_NAME/$LIB_VERSION")
+        Reporter.debug("client $state: host=${shown(host)} runtime=$runtime flush_at=${config.flush_at} lib=$LIB_NAME/$LIB_VERSION")
     }
     Client {
         project_token: token,

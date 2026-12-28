@@ -104,7 +104,7 @@ priv fn send_flags_once(c: Client, body: [u8], wanted: Option<Vec<str>>) -> Flag
 /// gives a response without flags.
 priv fn request_flags(c: Client, body: [u8], wanted: Option<Vec<str>>) -> FlagsResponse needs { Services } {
     let retries = std.num.min(c.config.request_flags_max_retries, MAX_RETRIES_LIMIT)
-    let url = "${c.host}$FLAGS_PATH"
+    let url = shown("${c.host}$FLAGS_PATH")
     loop (attempt: u64 = 0) {
         match send_flags_once(c, body, wanted) {
             .Ok { response } => {

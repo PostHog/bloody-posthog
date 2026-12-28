@@ -332,3 +332,18 @@ test "a name with a line break is one line of debugging" {
         assert [w.clone() for w in Recorded.warnings() if w.contains("\n")].is_empty()
     }
 }
+
+test "debugging shows a host without its user and password" {
+    assert shown("https://user:secret@proxy.example/i/v1") == "https://proxy.example/i/v1"
+    assert shown("https://eu.i.posthog.com/flags/?v=4") == "https://eu.i.posthog.com/flags/?v=4"
+    assert shown("https://proxy.example/a@b") == "https://proxy.example/a@b"
+    assert shown("not a url") == "not a url"
+    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
+        let c = Client.new("phc_test", Config { host: "https://user:secret@proxy.example", debug: true, ..config() })
+        let _ = c.capture(named("A"))
+        let _ = c.evaluate_flags(FlagContext.new("user-1"))
+        let _ = c.shutdown()
+        assert !std.text.join(Recorded.warnings(), "\n").contains("secret")
+        assert http.ClientStubCtrl.requests()[0].url.starts_with("https://user:secret@proxy.example/")
+    }
+}

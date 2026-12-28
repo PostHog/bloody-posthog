@@ -244,7 +244,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
     let request_id = new_uuid()
     let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
     let reasons: Vec<LossReason> = []
-    let url = "${c.host}$CAPTURE_PATH"
+    let url = shown("${c.host}$CAPTURE_PATH")
     loop (attempt: u64 = 1) {
         let plain = envelope(pending, created_at)
         let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
