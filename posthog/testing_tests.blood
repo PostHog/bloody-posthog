@@ -160,7 +160,7 @@ test "the environment names the token, the host, the runtime and debugging" {
         assert unzipped(1).contains("\"$$is_server\":false")
         let lines = Recorded.warnings()
         assert lines[0] == "debug: client ready: host=https://eu.i.posthog.com runtime=client flush_at=100 lib=posthog-blood/$LIB_VERSION"
-        assert lines[1].starts_with("debug: queued `A` as ")
+        assert lines[1].starts_with("debug: queued \"A\" as ")
         assert lines[2].starts_with("debug: POST https://eu.i.posthog.com/flags/?v=4: 200 with 0 flag(s), attempt 1")
         assert lines[3] == "debug: POST https://eu.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1"
         assert lines[4] == "debug: flush: 1 event(s) sent, 0 lost, 0 still queued"
@@ -253,7 +253,7 @@ test "a reporter may flush from debug, which the reporter beneath it hears of" {
     }
 }
 
-/// Holds a request until the test lets it go.
+/// Holds each request until the test lets it go.
 priv layer HeldHttp(sending: std.sync.Channel<bool>, go: std.sync.Channel<bool>): http.Client needs { http.Client } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let _ = sending.send(true)
@@ -263,8 +263,9 @@ priv layer HeldHttp(sending: std.sync.Channel<bool>, go: std.sync.Channel<bool>)
     ..
 }
 
-/// Flushes from two tasks, the second while the first is sending. Returns the second's report.
-priv fn flush_behind_a_send(client: Client) -> FlushReport needs { Services, std.tasks.Tasks } {
+/// Flushes from two tasks, the second while the first is sending the request after `finished`
+/// others. Returns the second's report.
+priv fn flush_behind_a_send(client: Client, finished: u64 = 0) -> FlushReport needs { Services, std.tasks.Tasks } {
     let sending = std.sync.Channel.new<bool>(1)
     let go = std.sync.Channel.new<bool>(1)
     let waiting = std.sync.Channel.new<bool>(1)
@@ -274,6 +275,10 @@ priv fn flush_behind_a_send(client: Client) -> FlushReport needs { Services, std
         scope {
             let first = fork { let _ = client.flush() }
             let _ = sending.recv_timeout(5_000_000_000)
+            for _ in 0..finished {
+                let _ = go.send(true)
+                let _ = sending.recv_timeout(5_000_000_000)
+            }
             let second = fork {
                 let _ = waiting.send(true)
                 let report = client.flush()
@@ -302,5 +307,28 @@ test "a flush reports the events that another task lost while it waited" {
         let report = flush_behind_a_send(c)
         assert report.lost == 1 && report.sent == 0 && !report.is_complete()
         let _ = c.shutdown()
+    }
+}
+
+@timeout(ms: 20_000)
+test "a flush leaves out the batches that were over before it began" {
+    provide { Fakes, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([reply(401, "")]) } {
+        let c = Client.new("phc_test", Config { max_batch_size: 1, ..config() })
+        let _ = c.capture(named("A"))
+        let _ = c.capture(named("B"))
+        let report = flush_behind_a_send(c, 1)
+        assert report.sent == 1 && report.lost == 0 && report.is_complete()
+        let _ = c.shutdown()
+    }
+}
+
+test "a name with a line break is one line of debugging" {
+    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
+        let c = Client.new("phc_test", Config { debug: true, ..config() })
+        let _ = c.capture(named("Signed Up\nposthog: forged"))
+        let _ = c.shutdown()
+        let queued = [w.clone() for w in Recorded.warnings() if w.starts_with("debug: queued ")]
+        assert queued.len() == 1 && queued[0].starts_with("debug: queued \"Signed Up\\nposthog: forged\" as ")
+        assert [w.clone() for w in Recorded.warnings() if w.contains("\n")].is_empty()
     }
 }

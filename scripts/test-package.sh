@@ -63,7 +63,7 @@ blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"
 # The SDK names the request it could not make, and what to change.
 POSTHOG_PROJECT_TOKEN=phc_test POSTHOG_HOST=http://127.0.0.1:9 POSTHOG_DEBUG=1 "$work/out" > "$work/log" 2>&1
-grep -qF 'debug: queued `Signed Up`' "$work/log"
+grep -qF 'debug: queued "Signed Up"' "$work/log"
 grep -qF '(http_not_allowed)' "$work/log"
 grep -qF '`host` must start with https://' "$work/log"
 

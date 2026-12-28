@@ -263,7 +263,8 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Captured needs { S
     }
     if warn { report_warning(c, "the event queue is full; dropping new events: ${LossReason.QueueFull.hint() ?? ""}") }
     if !accepted { return .Refused { reason: .QueueFull } }
-    report_debug(c, "queued `$name` as $uuid")
+    // Quoted as JSON, so that a name with a line break stays one line.
+    if c.debug { report_debug(c, "queued ${std.json.encode(name)} as $uuid") }
     .Queued { uuid }
 }
 
@@ -359,13 +360,8 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent need
     // What the send has to say with `Config.debug` on, kept until the permit is released.
     let said: Vec<str> = []
     let left: Option<LossReason> = if ready { drain(c, deadline, mut losses, mut sent, mut said) } else { .None }
-    let lost: u64 = 0
-    for loss in losses { lost = lost + loss.events.len() }
-    c.state.with { mut s =>
-        s.sender = 0
-        s.sent += sent
-        s.lost += lost
-    }
+    let lost = lost_count(losses)
+    c.state.with { mut s => s.sender = 0 }
     c.sending.release(1)
     call_out(c) {
         for line in said { Reporter.debug(line) }
@@ -374,6 +370,12 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent need
     let done = Sent { left, sent, lost }
     report_sent(c, done, trigger)
     done
+}
+
+priv fn lost_count(losses: Vec<Loss>) -> u64 {
+    let count: u64 = 0
+    for loss in losses { count = count + loss.events.len() }
+    count
 }
 
 priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64, mut said: Vec<str>) -> Option<LossReason> needs { Services } {
@@ -385,22 +387,29 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u6
     while !work.is_empty() {
         let cancelled = std.tasks.scope_cancelled()
         if cancelled || left_ms(deadline) == 0 {
-            requeue(c, [], mut work)
+            requeue(c, [], mut work, Tally {})
             return .Some(if cancelled { LossReason.ShutdownCancelled } else { LossReason.ShutdownTimeout })
         }
-        match deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses, mut sent, mut said) {
+        let sent_before = sent
+        let lost_before = lost_count(losses)
+        let delivery = deliver(c, next_batch(mut work, c.config.max_batch_size), deadline, mut losses, mut sent, mut said)
+        // Counted in the step that takes the batch out of the pending events, for `flush` to add up.
+        let tally = Tally { sent: sent - sent_before, lost: lost_count(losses) - lost_before }
+        match delivery {
             .Done => c.state.with { mut s =>
                 s.in_flight = work.len()
                 s.retry_at_ns = 0
+                s.sent += tally.sent
+                s.lost += tally.lost
             },
             .Cancelled { events } => {
-                requeue(c, events, mut work)
+                requeue(c, events, mut work, tally)
                 return .Some(.ShutdownCancelled)
             },
             .Outage { reason, cooldown_ms, kept } => {
                 let retry_at_ns = std.sys.Clock.now() + cooldown_ms * 1_000_000
                 c.state.with { mut s => s.retry_at_ns = retry_at_ns }
-                requeue(c, kept, mut work)
+                requeue(c, kept, mut work, tally)
                 return .Some(reason.clone())
             },
         }
@@ -408,9 +417,15 @@ priv fn drain(c: Client, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u6
     .None
 }
 
+/// What became of the events of one batch.
+@derive(Copy)
+priv struct Tally { sent: u64 = 0, lost: u64 = 0 }
+
 /// Puts undelivered events back ahead of those captured since.
-priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) {
+priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>, tally: Tally) {
     c.state.with { mut s =>
+        s.sent += tally.sent
+        s.lost += tally.lost
         while work.pop_back() is .Some(e) { s.queue.push_front(e.clone()) }
         for i in 0..events.len() { s.queue.push_front(events[events.len() - 1 - i].clone()) }
         s.in_flight = 0

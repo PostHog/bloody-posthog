@@ -208,7 +208,7 @@ test "a person with the flag gets the new checkout" {
 
    ```
    posthog: debug: client ready: host=https://us.i.posthog.com runtime=server flush_at=100 lib=posthog-blood/0.7.0
-   posthog: debug: queued `Signed Up` as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
+   posthog: debug: queued "Signed Up" as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
    posthog: debug: POST https://us.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1
    posthog: debug: automatic flush: 1 event(s) sent, 0 lost, 0 still queued
    ```

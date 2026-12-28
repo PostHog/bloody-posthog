@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks that a package.blood installs the PostHog SDK with everything Blood asks for, and prints
 # the lines that are missing. Usage: check-install.sh [DIR], where DIR holds package.blood.
+# It reads the manifest as text and is a guide. `blood check` decides.
 set -eu
 
 dir=${1:-.}
