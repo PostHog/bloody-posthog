@@ -1,7 +1,7 @@
 namespace posthog
 
 pub const LIB_NAME: str = "posthog-blood"
-pub const LIB_VERSION: str = "0.6.2"
+pub const LIB_VERSION: str = "0.6.3"
 pub const DEFAULT_HOST: str = "https://us.i.posthog.com"
 
 priv const MAX_RETRIES_LIMIT: u64 = 10

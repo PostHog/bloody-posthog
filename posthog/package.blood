@@ -1,6 +1,6 @@
 Package {
     name: "posthog"
-    version: "0.6.2"
+    version: "0.6.3"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
