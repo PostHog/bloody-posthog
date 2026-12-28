@@ -50,16 +50,11 @@ test "only the program itself can take over its report" {
     }
 }
 
-test "a wrapper inside another takes over the report" {
+test "running a program leaves the crashes of this one to its own wrapper" {
     if std.os.target() is .Windows { return }
     provide { Fakes, http.Client.Stub(.empty()) } {
         std.sys.Env.Test.set("POSTHOG_WRAPPED", "1")
         assert reports_of("true") == 1
-        let greeting = "posthog-supervised 0x${std.text.fmt_hex_u64(std.sys.Process.pid().to_u64(), 1)}\n"
-        assert std.sys.Stdio.Capture.stderr_text()?.starts_with(greeting)
-        // Nothing to take over: the program never ran.
-        std.sys.Stdio.Capture.clear_stderr()
-        assert run(["/no/such/program"]) == 127
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("posthog-supervised")
     }
 }
