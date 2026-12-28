@@ -1,0 +1,42 @@
+# The acceptance cases of sdk-specs that this SDK does not pass, as scripts/test-acceptance.sh
+# compares them. A line is the status of a case and its name. Take a line out when its case passes.
+
+# A Blood failure is a value. It has no stack of its own, no cause and no members, and it is not a
+# raw JSON value. The stack that is reported is that of the capture, which the SDK marks as synthetic.
+failed_assertion | acceptance/public/capture-exception.feature::Server exception capture delivers a native handled exception with caller properties
+unsupported_binding | acceptance:server:capture-exception:normalized:string
+unsupported_binding | acceptance:server:capture-exception:normalized:zero
+unsupported_binding | acceptance:server:capture-exception:normalized:false
+unsupported_binding | acceptance:server:capture-exception:normalized:object
+unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture preserves existing crash-first stack frames in entry-first order
+unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture orders a wrapper before its root cause
+unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture attaches aggregate members to their parent
+unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture preserves the provenance of an existing error-like object stack
+
+# The SDK sends a property that is null as null.
+unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture drops null-valued custom object properties on the wire
+
+# The harness answers these cases in the older `featureFlags` shape, whatever version the request
+# asks for. The SDK asks for version 4 and reads only that, so it finds no flags in the answer.
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot reads share one evaluation and deduplicate exposure
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot projections distinguish disabled variant and missing flags
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot payload reads are silent and retain JSON semantics
+failed_assertion | server_snapshot_payload_false
+failed_assertion | server_snapshot_payload_zero
+failed_assertion | server_snapshot_payload_string
+failed_assertion | server_snapshot_payload_json_looking_string
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot independent requests retain identity and group context
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot forwards explicit evaluation context
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot request-time key scope and enumeration stay silent
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot explicit-key filters preserve the original and stay silent
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot filtered values retain decisions and share exposure dedupe
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot accessed-key filtering before value use is empty and silent
+failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot accessed-key filtering selects used flags without parent leakage
+
+# `is_enabled` has no default for a missing flag, and the SDK has no setting for imports of old events.
+unsupported_binding | acceptance/public/evaluate-flags.feature::Server snapshot supported caller defaults affect only missing enablement
+unsupported_binding | migration/yaml-parity-v1/capture-analytics-v1-outcomes.feature::Historical migration is set at the batch root
+
+# The harness has no step for these two cases yet.
+harness_error | migration/yaml-parity-v1/capture-analytics-v1-retry.feature::Events captured during a retry wait go in their own request
+harness_error | migration/yaml-parity-v1/capture-analytics-v1-retry.feature::Events captured during a per-event retry wait go in their own request
