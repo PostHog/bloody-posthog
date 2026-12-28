@@ -351,3 +351,18 @@ test "debugging shows a host without its user and password" {
         assert http.ClientStubCtrl.requests()[0].url.starts_with("$proxy/")
     }
 }
+
+@timeout(ms: 20_000)
+test "a flush leaves out the events of a batch that were settled before it began" {
+    let mixed = "{\"results\":{\"$U1\":{\"result\":\"drop\",\"details\":\"invalid\"},\"$U2\":{\"result\":\"retry\"}}}"
+    provide { Fakes, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([ok(mixed)]) } {
+        let c = Client.new("phc_test", config())
+        let _ = c.capture(named("A").with_uuid(U0))
+        let _ = c.capture(named("B").with_uuid(U1))
+        let _ = c.capture(named("C").with_uuid(U2))
+        // The first flush has A accepted and B refused, and is held while it sends C again.
+        let report = flush_behind_a_send(c, 1)
+        assert report.sent == 1 && report.lost == 0 && report.is_complete()
+        let _ = c.shutdown()
+    }
+}

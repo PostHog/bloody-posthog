@@ -16,6 +16,7 @@ pub struct FlagContext {
 
 priv struct GroupProperties { group_type: str, properties: Vec<Entry> }
 
+/// The person to evaluate for. With a blank id no request is made, and every flag reads as missing.
 pub fn FlagContext.new(distinct_id: str) -> FlagContext { FlagContext { distinct_id: distinct_id.clone() } }
 
 /// A person property to evaluate with. It is not stored on the person.
@@ -24,6 +25,7 @@ pub fn FlagContext.with_person_property<T: std.Json>(move c: FlagContext, key: s
     c
 }
 
+/// A group the person belongs to, for flags that target groups: `with_group("company", "acme")`.
 pub fn FlagContext.with_group(move c: FlagContext, group_type: str, group_key: str) -> FlagContext {
     put_entry(mut c.groups, group_type, text_value(group_key))
     c

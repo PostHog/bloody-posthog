@@ -10,13 +10,17 @@ pub struct Defaults {
     priv unserializable: Vec<str> = [],
 }
 
+/// No defaults yet. Add them with `with` and `with_option`.
 pub fn Defaults.new() -> Defaults { Defaults {} }
 
+/// A property for every event that does not set it itself, from any `std.Json` value.
 pub fn Defaults.with<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults {
     if to_value(value) is .Some(v) { put_entry(mut d.properties, key, v.clone()) } else { d.unserializable.push(key.clone()) }
     d
 }
 
+/// A capture option for every event that does not set it itself, such as
+/// `process_person_profile`.
 pub fn Defaults.with_option<T: std.Json>(move d: Defaults, key: str, value: T) -> Defaults {
     if to_value(value) is .Some(v) { put_entry(mut d.options, key, v.clone()) } else { d.unserializable.push(key.clone()) }
     d

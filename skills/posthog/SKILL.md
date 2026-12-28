@@ -7,9 +7,9 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 Written for SDK `v0.7.0` and Blood `0.0.25`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
-Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up with `blood map --sig --docs 'posthog.*'` before using it.
+Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
-Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/skills/posthog`.
+Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/skills/posthog`. The installed package, in Blood's package cache, has a `README.md` with the command that copies it.
 
 ## Read next
 
@@ -21,6 +21,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
 | A whole program with tests | [examples/native](examples/native) |
 | A whole WebAssembly module and its loader | [examples/web](examples/web) |
+| Every public signature, field and variant | [api.txt](references/api.txt) |
 
 ## What works where
 
@@ -156,9 +157,11 @@ A blank value counts as unset. The code always wins, so a program that must not 
 Native programs refuse `http://` and private addresses. Events are lost with `http_not_allowed` or `private_address_not_allowed`, and flags fail with `connection_error`. For development, add `http` as a dependency (which changes the grants: run `scripts/check-install.sh`) and allow them:
 
 ```blood
-provide { posthog.Live } {
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        run_app()
+pub fn main() {
+    provide { posthog.Live } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            posthog.run(posthog.Client.new()) { client => serve(client) }
+        }
     }
 }
 ```

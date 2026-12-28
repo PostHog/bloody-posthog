@@ -25,6 +25,7 @@ priv const FAILED_URL: i32 = -3
 /// What a browser `main` or export provides instead of `posthog.Live`.
 pub bundle Live = { Browser, Clock, Random, Env, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, std.tasks.PoolTasks }
 
+/// The time of the JavaScript host.
 pub layer Clock: std.sys.Clock needs { Browser } {
     fn now() -> u64 { Browser.monotonic_ns() }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Browser.wall_ms() * 1_000_000 } }
@@ -36,6 +37,7 @@ pub layer Clock: std.sys.Clock needs { Browser } {
     }
 }
 
+/// Random bytes from the JavaScript host.
 pub layer Random: std.sys.Random needs { Browser } {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
         let out = Vec.filled<u8>(n, 0)

@@ -1,6 +1,6 @@
 namespace posthog
 
-pub const CAPTURE_PATH: str = "/i/v1/analytics/events"
+priv const CAPTURE_PATH: str = "/i/v1/analytics/events"
 
 priv const BATCH_BYTES_TARGET: u64 = 5 * 1024 * 1024
 /// Room for what the envelope adds around the events.
@@ -236,6 +236,16 @@ priv fn pause(c: Client, ms: u64) -> bool needs { std.sys.Clock } {
     std.tasks.scope_cancelled()
 }
 
+/// Counts events of the batch being sent once their outcome is final, and takes them out of the
+/// pending ones in the same step, for `flush` to add up.
+priv fn count_settled(c: Client, sent: u64, lost: u64) {
+    c.state.with { mut s =>
+        s.sent += sent
+        s.lost += lost
+        s.in_flight = std.u64.saturating_sub(s.in_flight, sent + lost)
+    }
+}
+
 /// Sends one batch until every event has a final outcome or `deadline` passes. Losses are added
 /// to `losses`, not reported, because the caller still holds the send permit.
 priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut losses: Vec<Loss>, mut sent: u64, mut said: Vec<str>) -> Delivery needs { Services } {
@@ -256,6 +266,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
             .Unreachable { reason, retryable } => {
                 if c.debug { said.push("POST $url: no answer (${reason.code()}) for ${pending.len()} event(s), attempt $attempt") }
                 if !retryable {
+                    count_settled(c, 0, pending.len())
                     losses.push(whole_batch(.Failed, .None, pending, reason))
                     return .Done
                 }
@@ -269,16 +280,20 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
                     answered = true
                     let asked = pending.len()
                     let .Some(verdicts) = read_verdicts(response.body) else {
+                        count_settled(c, 0, pending.len())
                         losses.push(whole_batch(.Failed, status, pending, .UnreadableResponse))
                         return .Done
                     }
                     let dropped: Vec<LostEvent> = []
                     pending = apply_verdicts(move pending, verdicts, mut dropped, mut reasons)
-                    sent = sent + asked - dropped.len() - pending.len()
+                    let accepted = asked - dropped.len() - pending.len()
+                    sent = sent + accepted
+                    count_settled(c, accepted, dropped.len())
                     if !dropped.is_empty() { losses.push(Loss { kind: .Dropped, status, events: move dropped }) }
                 } else {
                     let reason = LossReason.Http { status: response.status }
                     if !is_retryable_status(response.status) {
+                        count_settled(c, 0, pending.len())
                         losses.push(whole_batch(.Failed, status, pending, reason))
                         return .Done
                     }
@@ -299,6 +314,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
         }
         if last || late {
             if late { reasons = [LossReason.ShutdownTimeout for _ in pending] }
+            count_settled(c, 0, pending.len())
             losses.push(Loss {
                 kind: .Exhausted,
                 status,

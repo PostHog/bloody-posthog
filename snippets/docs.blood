@@ -1,0 +1,2 @@
+/// scripts/test-docs.sh writes the code of the README and the skill next to this file and compiles it.
+namespace docs

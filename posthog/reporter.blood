@@ -1,5 +1,6 @@
 namespace posthog
 
+/// At which step events were lost.
 @derive(Copy, Eq, Show)
 pub enum LossKind {
     /// Not sent: the SDK could not accept or serialize it, or shut down first.
@@ -118,6 +119,7 @@ priv fn http_hint(status: u16) -> Option<str> {
     }
 }
 
+/// One event that will not be delivered. It has no content of the event.
 @derive(Eq, Show)
 pub struct LostEvent {
     pub uuid: str,

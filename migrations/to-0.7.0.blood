@@ -1,0 +1,10 @@
+Migration { rules: [
+    .Replace { pattern: r#"posthog.Client.capture($c, $e).is_some()"#, to: r#"$c.capture($e).is_queued()"# }
+    .Replace { pattern: r#"posthog.Client.capture($c, $e).is_none()"#, to: r#"!$c.capture($e).is_queued()"# }
+    .Replace { pattern: r#"posthog.Client.capture_exception($c, $x, $d).is_some()"#, to: r#"$c.capture_exception($x, $d).is_queued()"# }
+    .Replace { pattern: r#"posthog.Client.capture_exception($c, $x, $d).is_none()"#, to: r#"!$c.capture_exception($x, $d).is_queued()"# }
+    .Note { symbol: "posthog.Client.capture", message: "returns a posthog.Captured since 0.7.0: .uuid() gives the Option<str> it was", origin: .Git }
+    .Note { symbol: "posthog.Client.flush", message: "returns a posthog.FlushReport since 0.7.0, like shutdown: write `let _ = client.flush()` where it is the last line of a block", origin: .Git }
+    .Note { symbol: "posthog.supervise", message: "needs the posthog.native package since 0.7.0: add it to deps and provide posthog.native.Live instead of posthog.Live", origin: .Git }
+    .Note { symbol: "posthog.Reporter", message: "LostEvent.reason is a posthog.LossReason since 0.7.0: use reason.code() for the text, or match on it", origin: .Git }
+] }

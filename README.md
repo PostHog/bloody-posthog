@@ -211,7 +211,7 @@ Blood has no exceptions. A function fails with a value, which you capture where 
 
 ```blood
 try {
-    checkout(cart)?
+    pay(cart)?
 } catch {
     e => {
         let _ = client.capture_exception(e, "user-1")
@@ -418,11 +418,11 @@ test "a checkout is captured with its flag" {
     provide { posthog.Test } {
         posthog.Test.set_flag("new-checkout", true)
         let client = posthog.Client.new("phc_test")
-        assert checkout(client, "user-1")
+        assert checkout(client, "user-1", 5)
         assert client.shutdown().is_complete()
         let events = posthog.Test.events_named("Checked Out")
         assert events.len() == 1 && events[0].distinct_id == "user-1"
-        assert events[0].property("plan") == .Some(.Str { value: "pro" })
+        assert events[0].property("amount") == .Some(std.json.Value.from_u64(5))
     }
 }
 ```
@@ -515,48 +515,7 @@ Some things differ from other platforms:
 
 ## Develop
 
-```sh
-blood check && blood lint && blood test
-scripts/test-package.sh # installs the SDK from a Git tag, as a user does
-```
-
-`supervise` is tested with real processes that crash:
-
-```sh
-blood build supervised.main --release --symbols -o supervised
-blood build posthog_supervise.main -o posthog-supervise
-node scripts/test-supervise.mjs ./supervised ./posthog-supervise
-```
-
-The WebAssembly tests need Clang, `wasm-ld` and something to run in, listed in `scripts/test-web.mjs`:
-
-```sh
-blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o cases.wasm
-node scripts/test-web.mjs cases.wasm worker "$(command -v google-chrome)" # or Firefox
-node scripts/test-web.mjs cases.wasm cli node
-```
-
-`compliance` is the adapter for the [SDK test harness](https://github.com/PostHog/posthog-sdk-test-harness):
-
-```sh
-PORT=8080 blood run compliance.main
-# in a checkout of posthog-sdk-test-harness
-uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url http://127.0.0.1:8081 --sdk-type server
-```
-
-### Release
-
-Blood installs the SDK from the tag. The GitHub release has the notes from [CHANGELOG.md](CHANGELOG.md).
-
-1. Pick the version. Raise the patch number for fixes and the minor number for features. While the version starts with `0`, a breaking change raises the minor number too.
-2. Replace the old version everywhere it appears: `posthog/package.blood`, `native/package.blood`, `web/package.blood`, `LIB_VERSION` in `posthog/config.blood`, this README and `skills/posthog`. `git grep -F 0.7.0` lists every place.
-3. Describe the changes for users in `CHANGELOG.md`, under `## 0.7.0 - <date>`.
-4. Run `scripts/test-package.sh`. It fails when one of them does not match, and installs the SDK from a local tag. CI runs it too.
-5. Commit, get the change on `main` and wait for CI to pass.
-6. Tag that commit: `git tag v0.7.0 && git push origin v0.7.0`. Do this right after step 5, because the README on `main` already installs the new tag.
-7. Publish the release: `scripts/changelog.sh 0.7.0 | gh release create v0.7.0 --verify-tag --title v0.7.0 --notes-file -`.
-
-Never move a tag that was pushed. Fix a mistake in the next patch version.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and release the SDK.
 
 ## License
 
