@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
-const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "flags", "flags down"];
+const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "flags", "flags down", "log"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
 const requests = [];
@@ -162,6 +162,7 @@ check("events are gzipped and keep their text", attempts[0]?.headers["content-en
 check("requests carry the token and SDK version", attempts[0]?.headers.authorization === "Bearer phc_test"
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
+check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
 check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One Two");
 const browser = host === "worker" || host === "page";
 check("PostHog learns whether this is a browser", sentTo("/flags-up/flags/?v=4")[0]?.body.evaluation_runtime === (browser ? "client" : "server")

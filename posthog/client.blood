@@ -12,6 +12,8 @@ priv struct State {
     in_flight: u64 = 0,
     full_warned: bool = false,
     background: bool = false,
+    /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
+    outside: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
 }
@@ -29,6 +31,8 @@ pub struct Client {
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
+    /// What `Log` recorded for the next exceptions.
+    priv steps: std.sync.Mutex<Steps>,
     /// Held while sending, so requests go out one at a time and in order.
     priv sending: std.sync.Semaphore,
     /// Wakes the background flush.
@@ -65,31 +69,52 @@ pub fn Client.new(project_token: str, move config: Config = Config {}) -> Client
         on_server: runtime.trim() != "client",
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
+        steps: std.sync.Mutex.new(Steps {}),
         sending: std.sync.Semaphore.new(1),
         wake: std.sync.Channel.new<()>(1),
     }
 }
 
-priv fn refuse(name: str, reason: str) needs { Reporter } {
-    Reporter.lost(Loss {
-        kind: .Local,
-        status: .None,
-        events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
-    })
+/// Runs the HTTP client or `Reporter`. `Log` captures nothing that this task logs meanwhile:
+/// an error about sending would become an event to send, without end.
+@inline
+priv fn call_out<R>(c: Client, body: || -> R from { body } fails E) -> R fails E {
+    c.state.with { mut s => s.outside.push(std.tasks.job_id()) }
+    defer come_back(c)
+    body()?
+}
+
+priv fn come_back(c: Client) {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        if s.outside.find_index({ id => id == job }) is .Some(i) { let _ = s.outside.try_remove(i) }
+    }
+}
+
+priv fn report_warning(c: Client, message: str) needs { Reporter } { call_out(c) { Reporter.warn(message) } }
+
+priv fn refuse(c: Client, name: str, reason: str) needs { Reporter } {
+    call_out(c) {
+        Reporter.lost(Loss {
+            kind: .Local,
+            status: .None,
+            events: [LostEvent { uuid: "", event: name.clone(), reason: reason.clone() }],
+        })
+    }
 }
 
 /// Reports an event that cannot be sent.
-priv fn is_refused(event: Event) -> bool needs { Reporter } {
+priv fn is_refused(c: Client, event: Event) -> bool needs { Reporter } {
     if event.name.is_empty() {
-        refuse("", "missing_event_name")
+        refuse(c, "", "missing_event_name")
         return true
     }
     if !event.invalid.is_empty() {
-        refuse(event.name, event.invalid)
+        refuse(c, event.name, event.invalid)
         return true
     }
     if event.unserializable {
-        refuse(event.name, "unserializable_property")
+        refuse(c, event.name, "unserializable_property")
         return true
     }
     false
@@ -140,22 +165,23 @@ priv fn wake_background(c: Client) -> bool needs { std.sys.Clock } {
 /// Queues `event`, trimmed to `shape` before `BeforeSend` sees it.
 priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { Services } {
     if !c.enabled { return .Refused }
-    if is_refused(event) { return .Refused }
+    if is_refused(c, event) { return .Refused }
     let uuid = new_uuid()
     if event.uuid is .Some(raw) {
         if canonical_uuid(raw) is .Some(own) { uuid = own.clone() }
-        else { Reporter.warn("an event's uuid is not a valid UUID; sending it with a generated one") }
+        else { report_warning(c, "an event's uuid is not a valid UUID; sending it with a generated one") }
     }
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id, c.on_server)
+    attach_steps(c, mut assembled)
     trim(mut assembled, shape)
     let .Some(final) = BeforeSend.before_send(move assembled) else { return .Discarded }
-    if is_refused(final) { return .Refused }
+    if is_refused(c, final) { return .Refused }
     if blank(final.distinct_id) {
-        refuse(final.name, "missing_distinct_id")
+        refuse(c, final.name, "missing_distinct_id")
         return .Refused
     }
     if final.uuid is .Some(raw) { uuid = canonical_uuid(raw) ?? uuid }
-    let queued = to_wire(move final, uuid)
+    let queued = call_out(c) { to_wire(move final, uuid) }
     let (accepted, warn) = c.state.with { mut s =>
         if is_full(c, s) {
             let first = !s.full_warned
@@ -167,7 +193,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Submitted needs { 
             (true, false)
         }
     }
-    if warn { Reporter.warn("the event queue is full; dropping new events") }
+    if warn { report_warning(c, "the event queue is full; dropping new events") }
     if !accepted { return .Refused }
     .Queued { uuid }
 }
@@ -206,7 +232,7 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Option<st
     let ready = trigger is .Asked || c.state.with { mut s => std.sys.Clock.now() >= s.retry_at_ns }
     let left = if ready { drain(c, deadline, mut losses) } else { .None }
     c.sending.release(1)
-    for loss in losses { Reporter.lost(loss) }
+    call_out(c) { for loss in losses { Reporter.lost(loss) } }
     left
 }
 
@@ -300,13 +326,15 @@ priv fn flush_loop(c: Client, stopped: std.sync.Semaphore) needs { Services } {
 /// reports what it could not send as lost.
 pub fn Client.shutdown(move c: Client) needs { Services } {
     let left = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
-    let Client { state, reported, wake, .. } = move c
-    let State { queue, .. } = std.sync.Mutex.into_inner(move state)
     if left is .Some(reason) {
+        let queue = c.state.with { mut s => std.mem.replace(mut s.queue, std.VecDeque.new<Queued>()) }
         let events: Vec<LostEvent> = []
         while queue.pop_front() is .Some(e) { events.push(lost_event(e, reason)) }
-        if !events.is_empty() { Reporter.lost(Loss { kind: .Local, status: .None, events }) }
+        if !events.is_empty() { call_out(c) { Reporter.lost(Loss { kind: .Local, status: .None, events }) } }
     }
+    let Client { state, reported, steps, wake, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move reported)
+    let _ = std.sync.Mutex.into_inner(move steps)
     std.sync.Channel.release(move wake)
 }

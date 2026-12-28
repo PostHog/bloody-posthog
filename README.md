@@ -176,6 +176,48 @@ let _ = client.capture(posthog.Event.exception(e).with_distinct_id("user-1").wit
 
 It takes every event method, and `with_exception_level`, `with_exception_type` and `with_fingerprint`, which groups it with others of the same fingerprint.
 
+### Logs
+
+`posthog.Log` wraps the `std.Log` your program already has. Every record still reaches it, and:
+
+- `std.Log.error` also captures an exception, with the stack trace of the call.
+- `info` and `warn` records become the steps that led to the client's next exceptions, whether logged or captured with `capture_exception`. The newest 32 KiB are kept. The report of a crash has no steps.
+
+A layer can only borrow the client from a function that takes it, so provide it in one:
+
+```blood
+pub fn main() {
+    provide { posthog.Live, std.Log.Null, log.Stderr(.{}) } {
+        let client = posthog.Client.new(std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "")
+        defer client.shutdown()
+        run_app(client)
+    }
+}
+
+fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Log(client) } {
+        std.Log.info("checkout started", [.Uint("items", 3)])
+        std.Log.error("payment failed", [.Str("order", "o-7")])
+    }
+}
+```
+
+`log.Stderr` is from Blood's own `log` package. Without a log of your own, `std.Log.Null` is enough.
+
+The fields of an error become properties of its event, and its target becomes `log_target`. Fields whose name starts with `$` are left out. Keep the message constant and put what varies in fields, so that PostHog groups the errors. What your own `Reporter` or HTTP client logs while the SDK runs it is not captured, unless it logs from a task it started. Logging never waits for the network: the event goes out with the next `capture` or `flush`, or from `with_background_flush`.
+
+**Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided in `main` around `run_app`:
+
+```blood
+layer HideLogs: posthog.BeforeSend {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
+        .Some(event.without("$$exception_steps").without("order"))
+    }
+}
+```
+
+The steps are a list of objects with `$message`, `$timestamp`, `$level`, the target as `$type`, and the fields. The text of an error is the `value` in `$exception_list`.
+
 ### Crashes
 
 A trap (an index out of bounds, an integer overflow, a failed `assert`) or a segfault ends the program at once, so nothing inside it can report that. Run the program under `supervise` instead:
@@ -198,6 +240,21 @@ pub fn main() -> u8 {
 - The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
 - The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(token, defaults: ...) { ... }`.
 - `SIGKILL`, which an out-of-memory kill uses, is not reported.
+
+#### Without changing the program
+
+`posthog-supervise` does the same for any Blood program. Build it once from a checkout of this repository, then put it in front of the command:
+
+```sh
+blood build posthog_supervise.main --release -o posthog-supervise
+
+POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-supervise ./app --port 8080
+```
+
+- Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
+- The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
+- Stack traces show what the program prints itself: the function, file and line of a trap and, in a program built with `--symbols`, the functions that led to it. Uploaded symbols are not used. Reports carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
+- A program that calls `supervise` itself reports the crash instead, so it is reported once.
 
 ### Readable stack traces
 
@@ -223,7 +280,7 @@ Stack traces work on macOS and on Linux with glibc.
 Only error tracking is limited on Windows:
 
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported.
+- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program, with its environment as it is.
 
 ### Default properties
 

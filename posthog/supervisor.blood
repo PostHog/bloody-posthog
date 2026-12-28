@@ -2,7 +2,11 @@ namespace posthog
 
 /// Set for the supervised copy of the program, and removed before its own code runs.
 priv const SUPERVISED: str = "POSTHOG_SUPERVISED"
-/// The first line the supervised copy writes to stderr, followed by its load address.
+/// Set for a program run by `supervise_program`, and removed when that program calls `supervise`.
+priv const WRAPPED: str = "POSTHOG_WRAPPED"
+/// The first line the supervised copy writes to stderr, followed by its load address. A program
+/// that takes over the report from its wrapper writes it with its process id, because the programs
+/// it starts inherit both `WRAPPED` and stderr.
 priv const HELLO: str = "posthog-supervised "
 
 /// How long to wait for output before looking for signals and for the end of the program.
@@ -45,14 +49,51 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
         greet()
         return .None
     }
+    let wrapped = std.sys.Env.var(WRAPPED).is_some()
+    let _ = Environment.unset(std.bytes.of_str("$WRAPPED\0"))
     let child = start_copy() ?? return .None
-    let Ended { exit, stderr, load_address } = watch(move child)
-    report_exit(project_token, move config, exit, stderr, load_address)
-    .Some(match exit {
+    // Tells the wrapper to leave the report to this process.
+    if wrapped { std.sys.Stdio.eprintln("$HELLO${address_text(std.sys.Process.pid().to_u64())}") }
+    let Ended { exit, stderr, greeting } = watch(move child)
+    report_exit(project_token, move config, exit, stderr, greeting)
+    .Some(exit_status(exit))
+}
+
+/// Runs another program, any Blood binary, and reports how it ends like `supervise`. `command` is
+/// the program, looked up on `PATH`, and its arguments. Returns the program's status, and fails
+/// only when it cannot be started.
+///
+/// Leaves the report to a program that calls `supervise` itself. On Windows it runs the program
+/// and reports nothing.
+pub fn supervise_program(command: Vec<str>, project_token: str, move config: Config = Config {}) -> u8
+    needs { Services, SupervisorServices } fails { std.sys.IoError } {
+    let program = std.sys.argv_command(command)
+    // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.
+    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
+    if !supported { return run_only(move program)? }
+    let child = start(move program, .Some(WRAPPED), .Capture)?
+    let pid = child.pid().to_u64()
+    report_program(project_token, move config, pid, watch(move child))
+}
+
+priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let child = start(move program, .None, .Inherit)?
+    exit_status(child.wait() ?? .Unknown)
+}
+
+priv fn report_program(project_token: str, move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
+    let Ended { exit, stderr, greeting } = move ended
+    // Another binary: its addresses mean nothing in this process's image.
+    if greeting != .Some(pid) { report_exit(project_token, move config, exit, stderr, .None) }
+    exit_status(exit)
+}
+
+priv fn exit_status(exit: std.sys.Exit) -> u8 {
+    match exit {
         .Code { code } => code,
         .Signal { number } => 128 + number,
         .Unknown => 1,
-    })
+    }
 }
 
 /// Tells the supervisor where this copy is loaded, which its stack addresses depend on.
@@ -65,16 +106,21 @@ priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
 priv fn start_copy() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = std.os.args()
+    start(move command, .Some(SUPERVISED), .Capture)?
+}
+
+/// Starts `command`, with `mark` set in its environment when it is to be watched.
+priv fn start(move command: std.sys.Command, move mark: Option<str>, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
-        if std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
+        if mark.is_some() && std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
         env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
     }
-    env.push("$SUPERVISED=1")
+    if mark is .Some(name) { env.push("$name=1") }
     command.env = .Some(env)
     std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Inherit, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: false,
+        stdin: .Inherit, stdout: .Inherit, stderr, own_group: false, reset_sigpipe: false,
     })?
 }
 
@@ -82,8 +128,8 @@ priv struct Ended {
     exit: std.sys.Exit,
     /// The end of what the copy wrote.
     stderr: str,
-    /// Where the copy was loaded, if it said so.
-    load_address: Option<u64>,
+    /// The number in its greeting: see `HELLO`.
+    greeting: Option<u64>,
 }
 
 /// Passes the copy's stderr on, and signals to it, until it ends.
@@ -106,7 +152,7 @@ priv fn watch(move child: std.sys.IoChild) -> Ended needs { SupervisorServices }
     finish_relay(mut relay)
     if move signals is .Some(watcher) { std.sys.Signals.close(move watcher) ?? () }
     let ended = child.wait() ?? exit.unwrap_or(.Unknown)
-    Ended { exit: exit.unwrap_or(ended), stderr: std.text.from_utf8_lossy(relay.kept), load_address: relay.load_address }
+    Ended { exit: exit.unwrap_or(ended), stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting }
 }
 
 /// Reports the end of the program, unless it ended as programs do.
@@ -149,7 +195,7 @@ priv struct Relay {
     /// Bytes held back while they may still be the greeting.
     held: std.bytes.Bytes = std.bytes.Bytes.new(),
     greeted: bool = false,
-    load_address: Option<u64> = .None,
+    greeting: Option<u64> = .None,
     /// Reads in a row that found nothing.
     idle: u64 = 0,
 }
@@ -190,7 +236,7 @@ priv fn may_be_greeting(held: [u8]) -> bool {
 priv fn end_greeting(mut r: Relay, line: u64) needs { std.sys.Stdio } {
     r.greeted = true
     let from = if may_be_greeting(r.held) { std.num.min(line, r.held.len()) } else { 0 }
-    r.load_address = frame_address(std.text.from_utf8_lossy(r.held.view_of()[..from]))
+    r.greeting = frame_address(std.text.from_utf8_lossy(r.held.view_of()[..from]))
     std.sys.Stdio.write_err_bytes(r.held.view_of()[from..]) ?? ()
     r.kept.push_bytes(r.held.view_of()[from..])
     r.held.clear()

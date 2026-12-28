@@ -30,7 +30,7 @@ priv fn send_flags_once(c: Client, body: [u8], wanted: Option<Vec<str>>) -> Flag
             .with_header("User-Agent", "$LIB_NAME/$LIB_VERSION")?
             .with_bytes_body(body.to_vec())
             .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
-        let response = http.Client.execute(request)?
+        let response = call_out(c) { http.Client.execute(request)? }
         if response.status < 200 || response.status > 299 {
             return .Failed { error: "api_error_${response.status}", retryable: response.status == 502 || response.status == 504 }
         }
@@ -56,7 +56,7 @@ priv fn request_flags(c: Client, body: [u8], wanted: Option<Vec<str>>) -> FlagsR
             .Ok { response } => return response,
             .Failed { error, retryable } => {
                 if !retryable || attempt == retries {
-                    Reporter.warn("the feature flags request failed ($error); its flags read as missing")
+                    report_warning(c, "the feature flags request failed ($error); its flags read as missing")
                     return FlagsResponse { errors: [error.clone()] }
                 }
             },

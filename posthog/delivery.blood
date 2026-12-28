@@ -117,7 +117,7 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
             .with_bytes_body(body.to_vec())
             .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
         if c.config.compression is .Gzip { request = request.with_header("Content-Encoding", "gzip")? }
-        .Response { response: http.Client.execute(request)? }
+        .Response { response: call_out(c) { http.Client.execute(request)? } }
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
             | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Unreachable { reason: "invalid_project_token", retryable: false },

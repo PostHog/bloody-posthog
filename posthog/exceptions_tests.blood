@@ -331,7 +331,7 @@ test "stderr passes through without the greeting" {
         provide { std.sys.Stdio.Capture } {
             let r = relay_all(chunks)
             assert std.sys.Stdio.Capture.stderr_text()? == shown
-            assert r.load_address == loaded
+            assert r.greeting == loaded
             assert std.text.from_utf8_lossy(r.kept) == shown
         }
     }
@@ -344,6 +344,35 @@ test "only the end of a long stderr is kept, and all of it is shown" {
         assert std.sys.Stdio.Capture.stderr_bytes().len() == 600_017
         assert r.kept.len() <= 2 * MAX_REPORT_BYTES
         assert std.text.from_utf8_lossy(r.kept).ends_with("\nblood trap: end\n")
+    }
+}
+
+test "the end of another program is reported without this program's image" {
+    provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {
+        let text = "blood trap: bounds_check in a:a.f at a.blood:3: index 9 out of bounds for len 2\nbacktrace:\n  #0 a_a.f (0x1100)\n"
+        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
+        assert report_program("phc_test", config(), 77, Ended { exit: .Signal { number: 11 }, stderr: "", greeting: .None }) == 139
+        // Took over the report.
+        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .Some(77) }) == 101
+        assert report_program("phc_test", config(), 77, Ended { exit: .Code { code: 0 }, stderr: "", greeting: .None }) == 0
+        assert report_program("", config(), 77, Ended { exit: .Code { code: 101 }, stderr: text.clone(), greeting: .None }) == 101
+        assert http.ClientStubCtrl.request_count() == 2
+        assert at(0, "batch/0/properties/$$exception_list") == r#"[{"type":"bounds_check","value":"index 9 out of bounds for len 2 at a.blood:3","mechanism":{"type":"trap","handled":false,"synthetic":false,"exception_id":0},"stacktrace":{"type":"raw","frames":[{"platform":"native","lang":"blood","function":"a.f","filename":"a.blood","lineno":3,"in_app":true,"client_resolved":true}]}}]"#
+        assert at(0, "batch/0/properties/$$exception_level") == "\"fatal\""
+        assert at(0, "batch/0/properties/$$debug_images") == "absent"
+        assert at(1, "batch/0/properties/$$exception_list/0/type") == "\"SIGSEGV\""
+    }
+}
+
+test "a program that is only run keeps its environment" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Test, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("BLOOD_BACKTRACE", "7")
+        let script = "[ -z \"$$POSTHOG_WRAPPED\" ] && exit \"$${BLOOD_BACKTRACE:-1}\""
+        assert run_only(std.sys.argv_command(["/bin/sh", "-c", script]))? == 7
+        // A watched program is told so, and always prints its backtrace.
+        let watched = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), .Some(WRAPPED), .Inherit)?
+        assert exit_status(watched.wait()?) == 11
     }
 }
 
