@@ -1,0 +1,125 @@
+# Error tracking
+
+Blood has no exceptions, and nothing is captured automatically. There are three sources, each set up on its own:
+
+| What | How | Where |
+|---|---|---|
+| A failure you catch | `capture_exception` | everywhere |
+| A trap, segfault or uncaught failure | `supervise` | macOS and Linux |
+| `std.Log.error` | the `posthog.Log` layer | everywhere |
+
+## Caught errors
+
+```blood
+@derive(Copy, Show)
+enum PayError { Declined { code: u32 } }
+
+try { pay(cart)? } catch {
+    e => { let _ = client.capture_exception(e, "user-1") },
+}
+```
+
+- The error needs `@derive(Show)`. Its name becomes the type and its text the message. All its fields are sent, so keep secrets out of them.
+- With several error types, write an arm for each: `PayError.Declined { code } => ..`. A last `e` that covers more than one type cannot be printed.
+- **The stack trace is that of the `capture_exception` call**, because a Blood failure does not record where it began. Capture close to the source, not in one handler at the top, or every error has the same stack.
+- Capture an error once. Do not capture it and raise it again to a caller that captures it too.
+- Without a distinct id the event has no person.
+- Capturing does not handle the error: still return, fail or recover.
+
+More context:
+
+```blood
+let _ = client.capture(
+    posthog.Event.exception(e)
+        .with_distinct_id("user-1")
+        .with("cart_size", 3u64)
+        .with_exception_level(.Warning)
+)
+```
+
+`with_exception_type` replaces the type. `with_fingerprint` puts all errors with that fingerprint in one issue: use a constant, not text with ids in it. Build the event in the `catch`, because `Event.exception` takes the stack trace.
+
+## Crashes
+
+An index out of bounds, an integer overflow, a failed `assert` or a segfault ends the program at once, without running `defer`. Only another process can report it:
+
+```blood
+pub fn main() -> u8 {
+    provide { posthog.Live } {
+        let token = std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? ""
+        posthog.supervise(token, host: "https://eu.i.posthog.com") {
+            run_app(token)
+            0
+        }
+    }
+}
+```
+
+`supervise` starts a second copy of the program that runs the block. The first copy waits and reports how it ended.
+
+- **Call it first in `main`.** Everything before it runs in both copies: opening a port, taking a lock or running a migration there happens twice.
+- **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same `host`.
+- `main` returns `u8`, and the block's last value is the status. A trap gives 101, a crash 128 plus the signal.
+- Events still queued in the program at the crash are lost. With `with_background_flush` those are the last few seconds.
+- The report has no person and no log steps. Put what is true for the whole program in `defaults`.
+- Out-of-memory kills (`SIGKILL`) are not reported.
+- The program's stderr is a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
+- On Windows and WebAssembly nothing is reported. Windows still runs the block. Do not call it on WebAssembly.
+
+To report crashes of a program you cannot change, build `posthog-supervise` from a checkout of the SDK and put it in front:
+
+```sh
+blood build posthog_supervise.main --release -o posthog-supervise
+POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-supervise ./app --port 8080
+```
+
+This one does read `POSTHOG_HOST`. It does not use uploaded symbols.
+
+## Logs
+
+```blood
+pub fn main() {
+    provide { posthog.Live, std.Log.Null } {
+        let client = posthog.Client.new(std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "")
+        defer client.shutdown()
+        run_app(client)
+    }
+}
+
+fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Log(client) } {
+        std.Log.info("checkout started", [.Uint("items", 3)])
+        std.Log.error("payment failed", [.Str("order", "o-7")])
+    }
+}
+```
+
+`std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
+
+- `std.Log.error` captures an exception. `info` and `warn` become steps on the client's next exceptions. `debug` and `trace` are not sent. This is not PostHog's Logs product: records without an exception are never sent.
+- Provide `posthog.Log(client)` in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
+- These exceptions have **no person**. For one, use `capture_exception`.
+- Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.
+- Keep the message constant and put what varies in fields, or every message becomes an issue of its own.
+- Steps belong to the client, not to a request: on a server, steps of other requests show up too. They stay for later exceptions, and the newest 32 KiB are kept.
+- **Log text and fields are sent to PostHog.** Remove sensitive ones in a `BeforeSend` layer: `event.without("$$exception_steps").without("order")`.
+
+## Readable stack traces
+
+A trap shows its own function, file and line without setup. Everything else needs debug symbols, uploaded for **every build you release, before it runs**:
+
+```sh
+blood build app.main --release --symbols -o app
+
+# macOS
+hog error-tracking upload app.dSYM --include-source --release-name app --release-version 1.0.0
+# Linux
+hog error-tracking upload app --include-source --release-name app --release-version 1.0.0
+```
+
+- Release the exact binary that this command built. Building again, even from the same source, needs another upload.
+- Without `--symbols`, caught errors on Linux have no stack trace at all.
+- On Linux, `strip` only after uploading.
+- `--include-source` uploads your source code. Ask the user first.
+- Stack traces need macOS, or Linux with glibc. Alpine and other musl systems have none.
+- Windows and WebAssembly have the type and message only. Uploading their symbols does not help.

@@ -1,0 +1,24 @@
+Package {
+    name: "app"
+    deps: [
+        Dep {
+            name: "posthog"
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.2", path: "posthog" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+        Dep {
+            name: "posthog.web"
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.6.2", path: "web" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi { symbols: ["checkout"] }
+    grants: [
+        Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

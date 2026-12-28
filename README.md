@@ -4,6 +4,10 @@
 
 A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) and reports errors and crashes to error tracking. It has no local flag evaluation or AI capture.
 
+## Coding agents
+
+[`skills/posthog`](skills/posthog/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags and error tracking on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`.
+
 ## Install
 
 Blood installs packages from Git. Add the SDK to `package.blood`, then run `blood pkg lock`:
@@ -433,7 +437,7 @@ uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url h
 
 ### Release
 
-1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION` and the README. CI checks that they match.
+1. Set the new version in `posthog/package.blood`, `web/package.blood`, `LIB_VERSION`, the README and `skills/posthog`. CI checks that they match.
 2. After merging, tag the commit: `git tag v0.6.2 && git push origin v0.6.2`. The tag is the release.
 
 ## License

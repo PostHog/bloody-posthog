@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the SDK from a Git tag the way a user does, with the README's manifest and first
-# example, and builds the result. Builds example/main.blood the same way.
+# example, and builds the result. Builds example/main.blood and the skill's examples the same way.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,6 +11,11 @@ grep -qF "version: \"$version\"" "$root/web/package.blood" ||
   { echo "web/package.blood is not at $version, the version in posthog/package.blood" >&2; exit 1; }
 [ "$(grep -oF "tag: \"v$version\"" "$root/README.md" | wc -l)" -eq 2 ] ||
   { echo "the README does not install v$version of both packages" >&2; exit 1; }
+skill="$root/skills/posthog"
+if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
+  grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then
+  echo "skills/posthog is not at $version, the version in posthog/package.blood" >&2; exit 1
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -46,4 +51,14 @@ sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    f
 cd "$work/web"
 blood pkg lock
 blood check
+
+for name in native web; do
+  cp -R "$skill/examples/$name" "$work/skill-$name"
+  cd "$work/skill-$name"
+  sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$skill/examples/$name/package.blood" > package.blood
+  blood pkg lock
+  blood check
+done
+cd "$work/skill-native"
+blood test
 echo "installed and ran v$version"

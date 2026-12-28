@@ -1,0 +1,25 @@
+namespace app
+
+/// `posthog.Live` with the HTTP client left out, for a stub to take its place.
+priv bundle Offline = { posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.StackTrace.None, std.sys.Host }
+
+test "a disabled client sends nothing and turns every flag off" {
+    provide { posthog.Live } {
+        let client = posthog.Client.new("phc_test", disabled: true)
+        defer client.shutdown()
+        assert !checkout(client, "user-1", 5)
+        assert client.capture(posthog.Event.new("user-1", "Ignored")).is_none()
+    }
+}
+
+test "a stubbed response turns a flag on" {
+    provide { Offline, http.Client.Stub(.empty()) } {
+        let body = r#"{"flags":{"new-checkout":{"key":"new-checkout","enabled":true}},"results":{}}"#
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str(body) }))
+        let client = posthog.Client.new("phc_test")
+        assert checkout(client, "user-1", 5)
+        client.shutdown()
+        // The flags request and one batch of events.
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
