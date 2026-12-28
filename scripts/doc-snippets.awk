@@ -1,6 +1,6 @@
 # Writes every ```blood block of the given Markdown files to OUT as a Blood file of its own, so
 # that `blood check` can compile the documentation. Usage:
-#   awk -v out=DIR -f scripts/doc-snippets.awk README.md skills/posthog/SKILL.md ...
+#   awk -v out=DIR -f scripts/doc-snippets.awk README.md posthog/skill/SKILL.md ...
 #
 # A block of whole definitions is written as it is. A block of statements is put inside a function
 # that has a `client`, a `token`, `flags`, a `cart` and an error `e`, unless the block makes its
@@ -18,7 +18,8 @@ function emit(text, where,    first, whole, lines, n, i, body) {
   count++
   file = sprintf("%s/s%02d.blood", out, count)
   printf "// %s\nnamespace docs.s%02d\n\n", where, count > file
-  gsub(/(^|\n)namespace [a-z_.]+\n/, "\n", text)
+  # With the documentation of the file, which would be attached to nothing.
+  gsub(/(^|\n)(\/\/\/[^\n]*\n)*namespace [a-z_.]+\n/, "\n", text)
   whole = text ~ /(^|\n)(pub fn|fn|layer|test|enum|struct|@derive)/
 
   if (text ~ /(^|[^A-Za-z_])Cart([^A-Za-z_]|$)/ || uses(text, "pay") || (!whole && text ~ /(^|[^A-Za-z_.])cart([^A-Za-z_]|$)/)) print "struct Cart {}" > file
@@ -37,7 +38,8 @@ function emit(text, where,    first, whole, lines, n, i, body) {
   if (whole) { printf "%s", text > file; close(file); return }
 
   own = text ~ /let client =/
-  printf "fn snippet(%stoken: str) needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {\n", (own ? "" : "client: posthog.Client, ") > file
+  printf "fn snippet(%s) needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {\n", (own ? "" : "client: posthog.Client") > file
+  if (text ~ /(^|[^A-Za-z_.])token([^A-Za-z_]|$)/) print "    let token = \"phc_test\"" > file
   body = ""
   n = split(text, lines, "\n")
   for (i = 1; i <= n; i++) if (lines[i] != "") body = body "    " lines[i] "\n"
@@ -46,7 +48,8 @@ function emit(text, where,    first, whole, lines, n, i, body) {
   if (text !~ /e =>/ && text ~ /(^|[^A-Za-z_.$])e([^A-Za-z_]|$)/) print "    let e = PayError.Declined { code: 51 }" > file
   printf "%s", body > file
   if (own && text !~ /shutdown/) print "    let _ = client.shutdown()" > file
-  print "    let _ = token\n}" > file
+  # A block may end in a value, which a function without a result cannot.
+  print "    let _ = 0u8\n}" > file
   close(file)
 }
 

@@ -1,0 +1,6 @@
+Migration { rules: [
+    .Replace { pattern: r#"posthog.Client.new($t)"#, to: r#"posthog.Client.new(project_token: $t)"# }
+    .Note { symbol: "posthog.Client.new", message: "takes the token by name since 0.9.0: posthog.Client.new(project_token: token, flush_at: 20), or posthog.Client.new(flush_at: 20) for the token of POSTHOG_PROJECT_TOKEN", origin: .Git }
+    .Note { symbol: "posthog.supervise", message: "takes the token by name since 0.9.0: posthog.supervise(project_token: token) { .. }, or posthog.supervise() { .. } for the token of POSTHOG_PROJECT_TOKEN", origin: .Git }
+    .Note { symbol: "posthog.supervise_program", message: "takes the token by name since 0.9.0: posthog.supervise_program(command, project_token: token)", origin: .Git }
+] }

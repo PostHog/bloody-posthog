@@ -73,7 +73,7 @@ fn too_large(base: str) -> http.ClientRequest {
 /// What arrived is checked on the server.
 fn redirects(base: str) -> bool needs { posthog.Services, std.sys.Env } {
     for path in ["moved", "away"] {
-        let client = posthog.Client.new("phc_test", host: "$base/$path", request_capture_max_retries: 0)
+        let client = posthog.Client.new(project_token: "phc_test", host: "$base/$path", request_capture_max_retries: 0)
         let _ = client.capture(posthog.Event.new("user-1", "Redirected"))
         let _ = client.shutdown()
     }
@@ -82,7 +82,7 @@ fn redirects(base: str) -> bool needs { posthog.Services, std.sys.Env } {
 
 /// The server refuses the first attempt.
 fn retry(base: str) -> bool needs { posthog.Services, std.sys.Env } {
-    let client = posthog.Client.new("phc_test", host: "$base/flaky")
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/flaky")
     defer client.shutdown()
     let accepted = client.capture(posthog.Event.new("user-1", "Retried").with("name", "José 🎄")).is_queued()
     let _ = client.flush()
@@ -92,7 +92,7 @@ fn retry(base: str) -> bool needs { posthog.Services, std.sys.Env } {
 /// A full queue is sent by `capture`, and the rest when the block ends. Runs the block twice,
 /// because the first must not leave anything for the second to wait on.
 fn queue(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
-    let client = posthog.Client.new("phc_test", host: "$base/queue", flush_at: 2, compression: .None)
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/queue", flush_at: 2, compression: .None)
     defer client.shutdown()
     let first = client.with_background_flush() {
         let _ = client.capture(posthog.Event.new("user-1", "One"))
@@ -109,7 +109,7 @@ fn queue(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tas
 /// The server answers after two seconds. The end of the block gives up before that, and the end of
 /// the next one leaves the outage time to pass.
 fn outage(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
-    let client = posthog.Client.new("phc_test", host: "$base/stuck", shutdown_timeout_ms: 300, compression: .None)
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/stuck", shutdown_timeout_ms: 300, compression: .None)
     let timer = std.time.Timer.start()
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "One")) }
     client.with_background_flush() { let _ = client.capture(posthog.Event.new("user-1", "Two")) }
@@ -119,7 +119,7 @@ fn outage(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Ta
 }
 
 fn flags(base: str) -> bool needs { posthog.Services, std.sys.Env } {
-    let client = posthog.Client.new("phc_test", host: "$base/flags-up")
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/flags-up")
     defer client.shutdown()
     let flags = client.evaluate_flags(posthog.FlagContext.new("user-1"))
     flags.is_enabled("beta") && !flags.is_enabled("missing")
@@ -128,7 +128,7 @@ fn flags(base: str) -> bool needs { posthog.Services, std.sys.Env } {
 }
 
 fn flags_down(base: str) -> bool needs { posthog.Services, std.sys.Env } {
-    let client = posthog.Client.new("phc_test", host: "$base/down")
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/down")
     defer client.shutdown()
     client.evaluate_flags(posthog.FlagContext.new("user-1")).get_flag("beta", send_feature_flag_events: false).is_none()
 }
@@ -143,7 +143,7 @@ layer LoudHttp: http.Client needs { http.Client, std.Log } {
 
 /// The program's error is sent, and what the HTTP client logs meanwhile is not.
 fn log_feedback(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Log, std.tasks.Tasks } {
-    let client = posthog.Client.new("phc_test", host: "$base/log")
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/log")
     defer client.shutdown()
     log_loudly(client)
     client.pending() == 0

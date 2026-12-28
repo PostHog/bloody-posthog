@@ -29,7 +29,7 @@ priv fn log_checkout(client: Client) needs { std.Log, Services } {
 
 test "an error record is captured with the records before it, and all reach the log below" {
     provide { NoStackFakes, FakeStack, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         log_checkout(c)
         let _ = c.shutdown()
         assert Logged.lines() == [
@@ -62,7 +62,7 @@ priv fn log_info(client: Client, message: str, fields: [std.log.Field] = []) nee
 
 test "every exception of the client carries the steps, and other events do not" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let _ = c.capture_exception("before any")
         log_info(c, "one")
         log_info(c, " ")
@@ -91,7 +91,7 @@ priv fn log_reserved(client: Client) needs { std.Log, Services } {
 
 test "fields never replace what PostHog reserves" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         log_reserved(c)
         let _ = c.shutdown()
         assert at(0, "batch/0/$STEPS/0/$$message") == "\"kept\"" && at(0, "batch/0/$STEPS/0/$$timestamp") != "1"
@@ -105,7 +105,7 @@ test "fields never replace what PostHog reserves" {
 
 test "steps stay within their budget, the newest last" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         for i in 0..2_000u64 { log_info(c, "é$i") }
         log_info(c, std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES, 'x')))
         let _ = c.capture_exception("x")
@@ -129,7 +129,7 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
 
 test "BeforeSend sees the steps and fields, and can remove them" {
     provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         log_checkout(c)
         let _ = c.shutdown()
         assert names(0) == "$$exception"
@@ -168,7 +168,7 @@ priv fn use_loudly(client: Client) needs { std.Log, Services } {
 
 test "what the SDK's own parts log is passed on and not captured" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([reply(401, ""), ok("{\"results\":{}}"), ok("{\"results\":{}}"), reply(500, "")]) } {
-        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        let c = Client.new(Config { flush_at: 1, ..config() })
         use_loudly(c)
         assert c.pending() == 0
         assert http.ClientStubCtrl.request_count() == 4
@@ -199,7 +199,7 @@ priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.T
 test "a background flush goes idle although its reporter and HTTP client log errors" {
     let refusals = [reply(401, "") for _ in 0..100u64]
     provide { Recording, BeforeSend.None, StackTrace.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new("phc_test", Config { flush_at: 1, flush_interval_ms: 20, ..config() })
+        let c = Client.new(Config { flush_at: 1, flush_interval_ms: 20, ..config() })
         log_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1
         assert c.pending() == 0
@@ -234,7 +234,7 @@ priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged:
 
 test "an error that another task logs during a send is captured" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let _ = c.capture(named("A"))
         let sending = std.sync.Channel.new<bool>(1)
         let logged = std.sync.Channel.new<bool>(1)
@@ -259,7 +259,7 @@ priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Task
 
 test "tasks can log at once" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         log_from_tasks(c)
         assert c.pending() == 20
         let _ = c.capture_exception("last")
@@ -271,7 +271,7 @@ test "tasks can log at once" {
 
 test "a disabled client only passes records on" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("", config())
+        let c = Client.new(Config { project_token: "", ..config() })
         log_checkout(c)
         let _ = c.shutdown()
         assert Logged.lines().len() == 4
@@ -291,7 +291,7 @@ priv fn capture_with_logging_clock(client: Client) -> Captured needs { std.Log, 
 @timeout(ms: 10_000)
 test "a clock may log while the client reads it" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { flush_at: 1, ..config() })
+        let c = Client.new(Config { flush_at: 1, ..config() })
         assert capture_with_logging_clock(c).is_queued()
         assert names(0) == "A"
         let _ = c.shutdown()

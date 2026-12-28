@@ -20,9 +20,9 @@ grep -q '^## Unreleased$' CHANGELOG.md ||
 files="
 posthog/package.blood native/package.blood web/package.blood posthog/config.blood
 README.md posthog/README.md native/README.md web/README.md
-skills/posthog/SKILL.md skills/posthog/references/error-tracking.md skills/posthog/references/platforms.md
-skills/posthog/examples/native/package.blood skills/posthog/examples/web/package.blood
-skills/posthog/scripts/check-install.sh
+posthog/skill/SKILL.md posthog/skill/references/error-tracking.md posthog/skill/references/platforms.md
+example/skill-native/package.blood example/skill-web/package.blood
+posthog/skill/scripts/check-install.sh
 "
 pattern=${old//./\\.}
 edited=$(mktemp)
@@ -35,6 +35,8 @@ for file in $files; do
 done
 sed "s/^## Unreleased$/## $new - $(date +%F)/" CHANGELOG.md > "$edited"
 cat "$edited" > CHANGELOG.md
+# The skill has the example programs as text, with their manifests.
+scripts/examples.sh
 
 # A place that this script does not know yet would stay at the old version.
 left=$(git grep -lF "$old" -- . ':!CHANGELOG.md' ':!migrations' ':!scripts/test-migration.sh' ':!package.lock' ':!.github' || true)

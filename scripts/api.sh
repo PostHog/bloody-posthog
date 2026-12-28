@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Writes the public API of the three packages to skills/posthog/references/api.txt: one signature
+# Writes the public API of the three packages to posthog/skill/references/api.txt: one signature
 # a line with the first sentence of its documentation, then the types with public fields. With --check it fails when the file is not
 # current, so a change of the public API shows up in the diff of a pull request.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-out=skills/posthog/references/api.txt
+out=posthog/skill/references/api.txt
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
 {

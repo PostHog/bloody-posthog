@@ -2,6 +2,23 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+This version changes how a client gets its project token. See "To upgrade" below.
+
+- Changed: the project token is a setting like the others, `project_token`, and has a name: `posthog.Client.new(project_token: token)`. `posthog.Client.new(flush_at: 20)` now changes a setting and takes the token from `POSTHOG_PROJECT_TOKEN`. `supervise` and `supervise_program` take it the same way.
+- Changed: an event that a full queue refuses reaches `Reporter.lost`, with the reason `.QueueFull`. Stderr still has one line for as long as the queue stays full.
+- Changed: the skill moved from `skills/posthog` to `posthog/skill`. It is now part of the `posthog` package, so an installed package has the skill of its own version.
+- Added: `migrations/to-0.9.0.blood` rewrites `posthog.Client.new(token)`, and names the other calls to change.
+
+To upgrade:
+
+- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.blood --apply` with [migrations/to-0.9.0.blood](migrations/to-0.9.0.blood).
+- Replace `posthog.Client.new(token, host: host)` with `posthog.Client.new(project_token: token, host: host)`, and `posthog.Client.new("", flush_at: 20)` with `posthog.Client.new(flush_at: 20)`.
+- Replace `posthog.supervise(token) { .. }` with `posthog.supervise(project_token: token) { .. }`, or with `posthog.supervise() { .. }` for the token of the environment.
+- A `Reporter` layer that counts lost events now also counts those that a full queue refuses.
+- Copy the skill from `posthog/skill`.
+
 ## 0.8.0 - 2026-12-28
 
 - Added: `skills/posthog/references/api.txt` lists every public signature, field and variant. CI fails when it is not current.

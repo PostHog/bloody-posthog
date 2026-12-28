@@ -52,7 +52,7 @@ priv fn reply_with(status: u16, name: str, value: str, body: str) -> http.StubRe
     .Ok { status, headers, body: std.bytes.of_str(body) }
 }
 
-priv fn config() -> Config { Config { disable_geoip: false, compression: .None } }
+priv fn config() -> Config { Config { project_token: "phc_test", disable_geoip: false, compression: .None } }
 
 priv bundle Fakes = { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
 

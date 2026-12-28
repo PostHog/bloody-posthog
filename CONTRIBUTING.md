@@ -4,9 +4,9 @@
 
 - Check [PostHog/sdk-specs](https://github.com/PostHog/sdk-specs) for a spec of the behavior you change. Where one exists, it is the contract that all PostHog SDKs share.
 - Everything public has a documentation comment. `blood map --sig --docs` shows its first sentence, which is what people and coding agents read first.
-- After a change of the public API, run `scripts/api.sh` and commit `skills/posthog/references/api.txt`. CI fails when the file is not current, so the change shows in the pull request.
-- Keep the README and `skills/posthog` in step with the code. `scripts/test-docs.sh` compiles every `blood` block in them.
-- Describe the change for users in `CHANGELOG.md`, under `## Unreleased`. For a breaking change, say what to do to upgrade, and add a rule to `migrations/` when a rewrite can do it.
+- After a change of the public API, run `scripts/api.sh` and commit `posthog/skill/references/api.txt`. CI fails when the file is not current, so the change shows in the pull request.
+- Keep the README and `posthog/skill` in step with the code. `scripts/test-docs.sh` compiles every `blood` block in them.
+- Describe the change for users in `CHANGELOG.md`, under `## Unreleased`. For a breaking change, say what to do to upgrade, and add a rule to `migrations/to-X.Y.Z.blood`, named after the version that will have the change, when a rewrite can do it. `scripts/test-migration.sh` tries each file on a program of the version before.
 - Keep out of the public API what users do not need: `priv` is the default choice.
 
 ## Build and test
@@ -15,7 +15,8 @@
 blood check && blood lint && blood test
 scripts/test-package.sh # installs the SDK from a Git tag, as a user does
 scripts/test-docs.sh # compiles the code in the README and in the skill
-scripts/api.sh --check # fails when the public API is not the one in skills/posthog/references/api.txt
+scripts/api.sh --check # fails when the public API is not the one in posthog/skill/references/api.txt
+scripts/examples.sh --check # fails when the examples in the skill are not those of example/skill-*
 scripts/test-migration.sh # rewrites a program written for 0.6.3, which it installs from GitHub
 ```
 

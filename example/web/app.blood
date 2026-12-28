@@ -10,9 +10,7 @@ fn pay() fails { CheckoutError } { fail .CardDeclined { code: 51 } }
 pub fn checkout(token: [u8], host: [u8], user: [u8], run_id: [u8]) -> bool {
     provide { posthog.web.Live } {
         let user_id = std.text.from_utf8_lossy(user)
-        let client = posthog.Client.new(
-            std.text.from_utf8_lossy(token),
-            host: std.text.from_utf8_lossy(host),
+        let client = posthog.Client.new(project_token: std.text.from_utf8_lossy(token), host: std.text.from_utf8_lossy(host),
             disable_geoip: false,
             defaults: posthog.Defaults.new().with("run_id", std.text.from_utf8_lossy(run_id)),
         )

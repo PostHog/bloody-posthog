@@ -71,7 +71,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Invited Teammate").with_grou
 ## Properties for every event
 
 ```blood
-let client = posthog.Client.new(token, defaults: posthog.Defaults.new().with("region", "eu"))
+let client = posthog.Client.new(project_token: token, defaults: posthog.Defaults.new().with("region", "eu"))
 ```
 
 The event's own value wins, also when it is `null`. `defaults` are fixed when the client is made, so keep anything about a person or request out of them.
@@ -100,7 +100,7 @@ Provide it **inside** `posthog.Live`, around the code that captures: `provide { 
 - **Inside `posthog.run(client) { client => .. }`**, `capture` never waits. The end of the block sends what is left and shuts the client down, within twice `shutdown_timeout_ms`.
 - `client.with_background_flush() { .. }` is the first half of `run`, for a client that is shut down elsewhere.
 - **Without either**, the capture that reaches `flush_at` sends before it returns. In an outage that is about a minute with the defaults, and up to two and a half when PostHog asks for long waits. Later captures then leave the network alone for up to 30 seconds.
-- An outage loses the batch that ran out of retries. The rest stays queued, up to `max_queue_size`. Beyond that, new events are refused with `.QueueFull`.
+- An outage loses the batch that ran out of retries. The rest stays queued, up to `max_queue_size`. Beyond that, new events are refused with `.QueueFull`, which a `Reporter` layer gets in `lost` for each event. Stderr has one line for as long as the queue stays full.
 - `flush` waits for the network and returns a `posthog.FlushReport`: `sent` (PostHog accepted them), `lost`, `queued` (still waiting), and `stopped`, the reason it ended early. `report.is_complete()` is `true` when nothing was lost and nothing is left. `shutdown` returns the same, and reports what it could not send as lost.
 - Do not call `flush` after every event. Do call it before anything that ends the process without running `defer`, such as `std.os.exit`.
 - Short programs without `run` need neither: capture, then let `defer client.shutdown()` send.

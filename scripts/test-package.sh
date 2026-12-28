@@ -22,16 +22,16 @@ check_versions() {
     grep -qF "branch v$version " "$at/$readme/README.md" ||
       { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; return 1; }
   done
-  skill="$at/skills/posthog"
+  skill="$at/posthog/skill"
   if ! grep -qF "SDK \`v$version\`" "$skill/SKILL.md" ||
     grep -rnE 'tag: "v|bloody-posthog/tree/v' "$skill" | grep -vE "(tag: \"|tree/)v${version//./\\.}[\"/]"; then
-    echo "skills/posthog is not at $version, the version in posthog/package.blood" >&2; return 1
+    echo "posthog/skill is not at $version, the version in posthog/package.blood" >&2; return 1
   fi
 }
 
 check_versions "$root"
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$root/posthog/package.blood")
-skill="$root/skills/posthog"
+skill="$root/posthog/skill"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -106,10 +106,14 @@ fi
 grep -qF 'add to `deps` in package.blood' "$work/missing"
 blood pkg lock
 blood check
-# The installed package says where its skill is. The cache is elsewhere on Windows.
+# The installed package has the skill of its version. The cache is elsewhere on Windows.
 cache=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
 hash=$(grep -A8 'name: "posthog"' package.lock | sed -n 's/.*hash: "blake3:\(.*\)"/\1/p' | head -1)
-if [ -d "$cache/$hash" ]; then grep -qF "branch v$version " "$cache/$hash/README.md"; fi
+if [ -d "$cache/$hash" ]; then
+  grep -qF "branch v$version " "$cache/$hash/README.md"
+  grep -qF "SDK \`v$version\`" "$cache/$hash/skill/SKILL.md"
+  [ -f "$cache/$hash/skill/references/api.txt" ] && [ -f "$cache/$hash/skill/references/example-native.md" ]
+fi
 blood build app.main -o "$work/out"
 blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"
@@ -131,9 +135,9 @@ blood pkg lock
 blood check
 
 for name in native web; do
-  cp -R "$skill/examples/$name" "$work/skill-$name"
+  cp -R "$root/example/skill-$name" "$work/skill-$name"
   cd "$work/skill-$name"
-  sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$skill/examples/$name/package.blood" > package.blood
+  sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/example/skill-$name/package.blood" > package.blood
   "$skill/scripts/check-install.sh" .
   blood pkg lock
   blood check

@@ -15,7 +15,7 @@ posthog/client.blood:
   pub struct Client  // Queues events and sends them in batches.
   pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
   pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
-  pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // `project_token` is the project's `phc_...` token.
+  pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // Takes the settings of `Config` by name.
   pub fn Client.pending(c: Client) -> u64  // Events accepted and not yet delivered or lost.
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
   pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
@@ -112,8 +112,8 @@ posthog/stack_trace.blood:
 posthog/supervisor.blood:
   pub shareable service Environment  // Changes this process's environment variables, which takes a call into the operating system.
   pub bundle SupervisorServices  // What `supervise` needs besides `Services`.
-  pub fn supervise(project_token: str = "", move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, or a failure that `main` did not catch.
-  pub fn supervise_program(command: Vec<str>, project_token: str = "", move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
+  pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, or a failure that `main` did not catch.
+  pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
 posthog/testing.blood:
   pub bundle Test  // What a test provides instead of `Live`.
   pub fn Test.event_names() -> Vec<str> needs { TestControl }  // The names of `Test.events`.
@@ -171,8 +171,7 @@ pub enum Captured {
     Disabled,
     /// `BeforeSend` returned `None` for the event.
     Dropped,
-    /// The event cannot be sent as it is, which `Reporter.lost` got too, or the queue is full,
-    /// which `Reporter.warn` gets once for as long as it lasts.
+    /// The event cannot be sent as it is, or the queue is full. `Reporter.lost` got it too.
     Refused { reason: LossReason },
 }
 
@@ -187,8 +186,10 @@ pub enum Compression { None, Gzip }
 
 /// The settings of a `Client`. Every field has a default, so name only what you change:
 ///
-///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+///     posthog.Client.new(project_token: token, host: "https://eu.i.posthog.com", flush_at: 20)
 pub struct Config {
+    /// The project's `phc_...` token. Left out, it is `POSTHOG_PROJECT_TOKEN` from the environment.
+    pub project_token: str = "",
     /// Where PostHog is. EU projects use `https://eu.i.posthog.com`. Left out, it is
     /// `POSTHOG_HOST` from the environment, and `https://us.i.posthog.com` without that.
     pub host: str = "",
@@ -397,10 +398,10 @@ pub struct LostEvent {
 ///
 /// Calls arrive on the task that captured or flushed, with no SDK lock held.
 pub shareable service Reporter default Reporter.Stderr {
-    /// Events that will not be delivered.
+    /// Events that will not be delivered, also each one that a full queue refuses.
     fn lost(loss: Loss);
-    /// Everything else that went wrong: a failed flags request, a full queue, a token that
-    /// disables the client.
+    /// Everything else that went wrong: a failed flags request, a token that disables the
+    /// client, and once for as long as it lasts, a full queue.
     fn warn(message: str);
     /// What the SDK did, while `Config.debug` is on: each request with its answer.
     fn debug(message: str) {}

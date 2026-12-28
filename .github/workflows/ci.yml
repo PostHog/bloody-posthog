@@ -44,6 +44,8 @@ jobs:
       - name: Public API is the committed one
         if: runner.os == 'Linux'
         run: scripts/api.sh --check
+      - name: Examples in the skill are the tested ones
+        run: scripts/examples.sh --check
       - name: Migration rewrites an older program
         if: runner.os == 'Linux'
         run: scripts/test-migration.sh
