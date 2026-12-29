@@ -46,7 +46,7 @@ pub struct Config {
     pub request_flags_max_retries: u64 = 1,
     /// For each attempt, which `Client.evaluate_flags` waits for.
     pub request_flags_timeout_ms: u64 = 3_000,
-    /// Of capture requests only.
+    /// Of requests with events or log records, not of flags requests.
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
@@ -54,11 +54,44 @@ pub struct Config {
     pub defaults: Defaults = Defaults.new(),
     /// Accept every call and send nothing. To check what a test captured, provide `Test` instead.
     pub disabled: bool = false,
+    /// Log records: what they say about the program, and how they are sent.
+    pub logs: LogsConfig = LogsConfig {},
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
     /// `None` reads `POSTHOG_RUNTIME` (`client` or `server`), and is a server without it.
     pub runtime: Option<Runtime> = .None,
+}
+
+/// How a `Client` sends log records, as `Config.logs`. `Config.compression` and the
+/// `request_capture_*` settings apply to them too.
+///
+///     posthog.Client.new(token, logs: posthog.LogsConfig { service_name: "checkout", environment: "production" })
+pub struct LogsConfig {
+    /// The program's name, by which PostHog groups logs. Left out, it is `unknown_service`.
+    pub service_name: str = "",
+    /// The program's version.
+    pub service_version: str = "",
+    /// Where it runs, such as `production`.
+    pub environment: str = "",
+    /// What else describes the program, such as its region. `service_name`, `service_version`,
+    /// `environment` and the SDK's own attributes win over the same keys here.
+    pub resource_attributes: LogAttributes = LogAttributes.new(),
+    /// The least severe `std.Log` record that the `Logs` layer sends. `Client.capture_log` and
+    /// `Client.logger` send every level.
+    pub min_level: LogLevel = .Info,
+    /// Queued records that trigger a flush.
+    pub flush_at: u64 = 100,
+    /// How often `Client.with_background_flush` sends records.
+    pub flush_interval_ms: u64 = 3_000,
+    /// The most records in one request.
+    pub max_batch_size: u64 = 100,
+    /// Records held in memory. Beyond it, the oldest are dropped.
+    pub max_queue_size: u64 = 10_000,
+    /// The most records accepted in each `rate_window_ms`. More are dropped. 0 is no limit.
+    pub rate_limit: u64 = 10_000,
+    /// 0 is no limit.
+    pub rate_window_ms: u64 = 10_000,
 }
 
 /// `ours`, or the environment variable `name` when `ours` is blank.

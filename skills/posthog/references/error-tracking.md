@@ -93,7 +93,7 @@ POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-su
 
 It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. It does not use uploaded symbols.
 
-## Logs
+## Exceptions from `std.Log`
 
 ```blood
 pub fn main() {
@@ -112,7 +112,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
-- `std.Log.error` captures an exception. `info` and `warn` become steps on the client's next exceptions. `debug` and `trace` are not sent. This is not PostHog's Logs product: records without an exception are never sent.
+- `std.Log.error` captures an exception. `info` and `warn` become steps on the client's next exceptions. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
 - Provide `posthog.Log(client)` in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
 - These exceptions have **no person**. For one, use `capture_exception`.
 - Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.

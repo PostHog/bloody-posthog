@@ -12,7 +12,7 @@ posthog/client.blood:
   pub enum Captured  // What `Client.capture` did with an event.
   pub fn Captured.is_queued(c: Captured) -> bool  // Whether the event was queued.
   pub fn Captured.uuid(c: Captured) -> Option<str>  // The uuid of a queued event.
-  pub struct Client  // Queues events and sends them in batches.
+  pub struct Client  // Queues events and logs, and sends them in batches.
   pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
   pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
   pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // `project_token` is the project's `phc_...` token.
@@ -20,8 +20,9 @@ posthog/client.blood:
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
   pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
   pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
-  pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out: nothing was lost and nothing is left.
+  pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events and logs: nothing was lost and nothing is left.
   pub bundle Live  // Everything a `main` needs to use a `Client`.
+  pub struct LogsReport  // What a `flush` or a `shutdown` did with the log records of `Client.capture_log`, `Client.logger` and the `Logs` layer.
   pub bundle Services  // What a function that captures or flushes needs.
   pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` with `client`, flushing in the background, and shuts the client down when `body` ends, also by failing.
 posthog/config.blood:
@@ -30,6 +31,7 @@ posthog/config.blood:
   pub const DEFAULT_HOST: str  // PostHog's US cloud, which a client uses without a `host` and without `POSTHOG_HOST`.
   pub const LIB_NAME: str  // The name the SDK sends as `$lib`.
   pub const LIB_VERSION: str  // The version of the SDK, sent as `$lib_version`.
+  pub struct LogsConfig  // How a `Client` sends log records, as `Config.logs`.
   pub enum Runtime  // Where the program runs.
 posthog/defaults.blood:
   pub struct Defaults  // Properties and options for every event of a client.
@@ -95,6 +97,39 @@ posthog/flag_request.blood:
   pub fn FlagsError.hint(e: FlagsError) -> Option<str>  // What to change, for the errors that have one fix.
 posthog/log.blood:
   pub layer Log(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it.
+posthog/logs.blood:
+  pub fn Client.capture_log(c: Client, move log: LogRecord) needs { Services }  // Queues a log record for PostHog's Logs, with the time of this call.
+  pub fn Client.logger(c: Client, move context: LogContext = LogContext {}) -> Logger from { c }  // A logger, whose records belong to the person and session of `context`.
+  pub struct LogAttributes  // Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
+  pub fn LogAttributes.new() -> LogAttributes  // No attributes yet.
+  pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T) -> LogAttributes  // Sets an attribute, from any `std.Json` value.
+  pub struct LogContext  // Whom the records of a `Logger` are about.
+  pub enum LogLevel  // How serious a log record is.
+  pub struct LogRecord  // One log record, for `Client.capture_log`.
+  pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
+  pub fn LogRecord.body(r: LogRecord) -> str  // The text.
+  pub fn LogRecord.level(r: LogRecord) -> LogLevel  // How serious the record is.
+  pub fn LogRecord.new(body: str) -> LogRecord  // A record of level `Info`.
+  pub fn LogRecord.with<T: std.Json>(move r: LogRecord, key: str, value: T) -> LogRecord  // Sets an attribute, from any `std.Json` value.
+  pub fn LogRecord.with_body(move r: LogRecord, body: str) -> LogRecord  // Replaces the text, for a `BeforeSend` layer.
+  pub fn LogRecord.with_distinct_id(move r: LogRecord, distinct_id: str) -> LogRecord  // Links the record to a person, as `posthogDistinctId`.
+  pub fn LogRecord.with_fields(move r: LogRecord, fields: [std.log.Field]) -> LogRecord  // Sets an attribute for each of the fields that `std.Log` takes.
+  pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) -> LogRecord  // Lists the flags of `flags` that are on, as `feature_flags`.
+  pub fn LogRecord.with_level(move r: LogRecord, level: LogLevel) -> LogRecord  // Sets how serious the record is.
+  pub fn LogRecord.with_session_id(move r: LogRecord, session_id: str) -> LogRecord  // Links the record to a session and its replay, as `sessionId`.
+  pub fn LogRecord.with_span_id(move r: LogRecord, span_id: str) -> LogRecord  // Links the record to a span, by its 16 hexadecimal digits.
+  pub fn LogRecord.with_trace(move r: LogRecord, span: std.log.SpanContext) -> LogRecord  // Links the record to a span, such as the one that `std.log.SpanContext.parse_traceparent` reads from a request.
+  pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord  // Sets the W3C trace flags.
+  pub fn LogRecord.with_trace_id(move r: LogRecord, trace_id: str) -> LogRecord  // Links the record to a trace, by its 32 hexadecimal digits.
+  pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord  // Removes an attribute, for a `BeforeSend` layer.
+  pub struct Logger  // Captures log records with one call for each level.
+  pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Debug`.
+  pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Error`.
+  pub fn Logger.fatal(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Fatal`.
+  pub fn Logger.info(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Info`.
+  pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Trace`.
+  pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Warn`.
+  pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.min_level` and above also go to PostHog's Logs, with their fields as attributes.
 posthog/reporter.blood:
   pub struct Loss  // Events that were lost together, for example the events of one request.
   pub fn Loss.summary(loss: Loss) -> str  // One line that says how many events were lost and why, without their content, and what to change when the reason has one fix.
@@ -120,6 +155,7 @@ posthog/testing.blood:
   pub fn Test.events() -> Vec<TestEvent> needs { TestControl }  // The events PostHog received, in the order they arrived.
   pub fn Test.events_named(name: str) -> Vec<TestEvent> needs { TestControl }  // The received events with this name.
   pub fn Test.flag_requests() -> u64 needs { TestControl }  // How many times flags were evaluated, each of which is a request that PostHog bills.
+  pub fn Test.logs() -> Vec<TestLog> needs { TestControl }  // The log records PostHog received, in the order they arrived.
   pub fn Test.lost() -> Vec<LostEvent> needs { TestControl }  // The events the SDK reported as lost, each with its reason.
   pub fn Test.respond_with(status: u16) needs { TestControl }  // Makes every later request end with `status`, to test what a program does while PostHog is down or refuses it: 503 for an outage, 401 for a wrong token.
   pub fn Test.set_flag<T: std.Json>(key: str, value: T) needs { TestControl }  // Gives the flag `key` a value for every person: `true`, `false`, or the key of a variant.
@@ -129,6 +165,8 @@ posthog/testing.blood:
   pub layer TestControl.Memory: http.Client, Reporter, TestControl  // The PostHog in memory behind `Test`.
   pub struct TestEvent  // One event as PostHog received it.
   pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value>  // A property's value: `event.property("plan") == .Some(.Str { value: "pro" })`.
+  pub struct TestLog  // One log record as PostHog received it.
+  pub fn TestLog.attribute(l: TestLog, key: str) -> Option<std.json.Value>  // An attribute's value: `log.attribute("order") == .Some(.Str { value: "o-7" })`.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
@@ -147,6 +185,10 @@ The public fields, variants and operations of the types above:
 /// Runs on the task that captured, with no SDK lock held.
 pub shareable service BeforeSend default BeforeSend.None {
     fn before_send(move event: Event) -> Option<Event>;
+    /// Sees each log record before it is queued: the place to remove secrets from its text and
+    /// attributes. Return the record, changed or not, or `None` to drop it. A layer without this
+    /// operation sends every record as it is.
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 /// The running program's own binary, as its debug symbols identify it.
@@ -176,7 +218,7 @@ pub enum Captured {
     Refused { reason: LossReason },
 }
 
-/// Queues events and sends them in batches. Share it by reference between tasks. The compiler
+/// Queues events and logs, and sends them in batches. Share it by reference between tasks. The compiler
 /// refuses a program that forgets `shutdown`.
 pub struct Client {
 }
@@ -210,7 +252,7 @@ pub struct Config {
     pub request_flags_max_retries: u64 = 1,
     /// For each attempt, which `Client.evaluate_flags` waits for.
     pub request_flags_timeout_ms: u64 = 3_000,
-    /// Of capture requests only.
+    /// Of requests with events or log records, not of flags requests.
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
@@ -218,6 +260,8 @@ pub struct Config {
     pub defaults: Defaults = Defaults.new(),
     /// Accept every call and send nothing. To check what a test captured, provide `Test` instead.
     pub disabled: bool = false,
+    /// Log records: what they say about the program, and how they are sent.
+    pub logs: LogsConfig = LogsConfig {},
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
@@ -314,6 +358,80 @@ pub struct FlushReport {
     pub queued: u64,
     /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
     pub stopped: Option<LossReason>,
+    /// The same counts for log records, which are not part of those above.
+    pub logs: LogsReport = LogsReport {},
+}
+
+/// Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
+///
+///     posthog.LogAttributes.new().with("region", "eu").with("replica", 3u64)
+pub struct LogAttributes {
+}
+
+/// Whom the records of a `Logger` are about.
+pub struct LogContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+}
+
+/// How serious a log record is.
+@derive(Copy, Eq, Ord, Show)
+pub enum LogLevel { Trace, Debug, Info, Warn, Error, Fatal }
+
+/// One log record, for `Client.capture_log`. Keep the text constant and put what varies in
+/// attributes, which take any `std.Json` value.
+///
+///     posthog.LogRecord.new("payment failed").with_level(.Error).with("order", "o-7")
+pub struct LogRecord {
+}
+
+/// Captures log records with one call for each level. `Client.logger` makes it.
+pub struct Logger {
+}
+
+/// How a `Client` sends log records, as `Config.logs`. `Config.compression` and the
+/// `request_capture_*` settings apply to them too.
+///
+///     posthog.Client.new(token, logs: posthog.LogsConfig { service_name: "checkout", environment: "production" })
+pub struct LogsConfig {
+    /// The program's name, by which PostHog groups logs. Left out, it is `unknown_service`.
+    pub service_name: str = "",
+    /// The program's version.
+    pub service_version: str = "",
+    /// Where it runs, such as `production`.
+    pub environment: str = "",
+    /// What else describes the program, such as its region. `service_name`, `service_version`,
+    /// `environment` and the SDK's own attributes win over the same keys here.
+    pub resource_attributes: LogAttributes = LogAttributes.new(),
+    /// The least severe `std.Log` record that the `Logs` layer sends. `Client.capture_log` and
+    /// `Client.logger` send every level.
+    pub min_level: LogLevel = .Info,
+    /// Queued records that trigger a flush.
+    pub flush_at: u64 = 100,
+    /// How often `Client.with_background_flush` sends records.
+    pub flush_interval_ms: u64 = 3_000,
+    /// The most records in one request.
+    pub max_batch_size: u64 = 100,
+    /// Records held in memory. Beyond it, the oldest are dropped.
+    pub max_queue_size: u64 = 10_000,
+    /// The most records accepted in each `rate_window_ms`. More are dropped. 0 is no limit.
+    pub rate_limit: u64 = 10_000,
+    /// 0 is no limit.
+    pub rate_window_ms: u64 = 10_000,
+}
+
+/// What a `flush` or a `shutdown` did with the log records of `Client.capture_log`,
+/// `Client.logger` and the `Logs` layer.
+@derive(Copy, Eq, Show)
+pub struct LogsReport {
+    /// Records that PostHog accepted.
+    pub sent: u64 = 0,
+    /// Records lost for good. `Reporter.warn` got the reason.
+    pub lost: u64 = 0,
+    /// Records still queued. After `shutdown` there are none.
+    pub queued: u64 = 0,
 }
 
 /// Events that were lost together, for example the events of one request.
@@ -428,6 +546,7 @@ pub shareable service TestControl {
     fn put_flag_payload(key: str, move payload: std.json.Value);
     fn answer_with(status: u16);
     fn received() -> Vec<TestEvent>;
+    fn received_logs() -> Vec<TestLog>;
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
     fn reported_warnings() -> Vec<str>;
@@ -445,6 +564,21 @@ pub struct TestEvent {
     pub properties: std.json.Value,
     /// A JSON object.
     pub options: std.json.Value,
+}
+
+/// One log record as PostHog received it.
+@derive(Eq, Show)
+pub struct TestLog {
+    pub body: str,
+    pub level: LogLevel,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+    /// A JSON object of what describes the program, such as `service.name`.
+    pub resource: std.json.Value,
+    /// Empty for a record without a trace.
+    pub trace_id: str,
+    /// Empty for a record without a span.
+    pub span_id: str,
 }
 
 /// The functions `posthog.js` gives the WebAssembly module.

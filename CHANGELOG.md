@@ -2,6 +2,13 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
+- Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
+- Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
+- Added: `Test.logs` returns the log records that arrived.
+
 ## 0.8.0 - 2026-12-28
 
 - Added: `skills/posthog/references/api.txt` lists every public signature, field and variant. CI fails when it is not current.

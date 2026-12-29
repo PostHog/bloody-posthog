@@ -20,10 +20,6 @@ priv struct State {
     stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
     outside: Vec<u64> = [],
-    /// The task that holds `sending`, by `std.tasks.job_id`, or 0.
-    sender: u64 = 0,
-    /// Goes up with every request and wait of a send, so that others see whether it is stuck.
-    progress: u64 = 0,
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
     /// Events that PostHog accepted, and events lost while sending, since the client was made.
@@ -31,7 +27,40 @@ priv struct State {
     lost: u64 = 0,
 }
 
-/// Queues events and sends them in batches. Share it by reference between tasks. The compiler
+/// What is sent apart from the other: a slow or failing endpoint does not hold up the other one.
+@derive(Copy, Eq)
+priv enum Pipe { Events, Logs }
+
+/// The sending side of one `Pipe`.
+priv struct Lane {
+    /// Held while sending, so requests go out one at a time and in order.
+    sending: std.sync.Semaphore,
+    /// Wakes the background flush.
+    wake: std.sync.Channel<()>,
+    turn: std.sync.Mutex<Holder>,
+}
+
+@derive(Copy)
+priv struct Holder {
+    /// The task that holds `sending`, by `std.tasks.job_id`, or 0.
+    sender: u64 = 0,
+    /// Goes up with every request and wait of a send, so that others see whether it is stuck.
+    progress: u64 = 0,
+}
+
+priv fn Lane.new() -> Lane {
+    Lane { sending: std.sync.Semaphore.new(1), wake: std.sync.Channel.new<()>(1), turn: std.sync.Mutex.new(Holder {}) }
+}
+
+priv fn Lane.release(move l: Lane) {
+    let Lane { wake, turn, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move turn)
+    std.sync.Channel.release(move wake)
+}
+
+priv fn lane(c: Client, pipe: Pipe) -> view Lane from { c } { if pipe == .Logs { c.logs_lane } else { c.events_lane } }
+
+/// Queues events and logs, and sends them in batches. Share it by reference between tasks. The compiler
 /// refuses a program that forgets `shutdown`.
 pub struct Client {
     priv project_token: str,
@@ -47,10 +76,9 @@ pub struct Client {
     priv reported: std.sync.Mutex<Remembered>,
     /// What `Log` recorded for the next exceptions.
     priv steps: std.sync.Mutex<Steps>,
-    /// Held while sending, so requests go out one at a time and in order.
-    priv sending: std.sync.Semaphore,
-    /// Wakes the background flush.
-    priv wake: std.sync.Channel<()>,
+    priv logs: std.sync.Mutex<LogState>,
+    priv events_lane: Lane,
+    priv logs_lane: Lane,
 }
 
 /// `project_token` is the project's `phc_...` token. Never fails: without a token, or with a
@@ -65,6 +93,7 @@ pub struct Client {
 pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env } {
     let token = or_env(project_token, "POSTHOG_PROJECT_TOKEN")
     config.max_batch_size = std.num.max(config.max_batch_size, 1)
+    config.logs.max_batch_size = std.num.max(config.logs.max_batch_size, 1)
     let enabled = !config.disabled
     if enabled && token.is_empty() {
         Reporter.warn("no project token; the client is disabled: pass the project's `phc_...` token, or set POSTHOG_PROJECT_TOKEN")
@@ -91,6 +120,7 @@ pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> C
     Client {
         project_token: token,
         host,
+        logs: std.sync.Mutex.new(LogState { queue: std.VecDeque.new<QueuedLog>(), batch_limit: config.logs.max_batch_size }),
         config: move config,
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
@@ -99,8 +129,8 @@ pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> C
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
         steps: std.sync.Mutex.new(Steps {}),
-        sending: std.sync.Semaphore.new(1),
-        wake: std.sync.Channel.new<()>(1),
+        events_lane: Lane.new(),
+        logs_lane: Lane.new(),
     }
 }
 
@@ -121,11 +151,12 @@ pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R
     defer client.shutdown()
     // The body of `with_background_flush`, which the compiler cannot expand inside another block.
     let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
-    let stopped = std.sync.Semaphore.new(0)
+    let (stopped, logs_stopped) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     if has_threads() { client.state.with { mut s => s.background += 1 } }
     scope {
-        let worker = fork { flush_loop(client, stop_at_ns, stopped) }
-        defer stop_background(client, stop_at_ns, stopped, move worker)
+        let worker = fork { flush_loop(client, .Events, stop_at_ns, stopped) }
+        let logs_worker = fork { flush_loop(client, .Logs, stop_at_ns, logs_stopped) }
+        defer stop_background(client, stop_at_ns, stopped, logs_stopped, move worker, move logs_worker)
         body(client)?
     }
 }
@@ -210,26 +241,28 @@ pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services
 priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
 
 /// Whether the queue is full enough to send, and not waiting for an outage to pass.
-priv fn is_due(c: Client) -> bool needs { std.sys.Clock } {
+priv fn is_due(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } {
     // Read before taking the lock, which a clock that logs would take again.
     let now = std.sys.Clock.now()
+    if pipe == .Logs { return c.logs.with { mut s => s.queue.len() >= c.config.logs.flush_at && now >= s.retry_at_ns } }
     c.state.with { mut s => s.queue.len() >= c.config.flush_at && now >= s.retry_at_ns }
 }
 
-priv fn is_outage_over(c: Client) -> bool needs { std.sys.Clock } {
+priv fn is_outage_over(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if pipe == .Logs { return c.logs.with { mut s => now >= s.retry_at_ns } }
     c.state.with { mut s => now >= s.retry_at_ns }
 }
 
 /// Sends the queue once it holds `Config.flush_at` events, on the background task if there is one.
 priv fn send_if_due(c: Client) needs { Services } {
-    if !wake_background(c) && is_due(c) { flush_automatically(c) }
+    if !wake_background(c, .Events) && is_due(c, .Events) { flush_automatically(c, .Events) }
 }
 
 /// Wakes the background flush when the queue is full enough. Returns whether there is one.
-priv fn wake_background(c: Client) -> bool needs { std.sys.Clock } {
+priv fn wake_background(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } {
     let background = c.state.with { mut s => s.background > 0 }
-    if background && is_due(c) { let _ = c.wake.try_send(()) }
+    if background && is_due(c, pipe) { let _ = lane(c, pipe).wake.try_send(()) }
     background
 }
 
@@ -280,12 +313,26 @@ pub struct FlushReport {
     pub queued: u64,
     /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
     pub stopped: Option<LossReason>,
+    /// The same counts for log records, which are not part of those above.
+    pub logs: LogsReport = LogsReport {},
 }
 
-/// Whether everything went out: nothing was lost and nothing is left.
-pub fn FlushReport.is_complete(r: FlushReport) -> bool { r.lost == 0 && r.queued == 0 }
+/// What a `flush` or a `shutdown` did with the log records of `Client.capture_log`,
+/// `Client.logger` and the `Logs` layer.
+@derive(Copy, Eq, Show)
+pub struct LogsReport {
+    /// Records that PostHog accepted.
+    pub sent: u64 = 0,
+    /// Records lost for good. `Reporter.warn` got the reason.
+    pub lost: u64 = 0,
+    /// Records still queued. After `shutdown` there are none.
+    pub queued: u64 = 0,
+}
 
-/// Events accepted and not yet delivered or lost.
+/// Whether everything went out, events and logs: nothing was lost and nothing is left.
+pub fn FlushReport.is_complete(r: FlushReport) -> bool { r.lost == 0 && r.queued == 0 && r.logs.lost == 0 && r.logs.queued == 0 }
+
+/// Events accepted and not yet delivered or lost. Log records are not counted.
 pub fn Client.pending(c: Client) -> u64 {
     c.state.with { mut s => s.queue.len() + s.in_flight }
 }
@@ -293,12 +340,17 @@ pub fn Client.pending(c: Client) -> u64 {
 /// Sends every event queued before the call, and returns once each is delivered or reported
 /// lost. When PostHog cannot be reached it stops after the first batch that is lost for that
 /// reason, and the rest stay queued. Never fails. The report says how many events PostHog
-/// accepted, which is how a program checks that its events arrive.
+/// accepted, which is how a program checks that its events arrive. Log records are sent next, in
+/// requests of their own.
 pub fn Client.flush(c: Client) -> FlushReport needs { Services } {
     let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
+    let logs_before = logs_report(c)
     let done = send_queue(c, deadline_in(std.u64.MAX), .Asked)
+    let logs_left = send_logs(c, deadline_in(std.u64.MAX), .Asked)
+    let logs = logs_since(c, logs_before)
+    let stopped = if done.left.is_some() { done.left.clone() } else { logs_left }
     // Another task may have sent what was queued, while this one waited for its turn.
-    c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost, queued: s.queue.len() + s.in_flight, stopped: done.left.clone() } }
+    c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost, queued: s.queue.len() + s.in_flight, stopped: stopped.clone(), logs } }
 }
 
 /// What a send did.
@@ -318,8 +370,9 @@ priv fn report_sent(c: Client, done: Sent, trigger: Trigger) needs { Reporter } 
     report_debug(c, "$what: ${done.sent} event(s) sent, ${done.lost} lost, ${c.pending()} still queued$why")
 }
 
-priv fn flush_automatically(c: Client) needs { Services } {
-    let _ = send_queue(c, deadline_in(std.u64.MAX), .Automatic)
+priv fn flush_automatically(c: Client, pipe: Pipe) needs { Services } {
+    if pipe == .Logs { let _ = send_logs(c, deadline_in(std.u64.MAX), .Automatic) }
+    else { let _ = send_queue(c, deadline_in(std.u64.MAX), .Automatic) }
 }
 
 @derive(Copy)
@@ -330,40 +383,62 @@ priv enum Trigger {
     Automatic,
 }
 
-priv fn note_progress(c: Client) { c.state.with { mut s => s.progress += 1 } }
+priv fn note_progress(l: Lane) { l.turn.with { mut t => t.progress += 1 } }
 
 /// How much longer than its timeout a request may take before its send counts as stuck.
 priv const STUCK_GRACE_MS: u64 = 1_000
 
-/// Sends the queue.
-priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent needs { Services } {
-    // Called by the HTTP client or clock of a send, which would wait for itself. That send, or the
-    // next one, takes the events.
+@derive(Copy)
+priv enum Taken {
+    /// This task may send, and calls `end_turn` after.
+    Granted,
+    /// Called by the HTTP client or clock of a send, which would wait for itself. That send, or
+    /// the next one, takes what is queued.
+    Nested,
+    GaveUp,
+}
+
+/// Waits until no other task sends on `l`.
+priv fn take_turn(c: Client, l: Lane) -> Taken {
     let job = std.tasks.job_id()
-    if c.state.with({ mut s => s.sender == job }) { return Sent {} }
-    let losses: Vec<Loss> = []
+    if l.turn.with({ mut t => t.sender == job }) { return .Nested }
     // A cancelled task must not wait for another task's retries, nor the only thread for itself.
-    let seen = c.state.with { mut s => s.progress }
+    let seen = l.turn.with { mut t => t.progress }
     let still_ms: u64 = 0
-    while !c.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
-        if !has_threads() || std.tasks.scope_cancelled() { return Sent { left: .Some(.ShutdownCancelled) } }
+    while !l.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
+        if !has_threads() || std.tasks.scope_cancelled() { return .GaveUp }
         // A send that outlasts its request may be waiting for this task, which its HTTP client
-        // started. The events stay queued. Without a request timeout there is no telling.
-        let progress = c.state.with { mut s => s.progress }
+        // started. What is queued stays queued. Without a request timeout there is no telling.
+        let progress = l.turn.with { mut t => t.progress }
         still_ms = if progress == seen { still_ms + CANCEL_POLL_MS } else { 0 }
         seen = progress
         let timeout_ms = c.config.request_capture_timeout_ms
-        if timeout_ms > 0 && still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return Sent { left: .Some(.ShutdownCancelled) } }
+        if timeout_ms > 0 && still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .GaveUp }
     }
-    c.state.with { mut s => s.sender = job }
-    let ready = trigger is .Asked || is_outage_over(c)
+    l.turn.with { mut t => t.sender = job }
+    .Granted
+}
+
+priv fn end_turn(l: Lane) {
+    l.turn.with { mut t => t.sender = 0 }
+    l.sending.release(1)
+}
+
+/// Sends the queue.
+priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent needs { Services } {
+    match take_turn(c, c.events_lane) {
+        .Granted => (),
+        .Nested => return Sent {},
+        .GaveUp => return Sent { left: .Some(.ShutdownCancelled) },
+    }
+    let losses: Vec<Loss> = []
+    let ready = trigger is .Asked || is_outage_over(c, .Events)
     let sent: u64 = 0
     // What the send has to say with `Config.debug` on, kept until the permit is released.
     let said: Vec<str> = []
     let left: Option<LossReason> = if ready { drain(c, deadline, mut losses, mut sent, mut said) } else { .None }
     let lost = lost_count(losses)
-    c.state.with { mut s => s.sender = 0 }
-    c.sending.release(1)
+    end_turn(c.events_lane)
     call_out(c) {
         for line in said { Reporter.debug(line) }
         for loss in losses { Reporter.lost(loss) }
@@ -428,11 +503,12 @@ priv fn requeue(c: Client, events: Vec<Queued>, mut work: std.VecDeque<Queued>) 
 pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R
     needs { Services, std.tasks.Tasks } fails E {
     let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
-    let stopped = std.sync.Semaphore.new(0)
+    let (stopped, logs_stopped) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     if has_threads() { c.state.with { mut s => s.background += 1 } }
     scope {
-        let worker = fork { flush_loop(c, stop_at_ns, stopped) }
-        defer stop_background(c, stop_at_ns, stopped, move worker)
+        let worker = fork { flush_loop(c, .Events, stop_at_ns, stopped) }
+        let logs_worker = fork { flush_loop(c, .Logs, stop_at_ns, logs_stopped) }
+        defer stop_background(c, stop_at_ns, stopped, logs_stopped, move worker, move logs_worker)
         body()?
     }
 }
@@ -446,11 +522,15 @@ priv const WAKE_AGAIN_MS: u64 = 10
 /// WebAssembly has one thread, on which a forked task runs to its end before the fork returns.
 priv fn has_threads() -> bool { !(std.os.target() is .Wasm) }
 
-priv fn stop_background(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore, move worker: std.tasks.Task<(), std.tasks.NoError>)
+priv fn stop_background(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore, logs_stopped: std.sync.Semaphore,
+    move worker: std.tasks.Task<(), std.tasks.NoError>, move logs_worker: std.tasks.Task<(), std.tasks.NoError>)
     needs { Services, std.tasks.Tasks } {
     if !has_threads() {
-        flush_last(c, c.config.shutdown_timeout_ms)
+        let deadline = deadline_in(c.config.shutdown_timeout_ms)
+        flush_last(c, .Events, c.config.shutdown_timeout_ms)
+        flush_last(c, .Logs, left_ms(deadline))
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move logs_worker)
         return
     }
     c.state.with { mut s =>
@@ -459,19 +539,23 @@ priv fn stop_background(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: st
     }
     let timeout_ns = std.u64.saturating_mul(c.config.shutdown_timeout_ms, 1_000_000)
     stop_at_ns.store(std.num.max(std.u64.saturating_add(std.sys.Clock.now(), timeout_ns), 1), .Release)
-    let in_time = wait_for_stop(c, stopped)
+    // Both flush at the same time, and share the timeout.
+    let _ = c.logs_lane.wake.try_send(())
+    let left = c.config.shutdown_timeout_ms
+    let in_time = wait_for_stop(c.events_lane, stopped, mut left)
+    let logs_in_time = wait_for_stop(c.logs_lane, logs_stopped, mut left)
     c.state.with { mut s => s.stopping -= 1 }
-    if in_time { std.tasks.Task.join_ok(move worker) }
-    else { std.tasks.Task.cancel(move worker) }
+    if in_time { std.tasks.Task.join_ok(move worker) } else { std.tasks.Task.cancel(move worker) }
+    if logs_in_time { std.tasks.Task.join_ok(move logs_worker) } else { std.tasks.Task.cancel(move logs_worker) }
 }
 
-/// Wakes the background flush until it has stopped, and returns whether it did in time. The
+/// Wakes the background flush until it has stopped, and returns whether it did in the `left`
+/// milliseconds, from which it takes the time it waited. The
 /// worker of another scope may take a wake, so one is not enough.
-priv fn wait_for_stop(c: Client, stopped: std.sync.Semaphore) -> bool {
-    let left = c.config.shutdown_timeout_ms
+priv fn wait_for_stop(l: Lane, stopped: std.sync.Semaphore, mut left: u64) -> bool {
     // Longer each time, because every wait runs a little late.
     loop (again: u64 = WAKE_AGAIN_MS) {
-        let _ = c.wake.try_send(())
+        let _ = l.wake.try_send(())
         let slice = std.num.min(left, again)
         if stopped.acquire_timeout(1, std.time.millis(slice.to_i64())) { return true }
         left = left - slice
@@ -481,31 +565,33 @@ priv fn wait_for_stop(c: Client, stopped: std.sync.Semaphore) -> bool {
 }
 
 /// The flush at the end of a scope. What it has no time for stays queued.
-priv fn flush_last(c: Client, timeout_ms: u64) needs { Services } {
-    let _ = send_queue(c, Deadline { keeps: true, ..deadline_in(timeout_ms) }, .Automatic)
+priv fn flush_last(c: Client, pipe: Pipe, timeout_ms: u64) needs { Services } {
+    let deadline = Deadline { keeps: true, ..deadline_in(timeout_ms) }
+    if pipe == .Logs { let _ = send_logs(c, deadline, .Automatic) } else { let _ = send_queue(c, deadline, .Automatic) }
 }
 
-priv fn flush_loop(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore) needs { Services } {
+priv fn flush_loop(c: Client, pipe: Pipe, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore) needs { Services } {
     if !has_threads() { return }
-    let interval_ns = std.u64.saturating_mul(std.num.max(c.config.flush_interval_ms, 1), 1_000_000)
+    let interval_ms = if pipe == .Logs { c.config.logs.flush_interval_ms } else { c.config.flush_interval_ms }
+    let interval_ns = std.u64.saturating_mul(std.num.max(interval_ms, 1), 1_000_000)
     while true {
-        let woken = c.wake.recv_timeout(interval_ns).is_ok()
+        let woken = lane(c, pipe).wake.recv_timeout(interval_ns).is_ok()
         let stop_at = stop_at_ns.load(.Acquire)
         if stop_at != NOT_STOPPING {
             // Reaching this may have taken part of the time already.
             let left_ns = std.u64.saturating_sub(stop_at, std.sys.Clock.now())
-            flush_last(c, if stop_at == std.u64.MAX { std.u64.MAX } else { left_ns / 1_000_000 })
+            flush_last(c, pipe, if stop_at == std.u64.MAX { std.u64.MAX } else { left_ns / 1_000_000 })
             break
         }
         if woken && c.state.with({ mut s => s.stopping > 0 }) {
             // Meant for another scope's worker. Not waiting for a moment lets that one take it.
-            let _ = c.wake.try_send(())
+            let _ = lane(c, pipe).wake.try_send(())
             let _ = stopped.acquire_timeout(1, std.time.millis(1))
             if std.tasks.scope_cancelled() { break }
             // This scope may have ended meanwhile, which only the start of the loop checks.
             continue
         }
-        if !woken || is_due(c) { flush_automatically(c) }
+        if !woken || is_due(c, pipe) { flush_automatically(c, pipe) }
         if std.tasks.scope_cancelled() { break }
     }
     stopped.release(1)
@@ -515,7 +601,12 @@ priv fn flush_loop(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: std.syn
 /// reports what it could not send as lost.
 pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
     let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
-    let done = send_queue(c, deadline_in(c.config.shutdown_timeout_ms), .Asked)
+    let logs_before = logs_report(c)
+    let deadline = deadline_in(c.config.shutdown_timeout_ms)
+    let done = send_queue(c, deadline, .Asked)
+    let logs_left = send_logs(c, deadline, .Asked)
+    abandon_logs(c, logs_left.clone() ?? .ShutdownTimeout)
+    let logs = logs_since(c, logs_before)
     let abandoned: u64 = 0
     if done.left is .Some(reason) {
         let queue = c.state.with { mut s => std.mem.replace(mut s.queue, std.VecDeque.new<Queued>()) }
@@ -524,12 +615,15 @@ pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
         abandoned = events.len()
         if !events.is_empty() { call_out(c) { Reporter.lost(Loss { kind: .Local, status: .None, events }) } }
     }
-    let out = c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost + abandoned, queued: 0, stopped: done.left.clone() } }
+    let stopped = if done.left.is_some() { done.left.clone() } else { logs_left }
+    let out = c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost + abandoned, queued: 0, stopped: stopped.clone(), logs } }
     report_debug(c, "shutdown: $abandoned queued event(s) given up")
-    let Client { state, reported, steps, wake, .. } = move c
+    let Client { state, reported, steps, logs: log_state, events_lane, logs_lane, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move reported)
     let _ = std.sync.Mutex.into_inner(move steps)
-    std.sync.Channel.release(move wake)
+    let _ = std.sync.Mutex.into_inner(move log_state)
+    Lane.release(move events_lane)
+    Lane.release(move logs_lane)
     out
 }

@@ -42,7 +42,7 @@ priv fn capture_log(c: Client, target: str, msg: str, fields: [std.log.Field], a
     if !blank(target) { fill_entry(mut event.properties, "log_target", text_value(target)) }
     // Sending here would wait for the network, and for itself when the HTTP client logs.
     let _ = submit(c, move event, Shape {})
-    let _ = wake_background(c)
+    let _ = wake_background(c, .Events)
 }
 
 priv fn add_step(c: Client, level: std.log.Level, target: str, msg: str, fields: [std.log.Field]) needs { std.sys.Clock } {

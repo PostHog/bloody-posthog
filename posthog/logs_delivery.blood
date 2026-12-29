@@ -1,0 +1,276 @@
+/// The queue of log records, and how it is sent.
+namespace posthog
+
+priv const LOGS_PATH: str = "/i/v1/logs"
+
+/// Half of the 2 MiB that a self-hosted PostHog accepts, uncompressed.
+priv const LOGS_BYTES_TARGET: u64 = 1024 * 1024
+/// PostHog stores microseconds, so records closer than this would lose their order.
+priv const LOG_STEP_NS: i64 = 1_000
+
+priv struct QueuedLog { number: u64, json: std.bytes.Bytes }
+
+priv struct LogState {
+    queue: std.VecDeque<QueuedLog>,
+    in_flight: u64 = 0,
+    /// The number of the next record.
+    next: u64 = 0,
+    /// The time of the last record.
+    last_ns: i64 = 0,
+    /// The most records in the next request, which a 413 lowers for a while.
+    batch_limit: u64,
+    /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
+    retry_at_ns: u64 = 0,
+    full_warned: bool = false,
+    window_start_ns: u64 = 0,
+    window_count: u64 = 0,
+    window_warned: bool = false,
+    /// Since the client was made.
+    sent: u64 = 0,
+    lost: u64 = 0,
+}
+
+priv fn logs_url(c: Client) -> str {
+    let url = "${c.host}$LOGS_PATH?token="
+    std.url.encode_component(mut url, c.project_token)
+    url
+}
+
+priv fn logs_report(c: Client) -> LogsReport {
+    c.logs.with { mut s => LogsReport { sent: s.sent, lost: s.lost, queued: s.queue.len() + s.in_flight } }
+}
+
+priv fn logs_since(c: Client, before: LogsReport) -> LogsReport {
+    let now = logs_report(c)
+    LogsReport { sent: now.sent - before.sent, lost: now.lost - before.lost, queued: now.queued }
+}
+
+/// Queues `log`, and returns whether it did.
+priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
+    if !c.enabled || blank(log.body) { return false }
+    let wall = std.sys.Clock.wall().ns
+    let at_ns = c.logs.with { mut s =>
+        s.last_ns = std.num.max(wall, s.last_ns + LOG_STEP_NS)
+        s.last_ns
+    }
+    for e in std.mem.take(mut log.context) { fill_entry(mut log.attributes, e.key, e.value.clone()) }
+    let .Some(final) = BeforeSend.before_send_log(move log) else {
+        report_debug(c, "BeforeSend dropped a log record")
+        return false
+    }
+    if blank(final.body) {
+        report_debug(c, "BeforeSend left a log record without text; it is dropped")
+        return false
+    }
+    if !is_within_rate(c) { return false }
+    // `BeforeSend` may have added the context of a record of its own.
+    for e in std.mem.take(mut final.context) { fill_entry(mut final.attributes, e.key, e.value.clone()) }
+    let json = log_json(final, at_ns)
+    let warn = c.logs.with { mut s =>
+        s.queue.push_back(QueuedLog { number: s.next, json: move json })
+        s.next += 1
+        drop_oldest(mut s, c.config.logs.max_queue_size)
+    }
+    if warn { report_warning(c, "the log queue is full; dropping the oldest records: ${LossReason.QueueFull.hint() ?? ""}") }
+    true
+}
+
+/// Makes the queue fit again, and returns whether to warn: once for as long as it stays full.
+priv fn drop_oldest(mut s: LogState, max: u64) -> bool {
+    let dropped = false
+    while s.queue.len() + s.in_flight > max && s.queue.pop_front().is_some() {
+        s.lost += 1
+        dropped = true
+    }
+    let warn = dropped && !s.full_warned
+    if dropped { s.full_warned = true }
+    warn
+}
+
+priv fn is_within_rate(c: Client) -> bool needs { Services } {
+    let limit = c.config.logs.rate_limit
+    let window_ns = std.u64.saturating_mul(c.config.logs.rate_window_ms, 1_000_000)
+    if limit == 0 || window_ns == 0 { return true }
+    let now = std.sys.Clock.now()
+    let (within, warn) = c.logs.with { mut s =>
+        if now < s.window_start_ns || now - s.window_start_ns >= window_ns {
+            s.window_start_ns = now
+            s.window_count = 0
+            s.window_warned = false
+        }
+        if s.window_count < limit {
+            s.window_count += 1
+            (true, false)
+        } else {
+            let first = !s.window_warned
+            s.window_warned = true
+            (false, first)
+        }
+    }
+    if warn { report_warning(c, "more than $limit log records in ${c.config.logs.rate_window_ms} ms; dropping the rest of them: raise `logs.rate_limit`, or log less") }
+    within
+}
+
+/// Takes the next request's records off the queue, up to the one numbered `end`: at most
+/// `batch_limit`, and under the byte target unless a single record is larger.
+priv fn take_logs(c: Client, end: u64) -> Vec<QueuedLog> {
+    c.logs.with { mut s =>
+        let batch: Vec<QueuedLog> = []
+        let bytes: u64 = 0
+        while batch.len() < s.batch_limit {
+            let size = if s.queue.front() is .Some(r) { if r.number < end { r.json.len() + 1 } else { break } } else { break }
+            if !batch.is_empty() && bytes + size > LOGS_BYTES_TARGET { break }
+            if s.queue.pop_front() is .Some(r) { batch.push(move r) }
+            bytes = bytes + size
+        }
+        s.in_flight = batch.len()
+        batch
+    }
+}
+
+/// Puts the records of a request that failed back ahead of the others.
+priv fn return_logs(c: Client, move batch: Vec<QueuedLog>) {
+    c.logs.with { mut s =>
+        s.in_flight = 0
+        while batch.try_pop() is .Some(r) { s.queue.push_front(move r) }
+    }
+}
+
+priv fn is_retryable_log_status(status: u16) -> bool { status == 408 || status == 429 || (status >= 500 && status < 600) }
+
+/// Sends the records that are queued now, and returns why it left some of them. A request that can
+/// work later never costs its records: they stay queued, and only a full queue drops them.
+priv fn send_logs(c: Client, deadline: Deadline, trigger: Trigger) -> Option<LossReason> needs { Services } {
+    match take_turn(c, c.logs_lane) {
+        .Granted => (),
+        .Nested => return .None,
+        .GaveUp => return .Some(.ShutdownCancelled),
+    }
+    let ready = trigger is .Asked || is_outage_over(c, .Logs)
+    // What the send has to say, kept until the turn ends.
+    let warnings: Vec<str> = []
+    let said: Vec<str> = []
+    let left: Option<LossReason> = if ready { drain_logs(c, deadline, mut warnings, mut said) } else { .None }
+    end_turn(c.logs_lane)
+    call_out(c) {
+        for line in said { Reporter.debug(line) }
+        for line in warnings { Reporter.warn(line) }
+    }
+    left
+}
+
+priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut said: Vec<str>) -> Option<LossReason> needs { Services } {
+    let end = c.logs.with { mut s => s.next }
+    let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
+    loop (attempt: u64 = 1) {
+        if c.logs.with({ mut s => s.queue.is_empty() }) { return .None }
+        if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
+        if left_ms(deadline) == 0 { return .Some(.ShutdownTimeout) }
+        let batch = take_logs(c, end)
+        if batch.is_empty() { return .None }
+        let count = batch.len()
+        let plain = logs_envelope(c.config.logs, batch)
+        let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
+        let retry_after: Option<u64> = .None
+        let (reason, retryable) = match send(c, .Logs, body, "", attempt, deadline) {
+            .Cancelled => {
+                return_logs(c, move batch)
+                return .Some(.ShutdownCancelled)
+            },
+            .Unreachable { reason, retryable } => (reason.clone(), retryable),
+            .Response { response } => {
+                let status = response.status
+                if status >= 200 && status < 300 {
+                    if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: $status for $count log record(s), attempt $attempt") }
+                    settle_logs(c, count)
+                    continue(1)
+                }
+                if status == 413 && count > 1 {
+                    if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: 413 for $count log record(s); sending ${count / 2} at a time") }
+                    return_logs(c, move batch)
+                    c.logs.with { mut s => s.batch_limit = count / 2 }
+                    continue(attempt)
+                }
+                retry_after = log_retry_after(response, std.sys.Clock.wall())
+                (LossReason.Http { status }, is_retryable_log_status(status))
+            },
+        }
+        if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: ${reason.code()} for $count log record(s), attempt $attempt") }
+        if !retryable {
+            c.logs.with { mut s =>
+                s.in_flight = 0
+                s.lost += count
+            }
+            warnings.push(lost_logs(count, "lost", reason))
+            continue(1)
+        }
+        return_logs(c, move batch)
+        // The failure may come from the cancellation.
+        if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
+        let wait = backoff_ms(attempt, 750 + (std.rand.below(501) ?? 250), retry_after)
+        let late = left_ms(deadline) <= wait
+        if attempt >= attempts || late {
+            hold_logs(c)
+            return .Some(if late { LossReason.ShutdownTimeout } else { LossReason.ShutdownOutage })
+        }
+        if pause(c.logs_lane, wait) { return .Some(.ShutdownCancelled) }
+        continue(attempt + 1)
+    }
+}
+
+priv fn settle_logs(c: Client, count: u64) {
+    c.logs.with { mut s =>
+        s.in_flight = 0
+        s.sent += count
+        s.retry_at_ns = 0
+        s.full_warned = false
+        s.batch_limit = std.num.min(s.batch_limit + 1, c.config.logs.max_batch_size)
+    }
+}
+
+/// Keeps automatic flushes from sending for as long as the longest wait. An outage that goes on
+/// does not move the end of a wait that has begun, or it would never come.
+priv fn hold_logs(c: Client) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.logs.with { mut s => if now >= s.retry_at_ns { s.retry_at_ns = now + BACKOFF_CEILING_MS * 1_000_000 } }
+}
+
+/// Gives up what `shutdown` could not send.
+priv fn abandon_logs(c: Client, reason: LossReason) needs { Reporter } {
+    let count = c.logs.with { mut s =>
+        let count = s.queue.len()
+        s.queue.clear()
+        s.lost += count
+        count
+    }
+    if count > 0 { report_warning(c, lost_logs(count, "not sent", reason)) }
+}
+
+priv fn lost_logs(count: u64, verb: str, reason: LossReason) -> str {
+    let line = "$count log record(s) $verb (${reason.code()}) for $LOGS_PATH"
+    let hint: Option<str> = if reason == (.Http { status: 413 }) { .Some("the record is too large") } else { reason.hint() }
+    if hint is .Some(text) { line.push(": $text") }
+    line
+}
+
+/// The seconds that `Retry-After` asks for, also as an HTTP date. One that has passed asks for none.
+priv fn log_retry_after(response: http.ClientResponse, now: std.time.Timestamp) -> Option<u64> {
+    if response.retry_after_secs() is .Some(secs) { return .Some(secs) }
+    let at = http_date(response.header("Retry-After") ?? return .None) ?? return .None
+    if at.ns <= now.ns { return .None }
+    .Some(((at.ns - now.ns).to_u64() + 999_999_999) / 1_000_000_000)
+}
+
+/// Reads the date format that HTTP requires of senders: `Wed, 21 Oct 2015 07:28:00 GMT`.
+priv fn http_date(raw: str) -> Option<std.time.Timestamp> {
+    let parts = raw.trim().split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 { return .None }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..months.len() {
+        if months[i] == parts[2] {
+            let month = if i < 9 { "0${i + 1}" } else { "${i + 1}" }
+            return .Some(std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z") ?? return .None)
+        }
+    }
+    .None
+}

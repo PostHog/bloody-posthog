@@ -1,0 +1,254 @@
+/// PostHog's Logs product: structured log records, sent apart from events.
+namespace posthog
+
+/// How serious a log record is.
+@derive(Copy, Eq, Ord, Show)
+pub enum LogLevel { Trace, Debug, Info, Warn, Error, Fatal }
+
+priv fn severity(level: LogLevel) -> (u64, str) {
+    match level {
+        .Trace => (1, "TRACE"),
+        .Debug => (5, "DEBUG"),
+        .Info => (9, "INFO"),
+        .Warn => (13, "WARN"),
+        .Error => (17, "ERROR"),
+        .Fatal => (21, "FATAL"),
+    }
+}
+
+priv fn log_level(level: std.log.Level) -> LogLevel {
+    match level {
+        .Trace => .Trace,
+        .Debug => .Debug,
+        .Info => .Info,
+        .Warn => .Warn,
+        .Error => .Error,
+    }
+}
+
+/// Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
+///
+///     posthog.LogAttributes.new().with("region", "eu").with("replica", 3u64)
+pub struct LogAttributes {
+    priv entries: Vec<Entry> = [],
+}
+
+/// No attributes yet. Add them with `with`.
+pub fn LogAttributes.new() -> LogAttributes { LogAttributes {} }
+
+/// Sets an attribute, from any `std.Json` value. `null` leaves it out.
+pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T) -> LogAttributes {
+    put_entry(mut a.entries, key, to_value(value) ?? text_value(UNSERIALIZABLE))
+    a
+}
+
+/// One log record, for `Client.capture_log`. Keep the text constant and put what varies in
+/// attributes, which take any `std.Json` value.
+///
+///     posthog.LogRecord.new("payment failed").with_level(.Error).with("order", "o-7")
+pub struct LogRecord {
+    priv body: str,
+    priv level: LogLevel = .Info,
+    priv attributes: Vec<Entry> = [],
+    /// What the SDK knows by itself, which the record's own attributes win over.
+    priv context: Vec<Entry> = [],
+    priv trace_id: str = "",
+    priv span_id: str = "",
+    priv trace_flags: Option<u32> = .None,
+}
+
+/// A record of level `Info`. One with a blank text is not sent.
+pub fn LogRecord.new(body: str) -> LogRecord { LogRecord { body: body.clone() } }
+
+/// Sets how serious the record is.
+pub fn LogRecord.with_level(move r: LogRecord, level: LogLevel) -> LogRecord {
+    r.level = level
+    r
+}
+
+/// Replaces the text, for a `BeforeSend` layer.
+pub fn LogRecord.with_body(move r: LogRecord, body: str) -> LogRecord {
+    r.body = body.clone()
+    r
+}
+
+/// Sets an attribute, from any `std.Json` value. A value of the same key is replaced, and `null`,
+/// which is also what JSON makes of a number that is not finite, leaves the attribute out.
+pub fn LogRecord.with<T: std.Json>(move r: LogRecord, key: str, value: T) -> LogRecord {
+    put_entry(mut r.attributes, key, to_value(value) ?? text_value(UNSERIALIZABLE))
+    r
+}
+
+/// Sets an attribute for each of the fields that `std.Log` takes.
+pub fn LogRecord.with_fields(move r: LogRecord, fields: [std.log.Field]) -> LogRecord {
+    for field in fields { put_entry(mut r.attributes, field.key().to_owned(), field_value(field)) }
+    r
+}
+
+/// Links the record to a person, as `posthogDistinctId`. A blank id is left out.
+pub fn LogRecord.with_distinct_id(move r: LogRecord, distinct_id: str) -> LogRecord {
+    put_context(mut r, "posthogDistinctId", distinct_id)
+    r
+}
+
+/// Links the record to a session and its replay, as `sessionId`. The id is the one that
+/// `posthog.get_session_id()` gives in the browser. A blank id is left out.
+pub fn LogRecord.with_session_id(move r: LogRecord, session_id: str) -> LogRecord {
+    put_context(mut r, "sessionId", session_id)
+    r
+}
+
+/// Lists the flags of `flags` that are on, as `feature_flags`. Sends no event.
+pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) -> LogRecord {
+    let on = [text_value(f.key) for f in flags.records if is_on_value(f.value)]
+    if !on.is_empty() { put_entry(mut r.context, "feature_flags", .List { items: on.items }) }
+    r
+}
+
+/// Links the record to a span, such as the one that `std.log.SpanContext.parse_traceparent` reads
+/// from a request.
+pub fn LogRecord.with_trace(move r: LogRecord, span: std.log.SpanContext) -> LogRecord {
+    r.trace_id = span.trace_id.to_hex()
+    r.span_id = span.span_id.to_hex()
+    r.trace_flags = .Some(span.flags.to_u32())
+    r
+}
+
+/// Links the record to a trace, by its 32 hexadecimal digits.
+pub fn LogRecord.with_trace_id(move r: LogRecord, trace_id: str) -> LogRecord {
+    r.trace_id = trace_id.clone()
+    r
+}
+
+/// Links the record to a span, by its 16 hexadecimal digits.
+pub fn LogRecord.with_span_id(move r: LogRecord, span_id: str) -> LogRecord {
+    r.span_id = span_id.clone()
+    r
+}
+
+/// Sets the W3C trace flags.
+pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord {
+    r.trace_flags = .Some(flags)
+    r
+}
+
+/// Removes an attribute, for a `BeforeSend` layer.
+pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord {
+    let _ = take_entry(mut r.attributes, key)
+    r
+}
+
+/// The text.
+pub fn LogRecord.body(r: LogRecord) -> str { r.body.clone() }
+/// How serious the record is.
+pub fn LogRecord.level(r: LogRecord) -> LogLevel { r.level }
+/// An attribute's value. In `BeforeSend`, the person is `posthogDistinctId` and the session
+/// `sessionId`.
+pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value> { entry_value(r.attributes, key) }
+
+priv fn put_context(mut r: LogRecord, key: str, id: str) {
+    let _ = take_entry(mut r.context, key)
+    if !blank(id) { put_entry(mut r.context, key, text_value(id)) }
+}
+
+priv fn is_on_value(value: Option<FlagValue>) -> bool {
+    match value {
+        .Some(.Bool { value: on }) => on,
+        .Some(.Variant { key }) => !key.is_empty(),
+        .None => false,
+    }
+}
+
+priv fn field_value(field: std.log.Field) -> std.json.Value {
+    match field {
+        .Str(_, value) => .Str { value: value.to_owned() },
+        .Int(_, value) => int_value(value),
+        .Uint(_, value) => to_value(value) ?? .Null,
+        // JSON has no such numbers, and would lose the attribute.
+        .Float(_, value) => if value.is_nan() { text_value("NaN") }
+            else if value.is_infinite() { text_value(if value > 0.0 { "Infinity" } else { "-Infinity" }) }
+            else { to_value(value) ?? .Null },
+        .Bool(_, value) => bool_value(value),
+    }
+}
+
+/// Queues a log record for PostHog's Logs, with the time of this call. Never fails: a record that
+/// is blank, that `BeforeSend.before_send_log` drops, or that is over `LogsConfig.rate_limit` is
+/// not sent.
+///
+///     client.capture_log(posthog.LogRecord.new("payment failed").with_level(.Error).with_distinct_id("user-1"))
+///
+/// The record that fills the queue to `LogsConfig.flush_at` sends it before returning, unless `run`
+/// or `with_background_flush` does it on another task, or an outage made a flush stop within the
+/// last 30 seconds.
+pub fn Client.capture_log(c: Client, move log: LogRecord) needs { Services } {
+    if submit_log(c, move log) && !wake_background(c, .Logs) && is_due(c, .Logs) { flush_automatically(c, .Logs) }
+}
+
+/// Whom the records of a `Logger` are about.
+pub struct LogContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+}
+
+/// Captures log records with one call for each level. `Client.logger` makes it.
+pub struct Logger {
+    priv client: view Client,
+    priv context: LogContext,
+}
+
+/// A logger, whose records belong to the person and session of `context`. Make one for each
+/// request:
+///
+///     let logger = client.logger(distinct_id: "user-1")
+///     logger.info("checkout started", [.Uint("items", 3)])
+pub fn Client.logger(c: Client, move context: LogContext = LogContext {}) -> Logger from { c } { Logger { client: c, context } }
+
+/// Captures a record of level `Trace`.
+pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Trace, body, attributes) }
+/// Captures a record of level `Debug`.
+pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Debug, body, attributes) }
+/// Captures a record of level `Info`.
+pub fn Logger.info(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Info, body, attributes) }
+/// Captures a record of level `Warn`.
+pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Warn, body, attributes) }
+/// Captures a record of level `Error`.
+pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Error, body, attributes) }
+/// Captures a record of level `Fatal`.
+pub fn Logger.fatal(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Fatal, body, attributes) }
+
+priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Field]) needs { Services } {
+    l.client.capture_log(
+        LogRecord.new(body).with_level(level).with_fields(attributes)
+            .with_distinct_id(l.context.distinct_id).with_session_id(l.context.session_id)
+    )
+}
+
+/// Wraps the `std.Log` underneath: every record still reaches it, and those of
+/// `LogsConfig.min_level` and above also go to PostHog's Logs, with their fields as attributes.
+/// Logging never waits for the network, so send with `run` or `with_background_flush`.
+///
+/// `Log` is the other layer, which turns errors into exceptions. A program can provide both.
+///
+///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
+///         provide { posthog.Logs(client) } { serve() }
+///     }
+pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        (client.enabled && log_level(level) >= client.config.logs.min_level) || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
+        if !client.enabled || log_level(level) < client.config.logs.min_level { return }
+        // Logged by the HTTP client or `Reporter`: see `call_out`.
+        if client.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
+        let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
+        if !blank(target) { put_entry(mut record.context, "log_target", text_value(target)) }
+        if ctx is .Some(span) { record = record.with_trace(span) }
+        // Sending here would wait for the network, and for itself when the HTTP client logs.
+        if submit_log(client, move record) { let _ = wake_background(client, .Logs) }
+    }
+    ..
+}

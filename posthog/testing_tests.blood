@@ -207,8 +207,8 @@ test "without a token in the code or the environment a client is disabled, and q
 /// Notes whether another task could send while `debug` runs.
 priv layer FlushesFromDebug(client: Client): Reporter needs { Reporter } {
     fn debug(message: str) {
-        let free = client.sending.acquire_timeout(1, std.time.millis(0))
-        if free { client.sending.release(1) }
+        let free = client.events_lane.sending.acquire_timeout(1, std.time.millis(0))
+        if free { client.events_lane.sending.release(1) }
         Reporter.warn(if free { "free: $message" } else { "held: $message" })
     }
     ..

@@ -105,8 +105,8 @@ priv fn request_failure(kind: http.RequestError) -> Reply {
     }
 }
 
-priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
-    note_progress(c)
+priv fn send_once(c: Client, pipe: Pipe, url: str, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
+    note_progress(lane(c, pipe))
     let left = left_ms(deadline)
     // The HTTP client takes a timeout of 0 for none.
     if left == 0 { return .Unreachable { reason: .Timeout, retryable: true } }
@@ -115,15 +115,18 @@ priv fn send_once(c: Client, url: str, body: [u8], request_id: str, attempt: u64
     let sdk = "$LIB_NAME/$LIB_VERSION"
     try {
         let request = http.ClientRequest.post(url)
-            .with_header("Authorization", "Bearer ${c.project_token}")?
             .with_header("Content-Type", "application/json")?
             .with_header("User-Agent", sdk)?
             .with_header("PostHog-Sdk-Info", sdk)?
-            .with_header("PostHog-Request-Id", request_id)?
-            .with_header("PostHog-Attempt", "$attempt")?
-            .with_header("PostHog-Request-Timestamp", wire_time(std.sys.Clock.wall()))?
             .with_bytes_body(body.to_vec())
             .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
+        // The logs endpoint takes the token in the URL.
+        if pipe == .Events {
+            request = request.with_header("Authorization", "Bearer ${c.project_token}")?
+                .with_header("PostHog-Request-Id", request_id)?
+                .with_header("PostHog-Attempt", "$attempt")?
+                .with_header("PostHog-Request-Timestamp", wire_time(std.sys.Clock.wall()))?
+        }
         if c.config.compression is .Gzip { request = request.with_header("Content-Encoding", "gzip")? }
         .Response { response: call_out(c) { http.Client.execute(request)? } }
     } catch {
@@ -145,10 +148,10 @@ priv fn redirect_target(url: str, response: http.ClientResponse) -> Option<str> 
     } catch { std.Malformed { .. } => .None }
 }
 
-priv fn send(c: Client, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
-    let url = "${c.host}$CAPTURE_PATH"
+priv fn send(c: Client, pipe: Pipe, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
+    let url = if pipe == .Logs { logs_url(c) } else { "${c.host}$CAPTURE_PATH" }
     for hop in 0..=MAX_REDIRECTS {
-        let reply = send_once(c, url, body, request_id, attempt, deadline)
+        let reply = send_once(c, pipe, url, body, request_id, attempt, deadline)
         let next: Option<str> = if reply is .Response { response } { redirect_target(url, response) } else { .None }
         let .Some(target) = next else { return reply }
         if hop == MAX_REDIRECTS { return .Unreachable { reason: .TooManyRedirects, retryable: false } }
@@ -223,12 +226,12 @@ priv fn cooldown_ms(retry_after_secs: Option<u64>) -> u64 {
 }
 
 /// Waits, and returns whether the task was cancelled. `Clock.sleep` does not end for that.
-priv fn pause(c: Client, ms: u64) -> bool needs { std.sys.Clock } {
+priv fn pause(l: Lane, ms: u64) -> bool needs { std.sys.Clock } {
     let timer = std.time.Timer.start()
     let left = ms
     while left > 0 && !std.tasks.scope_cancelled() {
         let slice = std.num.min(left, CANCEL_POLL_MS)
-        note_progress(c)
+        note_progress(l)
         std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
         // Sleeps run late. Counting the slices as well ends the wait on a clock that stands still.
         left = std.num.min(left - slice, ms - std.num.min(timer.elapsed_ms(), ms))
@@ -261,7 +264,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
         let retry_after: Option<u64> = .None
         let status: Option<u16> = .None
         let answered = false
-        match send(c, body, request_id, attempt, deadline) {
+        match send(c, .Events, body, request_id, attempt, deadline) {
             .Cancelled => return .Cancelled { events: pending },
             .Unreachable { reason, retryable } => {
                 if c.debug { said.push("POST $url: no answer (${reason.code()}) for ${pending.len()} event(s), attempt $attempt") }
@@ -327,7 +330,7 @@ priv fn deliver(c: Client, move batch: Vec<Queued>, deadline: Deadline, mut loss
                 kept: [],
             }
         }
-        if pause(c, wait) { return .Cancelled { events: pending } }
+        if pause(c.events_lane, wait) { return .Cancelled { events: pending } }
         continue(attempt + 1)
     }
 }
