@@ -13,6 +13,46 @@ struct Init {
     disable_geoip: Option<bool>,
     super_properties: Option<std.json.Value>,
     before_send: Option<BeforeSend>,
+    logs: Option<Logs>,
+}
+
+@derive(std.Json)
+struct Logs {
+    flush_at: Option<u64>,
+    flush_interval_ms: Option<u64>,
+    max_batch_size: Option<u64>,
+    max_queue_size: Option<u64>,
+    rate_limit_max_logs: Option<u64>,
+    rate_limit_window_ms: Option<u64>,
+    service_name: Option<str>,
+    service_version: Option<str>,
+    environment: Option<str>,
+    resource_attributes: Option<std.json.Value>,
+    before_send: Option<LogHook>,
+}
+
+/// What `BeforeSend.before_send_log` does. The last two are for a record with that text.
+@derive(std.Json)
+struct LogHook {
+    set_body: Option<str>,
+    set_attributes: Option<std.json.Value>,
+    remove_attributes: Option<Vec<str>>,
+    drop_if_body: Option<str>,
+    blank_if_body: Option<str>,
+}
+
+@derive(std.Json)
+struct CaptureLog {
+    body: str,
+    level: Option<str>,
+    attributes: Option<std.json.Value>,
+    non_finite_attributes: Option<Map<str, str>>,
+    distinct_id: Option<str>,
+    session_id: Option<str>,
+    trace_id: Option<str>,
+    span_id: Option<str>,
+    trace_flags: Option<u32>,
+    use_logger: Option<bool>,
 }
 
 @derive(std.Json)
@@ -71,17 +111,31 @@ shareable service Ledger {
     fn note_request(retry: bool, error: Option<str>)
     /// Drops what was recorded, and makes `BeforeSend` set each member of `set_properties`.
     fn restart(set_properties: std.json.Value)
+    /// Makes `BeforeSend` do what `hook` says to log records, until the next `restart`.
+    fn hook_logs(hook: LogHook)
 }
 
-struct Entries { drops: Vec<Drop> = [], lines: Vec<str> = [], traffic: Traffic = Traffic {}, set_properties: std.json.Value = .Null }
+struct Entries { drops: Vec<Drop> = [], lines: Vec<str> = [], traffic: Traffic = Traffic {}, set_properties: std.json.Value = .Null, log_hook: Option<LogHook> = .None }
 
 /// What the capture requests did, as the wire shows it.
 struct Traffic { retries: u64 = 0, last_error: Option<str> = .None }
 
 layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
     let entries: std.sync.Shared<std.sync.Mutex<Entries>> = std.sync.Shared.new_mutex<Entries>(Entries {})
-    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log) }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> {
+        let .Some(hook) = std.sync.Shared.with_mutex(entries, { mut s => s.log_hook.clone() }) else { return .Some(log) }
+        let text = log.body()
+        if hook.drop_if_body == .Some(text.clone()) { return .None }
+        if hook.set_attributes.unwrap_or(.Null) is .Object { keys, values } {
+            for i in 0..keys.len() { log = log.with(keys[i], values[i]) }
+        }
+        for key in hook.remove_attributes ?? [] { log = log.without(key) }
+        if hook.set_body is .Some(body) { log = log.with_body(body) }
+        if hook.blank_if_body == .Some(text) { log = log.with_body("  ") }
+        .Some(log)
+    }
     fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }
+    fn hook_logs(hook: LogHook) { std.sync.Shared.with_mutex(entries, { mut s => s.log_hook = .Some(hook.clone()) }) }
     fn lost(loss: posthog.Loss) {
         std.sync.Shared.with_mutex(entries, { mut s =>
             s.lines.push(loss.summary())
@@ -176,6 +230,9 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
     session.with { mut s =>
         close_client(std.mem.replace(mut s.client, .None))
         Ledger.restart(if req.before_send is .Some(hook) { hook.set_properties.clone() } else { .Null })
+        if req.logs is .Some(logs) {
+            if logs.before_send is .Some(hook) { Ledger.hook_logs(hook) }
+        }
         let shared = posthog.Defaults.new()
         if req.super_properties.unwrap_or(.Null) is .Object { keys, values } {
             for i in 0..keys.len() { shared = shared.with(keys[i], values[i]) }
@@ -191,8 +248,124 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
             compression: if req.enable_compression ?? false { .Gzip } else { .None },
             disable_geoip: req.disable_geoip ?? false,
             defaults: shared,
+            logs: logs_config(req.logs),
             ..defaults
         }))))
+    }
+    done()
+}
+
+fn logs_config(given: Option<Logs>) -> posthog.LogsConfig {
+    let defaults = posthog.LogsConfig {}
+    let .Some(logs) = given else { return defaults }
+    let resource = posthog.LogAttributes.new()
+    if logs.resource_attributes.clone().unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { resource = resource.with(keys[i], values[i]) }
+    }
+    posthog.LogsConfig { service_name: logs.service_name.clone().unwrap_or(""),
+        service_version: logs.service_version.clone().unwrap_or(""),
+        environment: logs.environment.clone().unwrap_or(""),
+        resource_attributes: resource,
+        flush_at: logs.flush_at ?? defaults.flush_at,
+        flush_interval_ms: logs.flush_interval_ms ?? defaults.flush_interval_ms,
+        max_batch_size: logs.max_batch_size ?? defaults.max_batch_size,
+        max_queue_size: logs.max_queue_size ?? defaults.max_queue_size,
+        rate_limit: logs.rate_limit_max_logs ?? defaults.rate_limit,
+        rate_window_ms: logs.rate_limit_window_ms ?? defaults.rate_window_ms,
+        ..defaults
+    }
+}
+
+fn log_level(name: str) -> Option<posthog.LogLevel> {
+    match name {
+        "trace" => .Some(.Trace),
+        "debug" => .Some(.Debug),
+        "info" => .Some(.Info),
+        "warn" => .Some(.Warn),
+        "error" => .Some(.Error),
+        "fatal" => .Some(.Fatal),
+        _ => .None,
+    }
+}
+
+fn float_named(name: str) -> f64 {
+    match name {
+        "Infinity" => 1.0 / 0.0,
+        "-Infinity" => -1.0 / 0.0,
+        _ => 0.0 / 0.0,
+    }
+}
+
+/// An attribute that a logger takes. A `std.log.Field` borrows its text, so something has to own it.
+struct FlatAttribute { key: str, value: FlatValue }
+enum FlatValue { Text { value: str }, Whole { value: i64 }, Flag { value: bool } }
+
+fn flat_attributes(attributes: std.json.Value) -> Option<Vec<FlatAttribute>> {
+    let out: Vec<FlatAttribute> = []
+    if attributes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value: FlatValue = match values[i] {
+                .Str { value } => .Text { value: value.clone() },
+                .Bool { value } => .Flag { value },
+                .Number { value } => .Whole { value: std.num.parse_i64(value.text) ?? return .None },
+                _ => return .None,
+            }
+            out.push(FlatAttribute { key: keys[i].clone(), value })
+        }
+    }
+    .Some(out)
+}
+
+fn log_field(a: FlatAttribute) -> std.log.Field from { a } {
+    match a.value {
+        .Text { value } => .Str(a.key, value),
+        .Whole { value } => .Int(a.key, value),
+        .Flag { value } => .Bool(a.key, value),
+    }
+}
+
+fn log_with_logger(session: view std.sync.Mutex<Session>, req: CaptureLog, level: posthog.LogLevel, attributes: Vec<FlatAttribute>) needs { posthog.Services } {
+    let fields: Vec<std.log.Field> = []
+    for i in 0..attributes.len() { fields.push(log_field(attributes[i])) }
+    session.with { mut s =>
+        with_client(mut s, (), { c =>
+            let logger = c.logger(distinct_id: req.distinct_id.clone().unwrap_or(""), session_id: req.session_id.clone().unwrap_or(""))
+            let _ = match level {
+                .Trace => logger.trace(req.body, fields),
+                .Debug => logger.debug(req.body, fields),
+                .Info => logger.info(req.body, fields),
+                .Warn => logger.warn(req.body, fields),
+                .Error => logger.error(req.body, fields),
+                .Fatal => logger.fatal(req.body, fields),
+            }
+        })
+    }
+}
+
+fn capture_log(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services } {
+    let req = std.json.decode_bytes<CaptureLog>(body) ?? return bad("invalid /capture_log body")
+    let level: Option<posthog.LogLevel> = .None
+    if req.level is .Some(name) { level = .Some(log_level(name) ?? return bad("unknown level")) }
+    if req.use_logger ?? false {
+        let attributes = flat_attributes(req.attributes.clone().unwrap_or(.Null)) ?? return bad("a logger attribute is not flat")
+        log_with_logger(session, req, level ?? return bad("use_logger needs a level"), attributes)
+        return done()
+    }
+    let log = posthog.LogRecord.new(req.body)
+    if level is .Some(known) { log = log.with_level(known) }
+    if req.attributes.unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { log = log.with(keys[i], values[i]) }
+    }
+    if req.non_finite_attributes is .Some(floats) {
+        for f in floats.entries() { log = log.with_float(f.0, float_named(f.1)) }
+    }
+    if req.distinct_id is .Some(id) { log = log.with_distinct_id(id) }
+    if req.session_id is .Some(id) { log = log.with_session_id(id) }
+    if req.trace_id is .Some(id) { log = log.with_trace_id(id) }
+    if req.span_id is .Some(id) { log = log.with_span_id(id) }
+    if req.trace_flags is .Some(flags) { log = log.with_trace_flags(flags) }
+    session.with { mut s =>
+        with_client(mut s, (), { c => let _ = c.capture_log(move log) })
     }
     done()
 }
@@ -318,6 +491,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, std.sys.Stdio, Le
         b.add(.Post, "/v2/fixtures/allocate", 9)?
         b.add(.Post, "/v2/invoke", 10)?
         b.add(.Post, "/v2/fixtures/close", 11)?
+        b.add(.Post, "/capture_log", 12)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -331,6 +505,10 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, std.sys.Stdio, Le
                     "capture_v1", "event_options", "event_uuid_override", "bounded_retries", "disable_geoip",
                     "reported_drops", "log_capture", "generated_payloads", "fail_open", "property_layers",
                     "encoding_gzip", "flags_response_v4", "feature_flag_payloads",
+                    // Not `logs_before_send_throws`, because a layer cannot fail, nor `logs_flush_interval`:
+                    // the timer needs `run` or `with_background_flush`, whose scope a request cannot outlive.
+                    "logs_v1", "logs_before_send", "logs_queue_limit", "logs_kept_after_retries",
+                    "logs_monotonic_timestamps",
                 ],
             }),
             1 => init(session, req.body_bytes()),
@@ -343,6 +521,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, std.sys.Stdio, Le
             9 => allocate(session, req.body_bytes()),
             10 => invoke(session, req.body_bytes()),
             11 => close(session, req.body_bytes()),
+            12 => capture_log(session, req.body_bytes()),
             _ => {
                 session.with { mut s =>
                     close_client(std.mem.replace(mut s.client, .None))
