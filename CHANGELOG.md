@@ -2,6 +2,10 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: `flags.is_enabled("payments", default_value: true)` answers `true` for a flag without a value, such as during an outage. A flag that PostHog evaluated keeps its own answer.
+
 ## 0.9.0 - 2026-12-29
 
 This version changes how a client gets its project token. See "To upgrade" below.

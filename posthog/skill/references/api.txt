@@ -271,6 +271,9 @@ pub struct FlagContext {
 pub struct FlagRead {
     /// Whether this read may send `$feature_flag_called` and `$experiment_exposure`.
     pub send_feature_flag_events: bool = true,
+    /// What `is_enabled` returns for a flag without a value: one that is missing, or that PostHog
+    /// could not evaluate. A flag that was evaluated keeps its own answer. `get_flag` ignores it.
+    pub default_value: bool = false,
 }
 
 /// The value of a feature flag, as `FeatureFlagEvaluations.get_flag` returns it.

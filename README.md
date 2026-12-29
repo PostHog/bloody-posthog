@@ -197,6 +197,12 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 flags.is_enabled("new-checkout", send_feature_flag_events: false)
 ```
 
+`is_enabled` is `false` for a flag without a value: a wrong key, a failed request, a used-up quota. For a flag that should stay on then, give the read a default. A flag that PostHog evaluated keeps its own answer, also when that is off:
+
+```blood
+flags.is_enabled("payments", default_value: true)
+```
+
 | `FlagContext` method | Sets |
 | --- | --- |
 | `with_person_property(key, value)` | a person property to evaluate with, which is not stored |
