@@ -2,6 +2,29 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+This version changes parts of logs, which 0.10.0 added. See "To upgrade" below.
+
+- Changed: `capture_log` and the functions of a logger return a `posthog.LogCaptured`: `.Queued`, or why the record is not sent (`.Disabled`, `.Blank`, `.Dropped`, `.RateLimited`).
+- Changed: every `BeforeSend` layer has to have `before_send_log`. Before, a layer that redacted events sent the text of log records as it was, without a word.
+- Changed: the `posthog.Log` layer, which makes exceptions of errors, is `posthog.LogExceptions`. Its name was one letter from `posthog.Logs`, which sends logs.
+- Changed: `LogsConfig.min_level` is `layer_min_level`, because it is for the `posthog.Logs` layer only.
+- Added: `client.log_counts()` has the log records sent, lost and queued since the client was made. Its `lost` includes those that a full queue or the rate limit dropped.
+- Added: a client without `logs.service_name` takes the name from `OTEL_SERVICE_NAME`. Without both, the first record is a warning that the name is `unknown_service`.
+- Added: a logger carries the flags and the trace of a request: `client.logger(distinct_id: id, flags: flags.enabled_keys(), trace: .Some(span))`.
+- Added: `Test.lost_logs` returns the lost log records, as a count for each reason. `TestLog` has `timestamp` and `trace_flags`.
+- Added: with `debug`, there is a line for each log record that is queued, and for one without text.
+- Fixed: a program that sends no logs no longer reads the version of the operating system.
+
+**To upgrade:** `blood rewrite migrations/to-0.11.0.blood --apply` renames `posthog.Log`, and lists the places that need a change by hand:
+
+- Add `fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log) }` to each `BeforeSend` layer, or remove from the record what the layer removes from events.
+- Write `let _ = client.capture_log(..)` and `let _ = logger.info(..)` where the call is the last line of a block.
+- Rename `min_level` to `layer_min_level`.
+
+`migrations/to-0.10.0.blood` is new too. It lists what 0.10.0 changed for a program that provides the services one by one, or that matches on `LossReason`.
+
 ## 0.10.0 - 2026-12-29
 
 - Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`, with the trace of the `std.Log` span around it. The `posthog.LogsFor` layer links those records to a person and a session. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.

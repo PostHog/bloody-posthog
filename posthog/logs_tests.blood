@@ -465,7 +465,7 @@ test "the layer sends the program's log, which still reaches the log below" {
         assert attribute_at(0, "$RECORDS/0/attributes", "log_target") == "absent"
         assert attribute_at(0, "$RECORDS/1/attributes", "log_target") == r#"{"stringValue":"app.payments"}"#
         assert at(0, "$RECORDS/1/traceId") == "\"0af7651916cd43dd8448eb211c80319c\""
-        let all = Client.new(Config { logs: LogsConfig { min_level: .Trace }, ..config() })
+        let all = Client.new(Config { logs: LogsConfig { layer_min_level: .Trace }, ..config() })
         log_through_layer(all, span)
         assert all.shutdown().logs.sent == 4
     }
@@ -526,7 +526,7 @@ test "every record of many tasks is sent once, although requests fail" {
     provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..config() })
         c.with_background_flush() {
-            std.tasks.par_for([i for i in 0..500u64], { i => c.capture_log(LogRecord.new("$i")) })
+            std.tasks.par_for([i for i in 0..500u64], { i => let _ = c.capture_log(LogRecord.new("$i")) })
         }
         let _ = c.shutdown()
         assert Recorded.warnings().is_empty() && Recorded.losses().is_empty()
@@ -722,7 +722,7 @@ priv fn warn_in_info_span(client: Client) needs { std.Log, Services } {
 
 test "a span is there for records of a higher level" {
     provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { min_level: .Warn }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { layer_min_level: .Warn }, ..config() })
         warn_in_info_span(c)
         let _ = c.shutdown()
         assert bodies(0) == "sent" && at(0, "$RECORDS/0/traceId").len() == 34
@@ -856,7 +856,7 @@ test "a Reporter gets every lost record with its reason" {
         log_texts(c, 4, 7)
         assert c.shutdown().logs.lost == 1
         assert Logged.lines() == [
-            "warn the log queue ", "1 queue_full", "1 queue_full", "2 http_400",
+            "warn log records ha", "warn the log queue ", "1 queue_full", "1 queue_full", "2 http_400",
             "warn more than 5 lo", "1 rate_limited", "1 rate_limited", "1 shutdown_outage",
         ]
     }
@@ -913,4 +913,111 @@ test "macOS and Linux tell their version" {
             .Windows | .Wasm => assert version.is_none(),
         }
     }
+}
+
+test "capture_log says what became of a record" {
+    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2 }, ..config() })
+        assert c.capture_log(LogRecord.new("a")) == .Queued && c.capture_log(LogRecord.new("a")).is_queued()
+        assert c.capture_log(LogRecord.new(" ")) == .Blank
+        assert c.capture_log(LogRecord.new("dropped").with_level(.Debug)) == .Dropped
+        assert c.logger().info("c") == .RateLimited
+        assert c.log_counts() == LogsReport { sent: 0, lost: 1, queued: 2 }
+        let _ = c.flush()
+        assert c.log_counts() == LogsReport { sent: 2, lost: 1, queued: 0 }
+        let _ = c.shutdown()
+        let off = Client.new(Config { disabled: true, ..config() })
+        assert off.logger().error("a") == .Disabled && !off.capture_log(LogRecord.new("a")).is_queued()
+        let _ = off.shutdown()
+    }
+}
+
+/// Keeps every warning, also the one that `Recording` leaves out.
+priv layer AllWarnings: Reporter, Logged {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn lost(_loss: Loss) {}
+    fn warn(message: str) { std.sync.Shared.with_mutex(kept, { mut lines => lines.push(message.clone()) }) }
+    fn debug(message: str) { std.sync.Shared.with_mutex(kept, { mut lines => lines.push("debug: $message") }) }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut lines => lines.clone() }) }
+}
+
+test "a client without a service name warns once, and takes the name of OTEL_SERVICE_NAME" {
+    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()), Script([]) } {
+        provide { std.sys.Env.Empty } {
+            let c = Client.new(config())
+            log_texts(c, 0, 3)
+            let _ = c.shutdown()
+        }
+        assert Logged.lines() == ["log records have the service name `unknown_service`: set `logs.service_name`, or OTEL_SERVICE_NAME"]
+        let vars = std.sys.EnvMap.from([("OTEL_SERVICE_NAME", " checkout ")])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            for name in ["", "own"] {
+                let c = Client.new(Config { logs: LogsConfig { service_name: name.clone() }, ..config() })
+                log_texts(c, 0, 1)
+                let _ = c.shutdown()
+            }
+        }
+        assert Logged.lines().len() == 1
+        let r = "resourceLogs/0/resource/attributes"
+        assert attribute_at(0, r, "service.name") == r#"{"stringValue":"unknown_service"}"#
+        assert attribute_at(1, r, "service.name") == r#"{"stringValue":"checkout"}"# && attribute_at(2, r, "service.name") == r#"{"stringValue":"own"}"#
+    }
+}
+
+test "debugging has a line for each record that is queued, and for one without text" {
+    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { debug: true, logs: LogsConfig { service_name: "checkout" }, ..config() })
+        let _ = c.capture_log(LogRecord.new("secret text").with_level(.Warn))
+        let _ = c.capture_log(LogRecord.new(" "))
+        let lines = Logged.lines()
+        assert lines[1] == "debug: queued a log record (WARN), 1 in the queue" && lines[2] == "debug: a log record without text is not sent"
+        let _ = c.shutdown()
+        assert !Logged.lines().any({ line => line.contains("secret") })
+    }
+}
+
+test "a logger carries flags and a trace" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]) } {
+        let span = a_span()?
+        let c = Client.new(config())
+        let flags = c.evaluate_flags(user())
+        let logger = c.logger(distinct_id: "user-1", flags: flags.enabled_keys(), trace: .Some(span))
+        let _ = logger.info("a")
+        let _ = c.shutdown()
+        let last = http.ClientStubCtrl.request_count() - 1
+        assert at(last, "$RECORDS/0/traceId") == "\"0af7651916cd43dd8448eb211c80319c\"" && at(last, "$RECORDS/0/flags") == "1"
+        assert attribute_at(last, "$RECORDS/0/attributes", "feature_flags").contains("arrayValue")
+        assert attribute_at(last, "$RECORDS/0/attributes", "posthogDistinctId") == r#"{"stringValue":"user-1"}"#
+    }
+}
+
+test "a program without logs does not ask for the version of the operating system" {
+    provide { Recording, BeforeSend.None, StackTrace.None, AskedOs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        let _ = c.flush()
+        let _ = c.shutdown()
+        assert Logged.lines().is_empty()
+        let logging = Client.new(config())
+        log_texts(logging, 0, 1)
+        let _ = logging.flush()
+        log_texts(logging, 1, 2)
+        let _ = logging.shutdown()
+        assert Logged.lines() == ["asked"]
+    }
+}
+
+priv layer AskedOs: OsInfo, Logged {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn version() -> Option<str> {
+        std.sync.Shared.with_mutex(kept, { mut lines => lines.push("asked") })
+        .None
+    }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut lines => lines.clone() }) }
+}
+
+/// Removes the text of events, and has to say what it does with logs.
+priv layer DropLogs: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event) }
+    fn before_send_log(move _log: LogRecord) -> Option<LogRecord> { .None }
 }

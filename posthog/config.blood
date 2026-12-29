@@ -70,7 +70,8 @@ pub struct Config {
 ///
 ///     posthog.Client.new(project_token: token, logs: posthog.LogsConfig { service_name: "checkout", environment: "production" })
 pub struct LogsConfig {
-    /// The program's name, by which PostHog groups logs. Left out, it is `unknown_service`.
+    /// The program's name, by which PostHog groups logs. Left out, it is `OTEL_SERVICE_NAME` from
+    /// the environment, and `unknown_service` without that, with a warning at the first record.
     pub service_name: str = "",
     /// The program's version.
     pub service_version: str = "",
@@ -81,7 +82,7 @@ pub struct LogsConfig {
     pub resource_attributes: LogAttributes = LogAttributes.new(),
     /// The least severe `std.Log` record that the `Logs` layer sends. `Client.capture_log` and
     /// `Client.logger` send every level.
-    pub min_level: LogLevel = .Info,
+    pub layer_min_level: LogLevel = .Info,
     /// Queued records that trigger a flush.
     pub flush_at: u64 = 100,
     /// How often `Client.with_background_flush` sends records.

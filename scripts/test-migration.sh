@@ -114,3 +114,50 @@ grep -qF 'posthog.run(posthog.Client.new()) {' main.blood
 grep -qF 'let second = posthog.Client.new(token(), host: "https://eu.i.posthog.com", flush_at: 20)' main.blood
 grep -qF 'main.blood:9:' "$work/notes" || { echo "the migration has no note for the call with settings" >&2; exit 1; }
 echo "migrated a 0.8.0 program"
+
+mkdir "$work/logs"
+cd "$work/logs"
+sed -e 's/tag: "v0.6.3"/tag: "v0.10.0"/' -e '/allow_ffi: true/d' "$work/app/package.blood" > package.blood
+cat > main.blood <<'PROGRAM'
+namespace app
+
+layer Redact: posthog.BeforeSend {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> { .Some(event.without("email")) }
+}
+
+fn serve(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Log(client) } {
+        provide { posthog.Logs(client) } { std.Log.info("started") }
+    }
+    client.capture_log(posthog.LogRecord.new("served"))
+    client.logger(distinct_id: "u").info("served")
+}
+
+pub fn main() {
+    provide { posthog.Live, std.Log.Null } {
+        provide { Redact, posthog.StackTrace.None } {
+            let logs = posthog.LogsConfig { min_level: .Debug }
+            let client = posthog.Client.new(project_token: "phc_test", logs: logs)
+            serve(client)
+            let _ = client.shutdown()
+        }
+    }
+}
+PROGRAM
+
+git init -q .
+blood pkg lock
+blood check
+git add -A
+git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.10.0"
+blood rewrite "$root/migrations/to-0.10.0.blood" --apply | tee "$work/notes"
+grep -qF 'posthog.StackTrace.None: ' "$work/notes" || { echo "the migration has no note for the services" >&2; exit 1; }
+blood rewrite "$root/migrations/to-0.11.0.blood" --apply | tee "$work/notes"
+
+grep -qF 'provide { posthog.LogExceptions(client) } {' main.blood
+grep -qF 'provide { posthog.Logs(client) } {' main.blood ||
+  { echo "the migration changed the Logs layer" >&2; exit 1; }
+for symbol in posthog.BeforeSend posthog.LogsConfig posthog.Client.capture_log posthog.Client.logger; do
+  grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
+done
+echo "migrated a 0.10.0 program"

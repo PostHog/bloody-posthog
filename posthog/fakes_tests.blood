@@ -22,7 +22,8 @@ priv fn describe(loss: Loss) -> str {
 priv layer Recording: Reporter, Recorded {
     let record: std.sync.Shared<std.sync.Mutex<Record>> = std.sync.Shared.new_mutex<Record>(Record {})
     fn lost(loss: Loss) { std.sync.Shared.with_mutex(record, { mut r => r.losses.push(describe(loss)) }) }
-    fn warn(message: str) { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) }
+    // The tests name no service, and say so once each: "a client without a service name" checks that.
+    fn warn(message: str) { if !message.contains("unknown_service") { std.sync.Shared.with_mutex(record, { mut r => r.warnings.push(message.clone()) }) } }
     fn losses() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.losses.clone() }) }
     fn warnings() -> Vec<str> { std.sync.Shared.with_mutex(record, { mut r => r.warnings.clone() }) }
 }

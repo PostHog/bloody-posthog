@@ -151,7 +151,7 @@ fn log_feedback(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Lo
 }
 
 fn log_loudly(client: posthog.Client) needs { posthog.Services, std.Log, std.tasks.Tasks } {
-    provide { posthog.Log(client) } {
+    provide { posthog.LogExceptions(client) } {
         provide { LoudHttp } {
             client.with_background_flush() { std.Log.error("first") }
         }

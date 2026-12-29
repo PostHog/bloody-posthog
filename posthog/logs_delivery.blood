@@ -25,6 +25,7 @@ priv struct LogState {
     window_start_ns: u64 = 0,
     window_count: u64 = 0,
     window_warned: bool = false,
+    service_warned: bool = false,
     /// What `OsInfo` said, once it was asked.
     os_version: Option<Option<str>> = .None,
     /// Since the client was made.
@@ -69,9 +70,13 @@ priv struct LogNotes {
     is_newly_full: bool = false,
 }
 
-/// Queues `log`, and returns whether it did.
-priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
-    if !c.enabled || blank(log.body) { return false }
+/// Queues `log`, and says whether it did.
+priv fn submit_log(c: Client, move log: LogRecord) -> LogCaptured needs { Services } {
+    if !c.enabled { return .Disabled }
+    if blank(log.body) {
+        report_debug(c, "a log record without text is not sent")
+        return .Blank
+    }
     let wall = std.sys.Clock.wall().ns
     let at_ns = c.logs.with { mut s =>
         s.last_ns = std.num.max(wall, s.last_ns + LOG_STEP_NS)
@@ -80,23 +85,28 @@ priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
     merge_context(mut log)
     let .Some(final) = BeforeSend.before_send_log(move log) else {
         report_debug(c, "BeforeSend dropped a log record")
-        return false
+        return .Dropped
     }
     if blank(final.body) {
         report_debug(c, "BeforeSend left a log record without text; it is dropped")
-        return false
+        return .Blank
     }
-    if !is_within_rate(c) { return false }
+    if !is_within_rate(c) { return .RateLimited }
     // `BeforeSend` may have made a new record.
     merge_context(mut final)
     let json = log_json(final, at_ns)
-    let (dropped, is_newly_full) = c.logs.with { mut s =>
+    let (_, level) = severity(final.level)
+    let ((dropped, is_newly_full), unnamed, queued) = c.logs.with { mut s =>
         s.queue.push_back(QueuedLog { number: s.next, json: move json })
         s.next += 1
-        drop_oldest(mut s, c.config.logs.max_queue_size)
+        let unnamed = !s.service_warned && blank(c.config.logs.service_name)
+        s.service_warned = true
+        (drop_oldest(mut s, c.config.logs.max_queue_size), unnamed, s.queue.len())
     }
+    if unnamed { report_warning(c, "log records have the service name `unknown_service`: set `logs.service_name`, or OTEL_SERVICE_NAME") }
+    report_debug(c, "queued a log record ($level), $queued in the queue")
     if dropped > 0 { report_logs(c, LogNotes { losses: [LogLoss { count: dropped, reason: .QueueFull }], is_newly_full }) }
-    true
+    .Queued
 }
 
 priv fn report_logs(c: Client, notes: LogNotes) needs { Reporter } {
@@ -194,7 +204,8 @@ priv fn send_logs(c: Client, deadline: Deadline, trigger: Trigger) -> Option<Los
 }
 
 priv fn drain_logs(c: Client, deadline: Deadline, mut notes: LogNotes) -> Option<LossReason> needs { Services } {
-    let end = c.logs.with { mut s => s.next }
+    let (end, is_empty) = c.logs.with { mut s => (s.next, s.queue.is_empty()) }
+    if is_empty { return .None }
     let version = os_version(c)
     let envelope_bytes = logs_envelope(c.config.logs, version, []).len()
     let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1

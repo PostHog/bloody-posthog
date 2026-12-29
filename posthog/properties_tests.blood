@@ -437,7 +437,7 @@ test "captures leave an outage the time that the server asked for" {
 }
 
 priv fn log_all(client: Client, messages: Vec<str>) needs { std.Log, Services } {
-    provide { Log(client) } { for m in messages { std.Log.info(m, [.Str("$$message", "forged"), .Str("note", m)]) } }
+    provide { LogExceptions(client) } { for m in messages { std.Log.info(m, [.Str("$$message", "forged"), .Str("note", m)]) } }
 }
 
 test "an exception carries the newest steps that fit, whole and in order" {

@@ -1,0 +1,7 @@
+Migration { rules: [
+    .Rename { from: "posthog.Log", to: "posthog.LogExceptions", origin: .Git }
+    .Note { symbol: "posthog.BeforeSend", message: "every layer needs before_send_log since 0.11.0: add `fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log) }` to send log records as they are, or remove from them what the layer removes from events", origin: .Git }
+    .Note { symbol: "posthog.LogsConfig", message: "min_level is layer_min_level since 0.11.0, and an unset service_name is OTEL_SERVICE_NAME from the environment", origin: .Git }
+    .Note { symbol: "posthog.Client.capture_log", message: "returns a posthog.LogCaptured since 0.11.0, like the functions of a logger: write `let _ = client.capture_log(..)` where it is the last line of a block", origin: .Git }
+    .Note { symbol: "posthog.Client.logger", message: "the functions of a logger return a posthog.LogCaptured since 0.11.0: write `let _ = logger.info(..)` where it is the last line of a block", origin: .Git }
+] }
