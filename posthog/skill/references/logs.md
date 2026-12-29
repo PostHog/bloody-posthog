@@ -7,6 +7,7 @@ Structured log records for [PostHog Logs](https://posthog.com/docs/logs). Logs s
 | A record about a request | `client.logger(distinct_id: ..)`, then `logger.info(..)` |
 | A record with nested values, or a trace by its ids | `client.capture_log(posthog.LogRecord.new(..))` |
 | Everything the program logs with `std.Log` | the `posthog.Logs(client)` layer |
+| Lines printed to stdout and stderr | the `posthog.LogsStdio(client, .{})` layer |
 
 `posthog.LogExceptions` is the layer that makes exceptions of errors, and sends nothing to Logs: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). To have both, provide one inside the other.
 
@@ -62,11 +63,29 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 - Provide the layer in a function that **takes** the client. Blood refuses it where the client is created (`layer_captures_borrow`).
 - It sends `info` and above. `layer_min_level: .Debug` sends more.
-- **Text printed straight to stdout or stderr is not captured**, for example with `std.sys.Stdio.eprintln`. Log it with `std.Log` or a logger instead.
+- Text printed straight to stdout or stderr is not captured by this layer: see [below](#stdout-and-stderr).
 - Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
 - A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
+
+## Stdout and stderr
+
+```blood
+fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.Stdio } {
+    provide { posthog.LogsStdio(client, .{ stdout: .None, stderr: .Some(.Warn) }) } {
+        std.sys.Stdio.eprintln("cache is cold")
+    }
+}
+```
+
+- Prefer `std.Log` or a logger for new code: printed lines have no fields, person or trace. Use this layer for output that already exists.
+- Everything is still printed. Each line that is not blank is a record, with `stdout` or `stderr` as the attribute `log.iostream`.
+- `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
+- A line is sent once it ends, or at `shutdown`. One over 64 KiB becomes several records.
+- Provide a log that prints, such as `log.Stderr`, **outside** this layer when `posthog.Logs` sends its records already, or they arrive twice.
+- **Not captured:** child processes, C code, `dbg` and the message of a trap, which do not go through `std.sys.Stdio`. They need a collector outside the program.
+- Use it with `run` or `with_background_flush`, as `posthog.Logs`.
 
 ## Config
 

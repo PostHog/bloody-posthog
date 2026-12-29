@@ -311,7 +311,21 @@ fn handle(user_id: str) needs { std.Log } {
 | `max_queue_size` | 10000 | the oldest records are dropped beyond it |
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more records are dropped until the window ends. `0` is no limit |
 
-**Not captured:** text that a program prints straight to stdout or stderr, for example with `std.sys.Stdio.eprintln`, and the spans of `std.Log`. To send such text, log it with `std.Log` inside the layer, or with a logger.
+To send what your program prints to stdout and stderr too, provide the `posthog.LogsStdio` layer around the code that prints. Everything is still printed:
+
+```blood
+fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.Stdio } {
+    provide { posthog.LogsStdio(client, .{}) } {
+        std.sys.Stdio.eprintln("cache is cold")
+    }
+}
+```
+
+Each line that is not blank is a record of level `.Info`, with `stdout` or `stderr` as the attribute `log.iostream`. A line is sent once it ends, or at `shutdown`, and one over 64 KiB becomes several records. `.{ stdout: .None, stderr: .Some(.Warn) }` leaves stdout out and gives stderr a level of its own. Leave stdout out when the program's output is data. Printed lines have no person and no trace, so prefer `std.Log` or a logger for what you write yourself. `before_send_log` sees them like other records.
+
+If your own log prints, for example `log.Stderr`, provide it outside `posthog.LogsStdio` when `posthog.Logs` sends its records already. Otherwise they arrive twice.
+
+**Not captured:** what does not go through `std.sys.Stdio` inside the layer: child processes that write to the same streams, C code, `dbg`, and the message of a trap. For those, use a collector outside the program. The spans of `std.Log` are not captured either.
 
 **NaN and infinite numbers:** Blood's JSON turns them into `null`, so `with` sends `[Unserializable]` in their place. Inside a list or a struct they are left out. Use `with_float`, or the `.Float` field of a logger or `std.Log`, to send them as the text `NaN`, `Infinity` or `-Infinity`.
 
