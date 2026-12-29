@@ -2,6 +2,10 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Changed: `client.logger` takes a `posthog.LoggerContext`, which has the `flags` and `trace` that `LogContext` had in 0.11.0. `LogContext` is for `posthog.LogsFor` and has the person and the session only. A call with named settings, such as `client.logger(distinct_id: id)`, does not change. Replace `LogContext { .. }` with `LoggerContext { .. }` where it is passed to `client.logger`.
+
 ## 0.11.0 - 2026-12-29
 
 This version changes parts of logs, which 0.10.0 added. See "To upgrade" below.

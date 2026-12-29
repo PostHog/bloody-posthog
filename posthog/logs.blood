@@ -120,7 +120,7 @@ pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) ->
     r
 }
 
-/// The keys of the flags that are on, for `LogContext.flags`. Sends no event.
+/// The keys of the flags that are on, for `LoggerContext.flags`. Sends no event.
 pub fn FeatureFlagEvaluations.enabled_keys(f: FeatureFlagEvaluations) -> Vec<str> { flags_on(f) }
 
 priv fn flags_on(flags: FeatureFlagEvaluations) -> Vec<str> { [f.key.clone() for f in flags.records if is_on_value(f.value)] }
@@ -260,24 +260,30 @@ pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs {
 /// record that `capture_log` queued is in one of the three.
 pub fn Client.log_counts(c: Client) -> LogsReport { logs_report(c) }
 
-/// Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
+/// Whom the records inside a `LogsFor` layer are about.
 pub struct LogContext {
     /// The person.
     pub distinct_id: str = "",
     /// The browser session, for the link to its replay.
     pub session_id: str = "",
-    /// The keys of the flags that are on, as `FeatureFlagEvaluations.enabled_keys` gives them. Of a
-    /// `Logger` only.
+}
+
+/// What the records of a `Logger` have in common.
+pub struct LoggerContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+    /// The keys of the flags that are on, as `FeatureFlagEvaluations.enabled_keys` gives them.
     pub flags: Vec<str> = [],
-    /// The span to link the records to, such as the one of the request. Of a `Logger` only: the
-    /// `Logs` layer takes the trace from the spans of `std.Log`.
+    /// The span to link the records to, such as the one of the request.
     pub trace: Option<std.log.SpanContext> = .None,
 }
 
 /// Captures log records with one call for each level. `Client.logger` makes it.
 pub struct Logger {
     priv client: view Client,
-    priv context: LogContext,
+    priv context: LoggerContext,
 }
 
 /// A logger, whose records belong to the person and session of `context`. Make one for each
@@ -289,7 +295,7 @@ pub struct Logger {
 /// With the flags and the trace of the request:
 ///
 ///     client.logger(distinct_id: "user-1", flags: flags.enabled_keys(), trace: .Some(span))
-pub fn Client.logger(c: Client, move context: LogContext = LogContext {}) -> Logger from { c } { Logger { client: c, context } }
+pub fn Client.logger(c: Client, move context: LoggerContext = LoggerContext {}) -> Logger from { c } { Logger { client: c, context } }
 
 /// Captures a record of level `Trace`.
 pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Trace, body, attributes) }
