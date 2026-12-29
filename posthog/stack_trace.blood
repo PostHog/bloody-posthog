@@ -14,7 +14,7 @@ pub struct BinaryImage {
 }
 
 /// Reads the call stack, for the stack traces of errors. `Live` has none: the `posthog.native`
-/// package reads them on macOS and on Linux with glibc, and `posthog.native.Live` provides that.
+/// package reads them on macOS and Linux, and `posthog.native.Live` provides that.
 pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;

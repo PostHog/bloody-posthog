@@ -54,6 +54,14 @@ jobs:
           blood build supervised.main --release --symbols -o "$RUNNER_TEMP/supervised.exe"
           blood build posthog_supervise.main -o "$RUNNER_TEMP/posthog-supervise.exe"
           node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised.exe" "$RUNNER_TEMP/posthog-supervise.exe"
+      - name: Supervise real processes with musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends lld musl-tools
+          target=x86_64-unknown-linux-musl
+          blood build supervised.main --release --symbols --target $target -o "$RUNNER_TEMP/supervised-musl"
+          blood build posthog_supervise.main --target $target -o "$RUNNER_TEMP/posthog-supervise-musl"
+          node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised-musl" "$RUNNER_TEMP/posthog-supervise-musl"
 
   web:
     name: WebAssembly

@@ -17,6 +17,8 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Changed: the SDK is built and tested with Blood 0.0.26, and no longer works with 0.0.25, whose `otel` package is different.
 - Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
 - Added: `supervise` and `posthog-supervise` report traps, crashes and uncaught failures on Windows. Before, they ran the program there and reported nothing. A program that already calls `supervise` now starts a second copy of itself on Windows, as it does on macOS and Linux.
+- Fixed: a program that captures errors with `posthog.native.Live` builds for Linux with musl, such as Alpine. Before, linking failed with `undefined symbol: backtrace`.
+- Added: stack traces of caught errors on Linux with musl.
 
 To upgrade:
 
