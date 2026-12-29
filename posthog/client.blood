@@ -571,7 +571,8 @@ priv fn wait_for_stop(l: Lane, stopped: std.sync.Semaphore, mut left: u64) -> bo
             left = left - std.num.min(timer.elapsed_ms(), slice)
             return true
         }
-        left = left - slice
+        // The timer of a test may stand still, and that of Windows runs late.
+        left = std.u64.saturating_sub(left, std.num.max(timer.elapsed_ms(), slice))
         if left == 0 { return false }
         continue(std.num.min(again * 2, 1_000))
     }
