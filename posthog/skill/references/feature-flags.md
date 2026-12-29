@@ -19,6 +19,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 | Method | Gives |
 |---|---|
 | `is_enabled(key)` | `true` for an enabled flag or any variant. `false` when it is off **or missing** |
+| `is_enabled(key, default_value: true)` | the same, but `true` when the flag is missing. A flag that was evaluated as off stays `false` |
 | `get_flag(key)` | `.Some(.Bool { value })`, `.Some(.Variant { key })`, or `.None` when missing |
 | `get_flag_payload(key)` | `Option<std.json.Value>` |
 | `keys()` | the flags that were evaluated |
@@ -28,7 +29,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 ## Limitations
 
 - **Every `evaluate_flags` is a network request that the caller waits for.** There is no local evaluation, cache or polling. With the defaults it can take over 6 seconds when PostHog does not answer (two attempts of 3 seconds). On a hot path lower `request_flags_timeout_ms`, or set `request_flags_max_retries: 0`.
-- **It never fails.** After a timeout, an error or a used-up quota, every flag reads as missing, so `is_enabled` is `false`. Name flags so that `false` is the safe side. For a kill switch, use `get_flag` and handle `.None` on its own.
+- **It never fails.** After a timeout, an error or a used-up quota, every flag reads as missing, so `is_enabled` is `false`. Name flags so that `false` is the safe side. For a flag that must stay on when PostHog cannot be reached, such as a kill switch, pass `default_value: true` to `is_enabled`. It applies only to a flag without a value: one that PostHog evaluated as off stays off.
 - **`flags.error()` tells an outage from a flag that is off.** It is `.Some(.Timeout)`, `.Some(.ConnectionError)`, `.Some(.Api { status })`, `.Some(.QuotaLimited)`, `.Some(.Disabled)` or `.Some(.MissingDistinctId)` when no flag was evaluated, `.Some(.ErrorsWhileComputing)` when only some were, and `.None` otherwise. `e.code()` is its name and `e.hint()` what to change.
 - Values are fixed when `evaluate_flags` returns. A long-running job has to evaluate again to see a change.
 - A blank distinct id makes no request, and every flag reads as missing. For visitors, create an id and keep it, or their variant changes every time.

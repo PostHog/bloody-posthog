@@ -3,7 +3,7 @@
 
 # How many cases pass, with the commits of the harness and of sdk-specs that CI names. It changes
 # with those commits, and when the adapter says that the SDK can do more or less.
-passed | 281 cases
+passed | 282 cases
 
 # A Blood failure is a value. It has no stack of its own, no cause and no members. The stack that
 # is reported is that of the capture, which the SDK marks as synthetic.
@@ -16,8 +16,7 @@ unsupported_binding | acceptance/public/capture-exception.feature::Server except
 # The SDK sends a property that is null as null.
 unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture drops null-valued custom object properties on the wire
 
-# `is_enabled` has no default for a missing flag, and the SDK has no setting for imports of old events.
-unsupported_binding | acceptance/public/evaluate-flags.feature::Server snapshot supported caller defaults affect only missing enablement
+# The SDK has no setting for imports of old events.
 unsupported_binding | migration/yaml-parity-v1/capture-analytics-v1-outcomes.feature::Historical migration is set at the batch root
 
 # The harness has no step for these two cases yet.

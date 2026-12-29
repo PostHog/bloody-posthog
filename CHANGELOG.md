@@ -8,6 +8,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
 - Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
 - Added: `Test.logs` returns the log records that arrived.
+- Added: `flags.is_enabled("payments", default_value: true)` answers `true` for a flag without a value, such as during an outage. A flag that PostHog evaluated keeps its own answer.
 
 ## 0.9.0 - 2026-12-29
 

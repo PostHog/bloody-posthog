@@ -13,11 +13,11 @@ const ROUTES: [str; 10] = [
 ]
 
 /// What the SDK does, in the harness's names. A case that requires another one is not run.
-const SDK_CAPABILITIES: [str; 11] = [
+const SDK_CAPABILITIES: [str; 12] = [
     "capture_v1", "encoding_gzip", "event_uuid_override", "flags_response_v4", "feature_flag_payloads",
     "flags_geoip_default_disabled", "flags_getter_remote_uncached",
     "flag_snapshot_value_scalar", "flag_snapshot_payload_decoded", "flag_snapshot_missing_null",
-    "flag_snapshot_exposure_missing_null",
+    "flag_snapshot_exposure_missing_null", "flag_snapshot_enablement_default",
 ]
 
 fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -315,7 +315,11 @@ fn read_all(flags: posthog.FeatureFlagEvaluations, reads: std.json.Value) -> std
             let key = text(read, "key") ?? ""
             let nested = member(read, "reads") ?? .Null
             let result: std.json.Value = match text(read, "method") ?? "" {
-                "is_enabled" => .Bool { value: flags.is_enabled(key) },
+                "is_enabled" => {
+                    let fallback: Option<bool> = if member(read, "options") is .Some(options) { flag(options, "default_value") } else { .None }
+                    // Without a default in the case, the SDK's own applies.
+                    .Bool { value: if fallback is .Some(value) { flags.is_enabled(key, default_value: value) } else { flags.is_enabled(key) } }
+                },
                 "get_flag" => flag_json(flags.get_flag(key)),
                 "get_flag_payload" => flags.get_flag_payload(key).unwrap_or(.Null),
                 "keys" => names_of(flags.keys()),

@@ -46,6 +46,30 @@ test "a test gives flags their values and payloads" {
     }
 }
 
+test "a default answers for a flag without a value, and for no other" {
+    provide { Test } {
+        Test.set_flag("on", true)
+        Test.set_flag("off", false)
+        Test.set_flag("color", "blue")
+        let client = Client.new(project_token: "phc_test")
+        let flags = client.evaluate_flags(FlagContext.new("user-1"))
+        assert !flags.is_enabled("missing") && !flags.is_enabled("missing", default_value: false)
+        assert flags.is_enabled("missing", default_value: true)
+        assert !flags.is_enabled("off", default_value: true)
+        assert flags.is_enabled("on", default_value: false) && flags.is_enabled("color", default_value: false)
+        // The value itself stays missing, and so does what is reported.
+        assert flags.get_flag("missing", default_value: true).is_none()
+        Test.respond_with(503)
+        let down = client.evaluate_flags(FlagContext.new("user-2"))
+        assert down.error() == .Some(.Api { status: 503 })
+        assert down.is_enabled("on", default_value: true) && !down.is_enabled("on")
+        Test.respond_with(200)
+        let _ = client.shutdown()
+        let called = [e.clone() for e in Test.events_named("$$feature_flag_called") if e.property("$$feature_flag") == .Some(.Str { value: "missing" })]
+        assert called.len() == 1 && called[0].property("$$feature_flag_response") == .Some(.Null)
+    }
+}
+
 test "a test sees what an outage or a wrong token does" {
     provide { Test } {
         let client = Client.new(project_token: "phc_test", request_capture_max_retries: 1)
