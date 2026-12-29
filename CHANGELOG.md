@@ -4,6 +4,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Added: the `posthog.LogsStdio` layer sends what a program prints through `std.sys.Stdio` to PostHog's Logs, one record for each line, and still prints it. `posthog.StdioLogs` sets the level of stdout and stderr, or leaves one out.
 - Changed: the SDK is built and tested with Blood 0.0.26. Its source did not need a change.
 - Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
 - Added: `supervise` and `posthog-supervise` report traps, crashes and uncaught failures on Windows. Before, they ran the program there and reported nothing. A program that already calls `supervise` now starts a second copy of itself on Windows, as it does on macOS and Linux.
