@@ -247,7 +247,7 @@ logger.info("checkout started", [.Uint("items", 3)])
 logger.error("payment failed", [.Str("order", "o-7"), .Str("code", "card_declined")])
 ```
 
-It has `trace`, `debug`, `info`, `warn`, `error` and `fatal`. `client.logger()` is for records about nobody, and `session_id` links records to the session replay of that browser session. For everything else a record can carry, use `capture_log`:
+It has `trace`, `debug`, `info`, `warn`, `error` and `fatal`. Each returns a `posthog.LogCaptured`, as `capture_log` does: `.Queued`, or why the record is not sent (`.Disabled`, `.Blank`, `.Dropped` by `BeforeSend`, `.RateLimited`). `client.logger()` is for records about nobody, and `session_id` links records to the session replay of that browser session. For everything else a record can carry, use `capture_log`:
 
 ```blood
 client.capture_log(
@@ -297,14 +297,14 @@ fn handle(user_id: str) needs { std.Log } {
 }
 ```
 
-`posthog.LogsFor` adds the ids as the fields `posthogDistinctId` and `sessionId`, so the log underneath gets them too. Set the `service_name`, by which PostHog groups logs. `logs` in the config takes these fields:
+`posthog.LogsFor` adds the ids as the fields `posthogDistinctId` and `sessionId`, so the log underneath gets them too. Set the `service_name`, by which PostHog groups logs. Without it the name is `OTEL_SERVICE_NAME` from the environment, and `unknown_service` without that, with a warning. `logs` in the config takes these fields:
 
 | Field | Default | |
 | --- | --- | --- |
-| `service_name` | `unknown_service` | |
+| `service_name` | `OTEL_SERVICE_NAME`, then `unknown_service` | |
 | `service_version`, `environment` | none | |
 | `resource_attributes` | none | more about the program: `posthog.LogAttributes.new().with("region", "eu")` |
-| `min_level` | `.Info` | the least severe record that the `posthog.Logs` layer sends |
+| `layer_min_level` | `.Info` | the least severe record that the `posthog.Logs` layer sends. A logger and `capture_log` send every level |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 1 MiB, unless one record is larger |
@@ -317,7 +317,9 @@ fn handle(user_id: str) needs { std.Log } {
 
 Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
-**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. A layer with `before_send` alone does not see logs:
+`client.log_counts()` has the counts since the client was made: `sent`, `queued`, and `lost`, which includes the records that a full queue or the rate limit dropped.
+
+**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. Every such layer has both operations, so one that redacts events has to say what it does with logs:
 
 ```blood
 layer RedactLogs: posthog.BeforeSend {
@@ -331,7 +333,7 @@ layer RedactLogs: posthog.BeforeSend {
 
 ### Errors from your log
 
-`posthog.Log` is another layer: it makes exceptions of errors, and sends nothing to Logs. A program can provide both. It wraps the `std.Log` your program already has. Every record still reaches it, and:
+`posthog.LogExceptions` is another layer: it makes exceptions of errors, and sends nothing to Logs. A program can provide both. It wraps the `std.Log` your program already has. Every record still reaches it, and:
 
 - `std.Log.error` also captures an exception, with the stack trace of the call.
 - `info` and `warn` records become the steps that led to the client's next exceptions, whether logged or captured with `capture_exception`. The newest 32 KiB are kept. The report of a crash has no steps.
@@ -348,7 +350,7 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Log(client) } {
+    provide { posthog.LogExceptions(client) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
@@ -366,6 +368,7 @@ layer HideLogs: posthog.BeforeSend {
     fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
         .Some(event.without("$$exception_steps").without("order"))
     }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("order")) }
 }
 ```
 
@@ -473,6 +476,7 @@ layer Redact: posthog.BeforeSend {
         if event.name() == "Internal" { return .None }
         .Some(event.without("email"))
     }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
 }
 
 pub fn main() {
@@ -534,9 +538,9 @@ test "a checkout is captured with its flag" {
 | `Test.set_flag_payload(key, payload)` | gives a flag a payload, from any `std.Json` value |
 | `Test.respond_with(status)` | makes every later request end with a status: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent` with `name`, `distinct_id`, `uuid`, `timestamp`, `properties` and `options` |
-| `Test.logs()` | the log records that arrived, as `posthog.TestLog` with `body`, `level`, `attributes`, `resource`, `trace_id` and `span_id` |
+| `Test.logs()` | the log records that arrived, as `posthog.TestLog` with `body`, `level`, `attributes`, `resource`, `timestamp`, `trace_id`, `span_id` and `trace_flags` |
 | `Test.flag_requests()` | how often flags were evaluated |
-| `Test.lost()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr |
+| `Test.lost()`, `Test.lost_logs()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr: lost events, lost log records as a count for each reason, and the rest |
 
 The whole SDK runs, so the events are those PostHog would get: with the defaults, after your `BeforeSend` layer, and only once they are sent by `flush`, `shutdown` or the end of `run`. Retries wait on the test clock and take no time. `posthog.Test` does not check the project token, apply PostHog's limits or decide a flag from its rules, and it reads no stack traces. Those need a run against a real project.
 

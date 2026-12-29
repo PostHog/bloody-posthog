@@ -84,6 +84,7 @@ layer Redact: posthog.BeforeSend {
         if event.name() == "Internal" { return .None }
         .Some(event.without("email"))
     }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
 }
 ```
 

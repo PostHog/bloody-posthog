@@ -7,7 +7,7 @@ Blood has no exceptions, and nothing is captured automatically. There are three 
 | A failure you catch | `capture_exception` | everywhere |
 | Its stack trace | the `posthog.native` package | macOS and Linux |
 | A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS and Linux |
-| `std.Log.error` | the `posthog.Log` layer | everywhere |
+| `std.Log.error` | the `posthog.LogExceptions` layer | everywhere |
 
 ## Stack traces and crashes need `posthog.native`
 
@@ -103,7 +103,7 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Log(client) } {
+    provide { posthog.LogExceptions(client) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
@@ -113,7 +113,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
 - `std.Log.error` captures an exception. `info` and `warn` become steps on the client's next exceptions. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
-- Provide `posthog.Log(client)` in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
+- Provide `posthog.LogExceptions(client)` in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
 - These exceptions have **no person**. For one, use `capture_exception`.
 - Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.
 - Keep the message constant and put what varies in fields, or every message becomes an issue of its own.

@@ -96,6 +96,7 @@ pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, s
     let token = or_env(config.project_token, "POSTHOG_PROJECT_TOKEN")
     config.max_batch_size = std.num.max(config.max_batch_size, 1)
     config.logs.max_batch_size = std.num.max(config.logs.max_batch_size, 1)
+    config.logs.service_name = or_env(config.logs.service_name, "OTEL_SERVICE_NAME")
     let enabled = !config.disabled
     if enabled && token.is_empty() {
         Reporter.warn("no project token; the client is disabled: pass the project's `phc_...` token as `project_token`, or set POSTHOG_PROJECT_TOKEN")
@@ -325,7 +326,8 @@ pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
     pub sent: u64 = 0,
     /// Records lost for good while it ran. `Reporter.lost_logs` got the reason, as it does for
-    /// those that a full queue or the rate limit dropped before, which are not counted here.
+    /// those that a full queue or the rate limit dropped before, which are not counted here but in
+    /// `Client.log_counts`.
     pub lost: u64 = 0,
     /// Records still queued. After `shutdown` there are none.
     pub queued: u64 = 0,
@@ -334,7 +336,8 @@ pub struct LogsReport {
 /// Whether everything went out, events and logs: nothing was lost and nothing is left.
 pub fn FlushReport.is_complete(r: FlushReport) -> bool { r.lost == 0 && r.queued == 0 && r.logs.lost == 0 && r.logs.queued == 0 }
 
-/// Events accepted and not yet delivered or lost. Log records are not counted.
+/// Events accepted and not yet delivered or lost. Log records are not counted: `log_counts` has
+/// those.
 pub fn Client.pending(c: Client) -> u64 {
     c.state.with { mut s => s.queue.len() + s.in_flight }
 }

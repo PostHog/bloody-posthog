@@ -328,6 +328,7 @@ priv layer HookException: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> {
         .Some(event.with_exception_level(.Warning).with_exception_type("Renamed").with_fingerprint("mine"))
     }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 test "before_send can change an exception" {
@@ -345,6 +346,7 @@ test "before_send can change an exception" {
 
 priv layer MakeException: BeforeSend needs { StackTrace } {
     fn before_send(move event: Event) -> Option<Event> { .Some(Event.exception(event.name()).with_distinct_id("u")) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 test "before_send can return a new exception" {

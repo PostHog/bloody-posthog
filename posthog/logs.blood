@@ -116,9 +116,18 @@ pub fn LogRecord.with_session_id(move r: LogRecord, session_id: str) -> LogRecor
 
 /// Lists the flags of `flags` that are on, as `feature_flags`. Sends no event.
 pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) -> LogRecord {
-    let on = [text_value(f.key) for f in flags.records if is_on_value(f.value)]
-    put_context(mut r, "feature_flags", if on.is_empty() { .Null } else { .List { items: on.items } })
+    put_flags(mut r, flags_on(flags))
     r
+}
+
+/// The keys of the flags that are on, for `LogContext.flags`. Sends no event.
+pub fn FeatureFlagEvaluations.enabled_keys(f: FeatureFlagEvaluations) -> Vec<str> { flags_on(f) }
+
+priv fn flags_on(flags: FeatureFlagEvaluations) -> Vec<str> { [f.key.clone() for f in flags.records if is_on_value(f.value)] }
+
+priv fn put_flags(mut r: LogRecord, on: Vec<str>) {
+    let keys = [text_value(key) for key in on]
+    put_context(mut r, "feature_flags", if keys.is_empty() { .Null } else { .List { items: keys.items } })
 }
 
 /// Links the record to a span, such as the one that `std.log.SpanContext.parse_traceparent` reads
@@ -213,18 +222,43 @@ priv fn field_value(field: std.log.Field) -> std.json.Value {
     }
 }
 
-/// Queues a log record for PostHog's Logs, with the time of this call. Never fails: a record that
-/// is blank, that `BeforeSend.before_send_log` drops, or that is over `LogsConfig.rate_limit` is
-/// not sent.
+/// What `Client.capture_log` or a `Logger` did with a record.
+@derive(Copy, Eq, Show)
+pub enum LogCaptured {
+    /// Queued. It is not delivered yet: `Client.flush` reports that.
+    Queued,
+    /// The client sends nothing: `Config.disabled` is set, or it has no usable project token.
+    Disabled,
+    /// The text is blank, or `BeforeSend` left it so.
+    Blank,
+    /// `BeforeSend.before_send_log` returned `None` for the record.
+    Dropped,
+    /// Over `LogsConfig.rate_limit`. `Reporter.lost_logs` got it too.
+    RateLimited,
+}
+
+/// Whether the record was queued. `false` for a record that will not be sent.
+pub fn LogCaptured.is_queued(c: LogCaptured) -> bool { c == .Queued }
+
+/// Queues a log record for PostHog's Logs, with the time of this call, and says what became of it.
+/// Never fails, and never needs handling: write `let _ = client.capture_log(..)` where it is the
+/// last line of a block.
 ///
-///     client.capture_log(posthog.LogRecord.new("payment failed").with_level(.Error).with_distinct_id("user-1"))
+///     let _ = client.capture_log(posthog.LogRecord.new("payment failed").with_level(.Error).with_distinct_id("user-1"))
 ///
 /// The record that fills the queue to `LogsConfig.flush_at` sends it before returning, unless `run`
 /// or `with_background_flush` does it on another task, or an outage made a flush stop within the
 /// last 30 seconds.
-pub fn Client.capture_log(c: Client, move log: LogRecord) needs { Services } {
-    if submit_log(c, move log) && !wake_background(c, .Logs) && is_due(c, .Logs) { flush_automatically(c, .Logs) }
+pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs { Services } {
+    let captured = submit_log(c, move log)
+    if captured == .Queued && !wake_background(c, .Logs) && is_due(c, .Logs) { flush_automatically(c, .Logs) }
+    captured
 }
+
+/// The log records of the client since it was made: `sent`, `queued` now, and `lost`, which counts
+/// every record that `Reporter.lost_logs` got, also those over the queue or the rate limit. Each
+/// record that `capture_log` queued is in one of the three.
+pub fn Client.log_counts(c: Client) -> LogsReport { logs_report(c) }
 
 /// Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
 pub struct LogContext {
@@ -232,6 +266,12 @@ pub struct LogContext {
     pub distinct_id: str = "",
     /// The browser session, for the link to its replay.
     pub session_id: str = "",
+    /// The keys of the flags that are on, as `FeatureFlagEvaluations.enabled_keys` gives them. Of a
+    /// `Logger` only.
+    pub flags: Vec<str> = [],
+    /// The span to link the records to, such as the one of the request. Of a `Logger` only: the
+    /// `Logs` layer takes the trace from the spans of `std.Log`.
+    pub trace: Option<std.log.SpanContext> = .None,
 }
 
 /// Captures log records with one call for each level. `Client.logger` makes it.
@@ -244,38 +284,44 @@ pub struct Logger {
 /// request:
 ///
 ///     let logger = client.logger(distinct_id: "user-1")
-///     logger.info("checkout started", [.Uint("items", 3)])
+///     let _ = logger.info("checkout started", [.Uint("items", 3)])
+///
+/// With the flags and the trace of the request:
+///
+///     client.logger(distinct_id: "user-1", flags: flags.enabled_keys(), trace: .Some(span))
 pub fn Client.logger(c: Client, move context: LogContext = LogContext {}) -> Logger from { c } { Logger { client: c, context } }
 
 /// Captures a record of level `Trace`.
-pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Trace, body, attributes) }
+pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Trace, body, attributes) }
 /// Captures a record of level `Debug`.
-pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Debug, body, attributes) }
+pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Debug, body, attributes) }
 /// Captures a record of level `Info`.
-pub fn Logger.info(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Info, body, attributes) }
+pub fn Logger.info(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Info, body, attributes) }
 /// Captures a record of level `Warn`.
-pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Warn, body, attributes) }
+pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Warn, body, attributes) }
 /// Captures a record of level `Error`.
-pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Error, body, attributes) }
+pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Error, body, attributes) }
 /// Captures a record of level `Fatal`.
-pub fn Logger.fatal(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services } { log_with(l, .Fatal, body, attributes) }
+pub fn Logger.fatal(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services } { log_with(l, .Fatal, body, attributes) }
 
-priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Field]) needs { Services } {
-    l.client.capture_log(
-        LogRecord.new(body).with_level(level).with_fields(attributes)
-            .with_distinct_id(l.context.distinct_id).with_session_id(l.context.session_id)
-    )
+priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Field]) -> LogCaptured needs { Services } {
+    let record = LogRecord.new(body).with_level(level).with_fields(attributes)
+        .with_distinct_id(l.context.distinct_id).with_session_id(l.context.session_id)
+    put_flags(mut record, l.context.flags)
+    if l.context.trace is .Some(span) { record = record.with_trace(span) }
+    l.client.capture_log(move record)
 }
 
 /// Wraps the `std.Log` underneath: every record still reaches it, and those of
-/// `LogsConfig.min_level` and above also go to PostHog's Logs, with their fields as attributes.
+/// `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
 /// Logging never waits for the network, so send with `run` or `with_background_flush`.
 ///
 /// A record inside a `std.Log` span has the span's trace. The spans themselves are not sent, and
-/// those below `Info` count only when `LogsConfig.min_level` or the log underneath wants them. A
+/// those below `Info` count only when `LogsConfig.layer_min_level` or the log underneath wants them. A
 /// forked task does not inherit the span: pass its `context()` as `ctx`, or as the parent of a span.
 ///
-/// `Log` is the other layer, which turns errors into exceptions. A program can provide both.
+/// `LogExceptions` is the other layer, which turns errors into exceptions. A program can provide
+/// both.
 ///
 ///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
 ///         provide { posthog.Logs(client) } { serve() }
@@ -285,11 +331,11 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
 
     fn enabled(level: std.log.Level, target: str) -> bool {
         // `std.Log` asks the same for a span, which records of a higher level inside it need.
-        (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.min_level)) || std.Log.enabled(level, target)
+        (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
-        if !client.enabled || log_level(level) < client.config.logs.min_level { return }
+        if !client.enabled || log_level(level) < client.config.logs.layer_min_level { return }
         // Logged by the HTTP client or `Reporter`: see `call_out`.
         if client.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
         let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
@@ -297,7 +343,7 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
         let span = if ctx is .Some { ctx } else { current_span(spans) }
         if span is .Some(found) { record = record.with_trace(found) }
         // Sending here would wait for the network, and for itself when the HTTP client logs.
-        if submit_log(client, move record) { let _ = wake_background(client, .Logs) }
+        if submit_log(client, move record) == .Queued { let _ = wake_background(client, .Logs) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let outer = if parent is .Some { parent } else { current_span(spans) }

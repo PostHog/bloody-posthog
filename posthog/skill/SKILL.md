@@ -99,7 +99,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 5. **A trap or a kill loses the queue**, which is only in memory.
 6. **Pass the distinct id every time.** The client remembers no person. Never use one shared id, such as `"server"`, for different people.
 7. **Failures do not surface as Blood failures.** `capture` returns what became of the event (`.Queued`, `.Disabled`, `.Dropped`, `.Refused { reason }`), flags read as missing with the cause in `flags.error()`, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
-8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer: `before_send` for events, `before_send_log` for logs.
+8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer, which has both operations: `before_send` for events, `before_send_log` for logs.
 
 ## Compiler errors to expect
 
@@ -118,7 +118,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
-| `layer_captures_borrow` on `posthog.Log(client)` | provide it in a function that takes the client |
+| `layer_captures_borrow` on `posthog.LogExceptions(client)` | provide it in a function that takes the client |
 
 ## Config
 
@@ -197,9 +197,9 @@ test "a person with the flag gets the new checkout" {
 | `Test.set_flag_payload(key, payload)` | any `std.Json` value. Bind a list first: `let xs: Vec<u64> = [1, 2]` |
 | `Test.respond_with(status)` | every later request ends with it: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent`: `name`, `distinct_id`, `uuid`, `timestamp`, `properties`, `options`, and `property(key)` |
-| `Test.logs()` | the log records that arrived, as `posthog.TestLog`: `body`, `level`, `attributes`, `resource`, `trace_id`, `span_id`, and `attribute(key)` |
+| `Test.logs()` | the log records that arrived, as `posthog.TestLog`: `body`, `level`, `attributes`, `resource`, `timestamp`, `trace_id`, `span_id`, `trace_flags`, and `attribute(key)` |
 | `Test.flag_requests()` | how often flags were evaluated |
-| `Test.lost()`, `Test.warnings()` | what would be on stderr |
+| `Test.lost()`, `Test.lost_logs()`, `Test.warnings()` | what would be on stderr: lost events, lost log records (`count` and `reason`), and the rest |
 
 - **An event arrives when it is sent**, not when it is captured: read `Test.events()` after `flush`, `shutdown` or the end of `run`.
 - The SDK's own events arrive too: `$feature_flag_called` for each flag read, `$exception` for a captured error.

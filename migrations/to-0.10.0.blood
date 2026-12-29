@@ -1,0 +1,4 @@
+Migration { rules: [
+    .Note { symbol: "posthog.StackTrace.None", message: "a program that provides the services one by one also provides posthog.OsInfo.Files, or posthog.OsInfo.None, since 0.10.0", origin: .Git }
+    .Note { symbol: "posthog.LossReason", message: "has the case .RateLimited since 0.10.0: a match without `_` needs an arm for it", origin: .Git }
+] }

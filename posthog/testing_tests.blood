@@ -129,6 +129,7 @@ test "capture says what became of an event" {
 
 priv layer DropsAll: BeforeSend {
     fn before_send(move _event: Event) -> Option<Event> { .None }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 test "run flushes in the background and shuts down, also when its block fails" {
@@ -390,5 +391,23 @@ test "a flush leaves out the events of a batch that were settled before it began
         let report = flush_behind_a_send(c, 1)
         assert report.sent == 1 && report.lost == 0 && report.is_complete()
         let _ = c.shutdown()
+    }
+}
+
+test "Test keeps the lost log records, with the time and trace flags of those that arrived" {
+    provide { Test } {
+        let span = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "checkout", rate_limit: 2, max_batch_size: 1 })
+        let _ = c.capture_log(LogRecord.new("a").with_trace(span))
+        let _ = c.flush()
+        Test.respond_with(401)
+        let _ = c.capture_log(LogRecord.new("b"))
+        assert c.capture_log(LogRecord.new("c")) == .RateLimited && c.capture_log(LogRecord.new("d")) == .RateLimited
+        let c_lost = c.log_counts().lost + c.log_counts().queued
+        let _ = c.shutdown()
+        assert Test.lost_logs() == [LogLoss { count: 2, reason: .RateLimited }, LogLoss { count: 1, reason: .Http { status: 401 } }]
+        assert c_lost == 3
+        let logs = Test.logs()
+        assert logs.len() == 1 && logs[0].trace_flags == .Some(1) && logs[0].timestamp.ns > 0
     }
 }

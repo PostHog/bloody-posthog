@@ -18,7 +18,7 @@ priv layer OwnLog: std.Log, Logged {
 priv const STEPS: str = "properties/$$exception_steps"
 
 priv fn log_checkout(client: Client) needs { std.Log, Services } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         std.Log.trace("ignored")
         std.Log.debug("cart loaded")
         std.Log.info("checkout started", [.Uint("items", 3), .Str("plan", "pro")])
@@ -57,7 +57,7 @@ test "an error record is captured with the records before it, and all reach the 
 }
 
 priv fn log_info(client: Client, message: str, fields: [std.log.Field] = []) needs { std.Log, Services } {
-    provide { Log(client) } { std.Log.info(message, fields) }
+    provide { LogExceptions(client) } { std.Log.info(message, fields) }
 }
 
 test "every exception of the client carries the steps, and other events do not" {
@@ -81,7 +81,7 @@ test "every exception of the client carries the steps, and other events do not" 
 }
 
 priv fn log_reserved(client: Client) needs { std.Log, Services } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         let fields: [std.log.Field; 5] = [.Str("$$message", "x"), .Uint("$$timestamp", 1), .Str("$$exception_level", "x"), .Str("$$lib", "x"), .Str("ok", "yes")]
         std.Log.info("kept", fields)
         std.Log.error("Timeout", fields)
@@ -125,6 +125,7 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
         if event.property("$$exception_steps").is_none() { return .Some(event) }
         .Some(event.without("$$exception_steps").without("order"))
     }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 test "BeforeSend sees the steps and fields, and can remove them" {
@@ -152,7 +153,7 @@ priv layer LoudHttp: http.Client needs { http.Client, std.Log } {
 
 /// Logs an error of the program, then makes the SDK send and report in every way.
 priv fn use_loudly(client: Client) needs { std.Log, Services } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         provide { LoudReporter, LoudHttp } {
             std.Log.error("first")
             let _ = client.flush()
@@ -186,7 +187,7 @@ test "what the SDK's own parts log is passed on and not captured" {
 
 /// Logs one error with a background flush running, and leaves it time to feed itself.
 priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         provide { LoudReporter, LoudHttp } {
             client.with_background_flush() {
                 std.Log.error("first")
@@ -219,7 +220,7 @@ priv layer SlowHttp(sending: std.sync.Channel<bool>, logged: std.sync.Channel<bo
 }
 
 priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged: std.sync.Channel<bool>) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         provide { SlowHttp(sending, logged) } {
             scope {
                 let sender = fork { let _ = client.flush() }
@@ -250,7 +251,7 @@ test "an error that another task logs during a send is captured" {
 }
 
 priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Log(client) } {
+    provide { LogExceptions(client) } {
         std.tasks.par_for([i for i in 0..200u64], { i =>
             if i % 10 == 0 { std.Log.error("failed $i") } else { std.Log.info("step $i") }
         })
@@ -285,7 +286,7 @@ priv layer LogsTime: std.sys.Clock needs { std.sys.Clock, std.Log } {
 }
 
 priv fn capture_with_logging_clock(client: Client) -> Captured needs { std.Log, Services } {
-    provide { Log(client) } { provide { LogsTime } { client.capture(named("A")) } }
+    provide { LogExceptions(client) } { provide { LogsTime } { client.capture(named("A")) } }
 }
 
 @timeout(ms: 10_000)

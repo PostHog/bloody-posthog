@@ -53,6 +53,10 @@ pub struct TestLog {
     pub trace_id: str,
     /// Empty for a record without a span.
     pub span_id: str,
+    /// The W3C trace flags, for a record that has them.
+    pub trace_flags: Option<u32>,
+    /// When the record was captured.
+    pub timestamp: std.time.Timestamp,
 }
 
 /// An attribute's value: `log.attribute("order") == .Some(.Str { value: "o-7" })`.
@@ -69,6 +73,7 @@ pub shareable service TestControl {
     fn received_logs() -> Vec<TestLog> { [] }
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
+    fn reported_lost_logs() -> Vec<LogLoss> { [] }
     fn reported_warnings() -> Vec<str>;
 }
 
@@ -111,6 +116,10 @@ pub fn Test.flag_requests() -> u64 needs { TestControl } { TestControl.flag_requ
 /// The events the SDK reported as lost, each with its reason.
 pub fn Test.lost() -> Vec<LostEvent> needs { TestControl } { TestControl.reported_lost() }
 
+/// The log records the SDK reported as lost, as one count for each reason, in the order the
+/// reasons first came up: also those that a full queue or the rate limit dropped.
+pub fn Test.lost_logs() -> Vec<LogLoss> needs { TestControl } { TestControl.reported_lost_logs() }
+
 /// The warnings the SDK reported, which `Live` writes to stderr.
 pub fn Test.warnings() -> Vec<str> needs { TestControl } { TestControl.reported_warnings() }
 
@@ -128,6 +137,7 @@ priv struct TestServer {
     logs: Vec<TestLog> = [],
     flag_requests: u64 = 0,
     lost: Vec<LostEvent> = [],
+    lost_logs: Vec<LogLoss> = [],
     warnings: Vec<str> = [],
 }
 
@@ -170,6 +180,17 @@ pub layer TestControl.Memory: http.Client, Reporter, TestControl {
     fn lost(loss: Loss) {
         std.sync.Shared.with_mutex(server, { mut s => for e in loss.events { s.lost.push(e.clone()) } })
     }
+    fn lost_logs(loss: LogLoss) {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            for i in 0..s.lost_logs.len() {
+                if s.lost_logs[i].reason == loss.reason {
+                    s.lost_logs[i].count += loss.count
+                    return
+                }
+            }
+            s.lost_logs.push(loss.clone())
+        })
+    }
     fn warn(message: str) { std.sync.Shared.with_mutex(server, { mut s => s.warnings.push(message.clone()) }) }
 
     fn put_flag(key: str, move value: std.json.Value) {
@@ -189,6 +210,7 @@ pub layer TestControl.Memory: http.Client, Reporter, TestControl {
     fn received_logs() -> Vec<TestLog> { std.sync.Shared.with_mutex(server, { mut s => s.logs.clone() }) }
     fn flag_request_count() -> u64 { std.sync.Shared.with_mutex(server, { mut s => s.flag_requests }) }
     fn reported_lost() -> Vec<LostEvent> { std.sync.Shared.with_mutex(server, { mut s => s.lost.clone() }) }
+    fn reported_lost_logs() -> Vec<LogLoss> { std.sync.Shared.with_mutex(server, { mut s => s.lost_logs.clone() }) }
     fn reported_warnings() -> Vec<str> { std.sync.Shared.with_mutex(server, { mut s => s.warnings.clone() }) }
 }
 
@@ -267,6 +289,8 @@ priv fn keep_logs(mut s: TestServer, root: std.json.DocNode) -> bool {
             resource: resource.clone(),
             trace_id: text_or(r, "traceId", ""),
             span_id: text_or(r, "spanId", ""),
+            trace_flags: if r.get("flags") is .Some(flags) { .Some((flags.as_u64() ?? 0).to_u32()) } else { .None },
+            timestamp: std.time.Timestamp { ns: std.num.parse_i64(text_or(r, "timeUnixNano", "0")) ?? 0 },
         })
     }
     true

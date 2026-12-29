@@ -705,11 +705,20 @@ test "tasks can capture through one client" {
     }
 }
 
-priv layer Rewrite: BeforeSend { fn before_send(move event: Event) -> Option<Event> { rewrite(move event) } }
+priv layer Rewrite: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { rewrite(move event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+}
 
-priv layer DropPersonOption: BeforeSend { fn before_send(move event: Event) -> Option<Event> { drop_person_option(move event) } }
+priv layer DropPersonOption: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { drop_person_option(move event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+}
 
-priv layer BreakEvent: BeforeSend { fn before_send(move event: Event) -> Option<Event> { break_event(move event) } }
+priv layer BreakEvent: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { break_event(move event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+}
 
 test "defaults fill only what the event leaves unset" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {

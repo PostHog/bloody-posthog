@@ -13,9 +13,9 @@ priv struct Steps {
 /// exception, and `info` and `warn` records become steps of the client's next exceptions.
 ///
 ///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
-///         provide { posthog.Log(client) } { serve() }
+///         provide { posthog.LogExceptions(client) } { serve() }
 ///     }
-pub layer Log(client: Client): std.Log needs { std.Log, Services } {
+pub layer LogExceptions(client: Client): std.Log needs { std.Log, Services } {
     fn enabled(level: std.log.Level, target: str) -> bool {
         (client.enabled && level >= .Info) || std.Log.enabled(level, target)
     }
