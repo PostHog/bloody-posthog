@@ -71,12 +71,13 @@ for (const [when, early] of [["", undefined], [" after early output", "starting 
 }
 
 if (process.argv.includes("--oom")) {
+  const [supervised, wrapper] = process.argv.slice(2, 4).map((path) => resolvePath(path));
   // By default systemd stops the rest of the service, the supervisor, right after the kill. The
   // refusal makes the report take long enough for that.
   const service = (...command) => ["sudo", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
-    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=stop", "-E", "MARK=kept", "-E", "POSTHOG_PROJECT_TOKEN=phc_test",
-    "-E", `POSTHOG_HOST=http://127.0.0.1:${server.address().port}`, ...command.map((path) => resolvePath(path))];
-  for (const [name, command] of [["oom", [process.argv[2]]], ["wrapped oom", [process.argv[3], process.argv[2]]]]) {
+    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=stop", "-p", "RuntimeMaxSec=60", "-E", "MARK=kept", "-E", "POSTHOG_PROJECT_TOKEN=phc_test",
+    "-E", `POSTHOG_HOST=http://127.0.0.1:${server.address().port}`, ...command];
+  for (const [name, command] of [["oom", [supervised]], ["wrapped oom", [wrapper, supervised]]]) {
     refusals = 1;
     const seen = await run("oom", service(...command));
     const [exception] = seen.exceptions;
@@ -84,11 +85,11 @@ if (process.argv.includes("--oom")) {
       && !seen.stderr.includes("http_not_allowed") && exception.mechanism.type === "signal" && !exception.mechanism.handled, seen);
   }
   // A program without a supervisor of its own. The wrapper refuses the mock server's plain HTTP.
-  const plain = await run("/dev/zero", service(process.argv[3], "/usr/bin/tail"));
+  const plain = await run("const hog = []; for (;;) hog.push(Buffer.alloc(1 << 20, 1));", service(wrapper, process.execPath, "-e"));
   check("posthog-supervise reports a program that ran out of memory", plain.stderr.includes("1 event(s) lost") && plain.stderr.includes("http_not_allowed"), plain);
-  const calm = await run("/dev/null", service(process.argv[3], "/usr/bin/tail"));
+  const calm = await run("ignored", service(wrapper, "/usr/bin/true"));
   check("posthog-supervise reports nothing for one that did not", calm.status === 0 && calm.stderr === "", calm);
-  const killed = await run("kill", service(process.argv[2]));
+  const killed = await run("kill", service(supervised));
   check("kill in a service with a limit: nothing is reported", killed.status === 137 && killed.exceptions.length === 0, killed);
 }
 
