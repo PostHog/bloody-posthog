@@ -68,32 +68,40 @@ priv fn log_printed(c: Client, stream: Stream, level: Option<LogLevel>, bytes: [
     if !c.enabled || bytes.is_empty() { return }
     // Printed by the HTTP client or `Reporter`: see `call_out`.
     if c.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
+    let whole = lines_end(bytes)
+    // This call takes the start of its first line along, so that no other task prints into it.
+    let (line, last) = c.printed.with { mut p =>
+        match stream {
+            .Stdout => { p.stdout_level = as_level; swap_pending(mut p.stdout, bytes, whole) },
+            .Stderr => { p.stderr_level = as_level; swap_pending(mut p.stderr, bytes, whole) },
+        }
+    }
     let is_queued = false
     let from: u64 = 0
     // In pieces, so that a large text is not in memory again as all of its lines.
-    while from < bytes.len() {
-        let to = piece_end(bytes, from)
-        let lines = c.printed.with { mut p =>
-            match stream {
-                .Stdout => { p.stdout_level = as_level; take_lines(mut p.stdout, bytes[from..to]) },
-                .Stderr => { p.stderr_level = as_level; take_lines(mut p.stderr, bytes[from..to]) },
-            }
-        }
-        for line in lines { if submit_line(c, stream, as_level, line) { is_queued = true } }
+    while from < whole {
+        let to = std.num.min(from + MAX_PRINTED_BYTES, whole)
+        for text in take_lines(mut line, bytes[from..to]) { if submit_line(c, stream, as_level, text) { is_queued = true } }
         from = to
     }
+    for text in last { if submit_line(c, stream, as_level, text) { is_queued = true } }
     // Sending here would wait for the network.
     if is_queued { let _ = wake_background(c, .Logs) }
 }
 
-/// Where the piece that starts at `from` ends: after a line if it has one, so that another task
-/// cannot print into the middle of the next.
-priv fn piece_end(bytes: [u8], from: u64) -> u64 {
-    let limit = std.num.min(from + MAX_PRINTED_BYTES, bytes.len())
-    if limit == bytes.len() { return limit }
-    let end = limit
-    while end > from && bytes[end - 1] != '\n' { end -= 1 }
-    if end == from { limit } else { end }
+/// Where the last complete line of `bytes` ends, or 0.
+priv fn lines_end(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    end
+}
+
+/// Leaves what comes after `whole` in `pending`. Returns what was there, when `whole` has its end,
+/// and the parts of the rest that are too long to wait for.
+priv fn swap_pending(mut pending: std.bytes.Bytes, bytes: [u8], whole: u64) -> (std.bytes.Bytes, Vec<str>) {
+    let line = if whole > 0 { std.mem.replace(mut pending, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+    let last = take_lines(mut pending, bytes[whole..])
+    (move line, move last)
 }
 
 priv fn submit_line(c: Client, stream: Stream, level: LogLevel, line: str) -> bool needs { Services } {
@@ -129,7 +137,8 @@ priv fn take_lines(mut pending: std.bytes.Bytes, bytes: [u8]) -> Vec<str> {
         if pending.len() == MAX_PRINTED_BYTES {
             let cut = whole_characters(pending)
             let rest = pending.view_of()[cut..].to_vec()
-            push_line(mut lines, pending.view_of()[..cut])
+            let text = std.text.from_utf8_lossy(pending.view_of()[..cut])
+            if !blank(text) { lines.push(move text) }
             pending.clear()
             pending.push_bytes(rest)
         }
@@ -148,7 +157,8 @@ priv fn printed_text(bytes: [u8]) -> str {
     std.text.from_utf8_lossy(bytes[..end])
 }
 
-/// How many of the bytes come before a character that the end cuts in two.
+/// How many of the bytes come before a character that the end cuts in two, or before a carriage
+/// return, which may be half of a line end.
 priv fn whole_characters(bytes: [u8]) -> u64 {
     let start = bytes.len()
     // A character has at most three bytes after its first.
@@ -157,7 +167,7 @@ priv fn whole_characters(bytes: [u8]) -> u64 {
         start -= 1
         let b = bytes[start]
         if b >= 0x80 && b < 0xc0 { continue }
-        let size: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let size: u64 = if b == '\r' { 2 } else if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
         return if start + size > bytes.len() { start } else { bytes.len() }
     }
     bytes.len()

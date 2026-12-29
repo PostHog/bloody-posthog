@@ -86,6 +86,35 @@ test "a large text printed at once keeps all of its lines, in order" {
     }
 }
 
+priv fn print_together(client: Client) needs { Services, std.sys.Stdio, std.tasks.Tasks } {
+    provide { LogsStdio(client, .{}) } {
+        scope {
+            let long = fork {
+                let text = std.text.from_utf8_lossy(Vec.filled<u8>(MAX_PRINTED_BYTES - 1, 'a'))
+                for _ in 0..40u64 { std.sys.Stdio.eprintln("${text}é!") }
+            }
+            let short = fork { for _ in 0..4_000u64 { std.sys.Stdio.eprintln("hello") } }
+            std.tasks.Task.join_ok(move long)
+            std.tasks.Task.join_ok(move short)
+        }
+    }
+}
+
+test "a line that is cut has nothing in it of what another task prints" {
+    provide { Fakes, std.sys.Stdio.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { shutdown_timeout_ms: 60_000, ..config() })
+        print_together(c)
+        assert c.shutdown().logs.sent == 4_080
+        let whole: u64 = 0
+        for i in 0..http.ClientStubCtrl.request_count() {
+            let text = sent(i)
+            assert !text.contains("\u{fffd}")
+            whole += text.split("\"é!\"").len() - 1
+        }
+        assert whole == 40
+    }
+}
+
 /// Reports to the stream that `LogsStdio` listens to.
 priv fn print_with_reporter(client: Client) needs { Services, std.sys.Stdio } {
     provide { LogsStdio(client, .{}) } {
@@ -115,6 +144,16 @@ test "a line that never ends is cut between characters" {
     let first = take_lines(mut pending, long)
     assert first.len() == 1 && first[0].len() == MAX_PRINTED_BYTES - 1
     assert take_lines(mut pending, "\n") == ["é!"]
+}
+
+test "a carriage return where a long line is cut belongs to the line end or to the text" {
+    let text = std.text.from_utf8_lossy(Vec.filled<u8>(MAX_PRINTED_BYTES - 1, 'a'))
+    for (rest, want) in [("\r\n", ""), ("\rb\n", "\rb")] {
+        let pending = std.bytes.Bytes.new()
+        let lines = take_lines(mut pending, "$text$rest")
+        assert lines[0] == text
+        assert std.text.join(lines.slice(1, lines.len()), "|") == want
+    }
 }
 
 test "however the output is cut into writes, the lines are the same" {
