@@ -27,7 +27,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 
 ## What works where
 
-| | macOS | Linux (glibc) | Windows | WebAssembly (browser, Node 24+, Bun, Deno, Workers) |
+| | macOS | Linux (glibc or musl) | Windows | WebAssembly (browser, Node 24+, Bun, Deno, Workers) |
 |---|---|---|---|---|
 | Events | yes | yes | yes | yes |
 | Feature flags | yes | yes | yes | yes |

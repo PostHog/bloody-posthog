@@ -83,6 +83,12 @@ for (const [how, status, expected] of cases) {
     ? seen.exceptions.length === 1 && exception.type === expected[0] && exception.mechanism.type === expected[1] && !exception.mechanism.handled
     : seen.exceptions.length === 0, seen);
 }
+// Their frames are addresses, which PostHog resolves with the uploaded symbols. Windows has none.
+for (const [how, count] of [["caught", 1], ["caught-worker", 2]]) {
+  const seen = await run(how);
+  check(`${how}: every exception is reported${windows ? "" : " with a stack"}`, seen.status === 0 && seen.exceptions.length === count &&
+    seen.exceptions.every((e) => e.mechanism.handled && (windows ? !e.stacktrace : e.stacktrace?.frames.length > 1)), seen);
+}
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
 check("trap after early output: the stack is still reported", early.exceptions[0]?.stacktrace?.frames.length > 1 && !early.stderr.includes("posthog-supervised"), early);
 const quiet = await run("trap", [process.argv[2]], { [windows ? "Blood_Backtrace" : "BLOOD_BACKTRACE"]: "0" });
