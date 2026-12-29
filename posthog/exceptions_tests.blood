@@ -225,6 +225,79 @@ test "a crash is read from the signal and the report" {
     assert read_crash_report(text, .Unknown).is_none()
 }
 
+test "only a kill for memory makes SIGKILL a crash" {
+    let r = read_crash_report("", .Signal { number: 9 }, true) ?? CrashReport { kind: "", value: "", mechanism: "", source: "" }
+    assert r.kind == "OutOfMemory" && r.mechanism == "signal" && r.source == "linux.oom_kill" && r.frames.is_empty()
+    assert read_crash_report("", .Signal { number: 15 }, true).is_none()
+    assert read_crash_report("", .Code { code: 137 }, true).is_none()
+}
+
+priv fn put_oom_kills(group: str, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/sys/fs/cgroup$group")?
+    std.sys.write_text("/sys/fs/cgroup$group/memory.events", "low 0\nmax 9\noom 8\noom_kill $count\noom_group_kill 7\n")?
+}
+
+test "a kill for memory is one that Linux counted in the last seconds" {
+    for (groups, group) in [("0::/\n", ""), ("1:cpu:/x\n0::/system.slice/a.service\n", "/system.slice/a.service")] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.write_text("/proc/self/cgroup", groups)?
+            put_oom_kills(group, 3)?
+            let kills = count_oom_kills()
+            assert !oom_kills_rose(kills)
+            put_oom_kills(group, 4)?
+            assert oom_kills_rose(kills)
+            // A read between the count and the end of the copy does not hide the kill.
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+            refresh_oom_kills(mut kills)
+            assert oom_kills_rose(kills)
+            // Another process, long before.
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+            assert !oom_kills_rose(kills)
+        }
+    }
+}
+
+test "a kill while the count could not be read is not taken for a recent one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/\n")?
+        put_oom_kills("", 3)?
+        let kills = count_oom_kills()
+        std.sys.write_text("/sys/fs/cgroup/memory.events", "")?
+        for _ in 0..2 {
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+        }
+        put_oom_kills("", 4)?
+        assert !oom_kills_rose(kills)
+        // Works again once two reads succeeded.
+        for _ in 0..2 {
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+        }
+        assert !oom_kills_rose(kills)
+        put_oom_kills("", 5)?
+        assert oom_kills_rose(kills)
+    }
+}
+
+test "without a count no kill is for memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert !oom_kills_rose(count_oom_kills())
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "4:memory:/docker/x\n")?
+        assert !oom_kills_rose(count_oom_kills())
+        std.sys.write_text("/proc/self/cgroup", "0::/\n")?
+        assert !oom_kills_rose(count_oom_kills())
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
+        std.sys.write_text("/sys/fs/cgroup/memory.events", "oom_kill many\n")?
+        assert !oom_kills_rose(count_oom_kills())
+    }
+}
+
 test "a crash on Windows is read from the exception code" {
     let text = "blood crash: exception 0xc0000005 pc=0x7ff6a1b25200\nbacktrace:\n  #0 a_a.f + 0x1c (0x10)\n  #1 a.exe+0x520c (0x20)\n  #2 dispatch_exception + 0x54d (0x30)\n"
     let r = read_crash_report(text, .Code { code: 101 }) ?? CrashReport { kind: "", value: "", mechanism: "", source: "" }

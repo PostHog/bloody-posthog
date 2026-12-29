@@ -164,7 +164,7 @@ posthog/stack_trace.blood:
 posthog/supervisor.blood:
   pub shareable service Environment  // Changes this process's environment variables, which takes a call into the operating system.
   pub bundle SupervisorServices  // What `supervise` needs besides `Services`.
-  pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, or a failure that `main` did not catch.
+  pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, a failure that `main` did not catch, or on Linux a kill because memory ran out.
   pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
 posthog/testing.blood:
   pub bundle Test  // What a test provides instead of `Live`.

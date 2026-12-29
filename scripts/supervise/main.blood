@@ -38,6 +38,15 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
             std.sys.Clock.sleep(std.time.seconds(30))
             0
         },
+        "kill" => {
+            start(["/bin/sh", "-c", "kill -KILL $$PPID; sleep 5"])
+            0
+        },
+        "oom" => {
+            let hog: Vec<Vec<u8>> = []
+            for i in 0..1024 { hog.push(Vec.filled<u8>(1 << 20, (i % 200 + 1).to_u8())) }
+            hog.len().to_u8()
+        },
         "caught" => {
             report([posthog.Event.exception(PayError.Declined)])
             0

@@ -1,0 +1,52 @@
+namespace posthog
+
+/// How often the count is read while the program runs.
+priv const OOM_READ_NS: u64 = 5_000_000_000
+
+/// Linux's count of the processes that it killed in this process's control group because memory
+/// ran out. A copy starts in the same group. The count does not say which process it was, so only
+/// one that rose in the last seconds explains the end of the copy.
+priv struct OomKills {
+    /// Empty where there is no count: on other systems, and without control groups v2.
+    path: str = "",
+    /// The count at the last two reads. The kernel counts before it kills, so the last read may
+    /// already include the copy.
+    before: u64 = 0,
+    last: u64 = 0,
+    read_at: u64 = 0,
+}
+
+priv fn count_oom_kills() -> OomKills needs { std.sys.Fs, std.sys.Clock } {
+    let groups = try_read("/proc/self/cgroup") ?? return OomKills {}
+    for line in groups.lines() {
+        if !line.starts_with("0::/") { continue }
+        let group = if line == "0::/" { "" } else { line[3..line.len()].clone() }
+        let path = "/sys/fs/cgroup$group/memory.events"
+        let count = read_oom_kills(path) ?? return OomKills {}
+        return OomKills { path, before: count, last: count, read_at: std.sys.Clock.now() }
+    }
+    OomKills {}
+}
+
+priv fn refresh_oom_kills(mut k: OomKills) needs { std.sys.Fs, std.sys.Clock } {
+    if k.path.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if now - k.read_at < OOM_READ_NS { return }
+    k.read_at = now
+    k.before = k.last
+    // Nothing rises above this, so an older count never stands in for one that could not be read.
+    k.last = read_oom_kills(k.path) ?? std.u64.MAX
+}
+
+priv fn oom_kills_rose(k: OomKills) -> bool needs { std.sys.Fs } {
+    !k.path.is_empty() && (read_oom_kills(k.path) ?? 0) > k.before
+}
+
+priv fn read_oom_kills(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = try_read(path) ?? return .None
+    for line in text.lines() {
+        let (key, count) = split_once(line, " ")
+        if key == "oom_kill" { return .Some(std.num.parse_u64(count) ?? return .None) }
+    }
+    .None
+}

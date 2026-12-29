@@ -20,7 +20,9 @@ priv struct CrashReport {
 ///     blood crash: SIGSEGV (signal 11) addr=0x0
 ///     blood crash: exception 0xc0000005 pc=0x7ff6a1b2c3d4
 ///     blood failure: app.PayError
-priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport> {
+///
+/// A program killed for its memory prints nothing, so `oom_killed` says that the system did that.
+priv fn read_crash_report(stderr: str, exit: std.sys.Exit, oom_killed: bool = false) -> Option<CrashReport> {
     match exit {
         .Code { code: 101 } => {
             // Windows programs end with the same status after a crash.
@@ -45,6 +47,9 @@ priv fn read_crash_report(stderr: str, exit: std.sys.Exit) -> Option<CrashReport
             read_crash(stderr, code - 128)
         },
         .Code { .. } | .Unknown => .None,
+        .Signal { number: 9 } if oom_killed => .Some(CrashReport {
+            kind: "OutOfMemory", value: "killed by the system because memory ran out (SIGKILL)", mechanism: "signal", source: "linux.oom_kill",
+        }),
         .Signal { number } => read_crash(stderr, number),
     }
 }
@@ -90,7 +95,8 @@ priv fn exception_name(code: str) -> str {
     }
 }
 
-/// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside.
+/// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside:
+/// see `OomKills` for the `SIGKILL` that does mean one.
 priv fn crash_signal(number: u8) -> Option<str> {
     // Linux has SIGUSR1 and SIGUSR2 where macOS has SIGBUS and SIGSYS.
     if number == (if std.os.target() is .Linux { 7 } else { 10 }) { return .Some("SIGBUS") }
