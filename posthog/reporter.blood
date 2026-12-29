@@ -27,6 +27,8 @@ pub enum LossReason {
     UnserializableProperty,
     /// The queue holds `Config.max_queue_size` events.
     QueueFull,
+    /// More log records than `LogsConfig.rate_limit` allows.
+    RateLimited,
     /// PostHog answered with this status.
     Http { status: u16 },
     ConnectionFailed,
@@ -67,6 +69,7 @@ pub fn LossReason.code(r: LossReason) -> str {
         .MissingGroup => "missing_group",
         .UnserializableProperty => "unserializable_property",
         .QueueFull => "queue_full",
+        .RateLimited => "rate_limited",
         .Http { status } => "http_$status",
         .ConnectionFailed => "connection_failed",
         .DnsFailed => "dns_failed",
@@ -96,6 +99,7 @@ pub fn LossReason.hint(r: LossReason) -> Option<str> {
         .MissingGroup => .Some("pass a group type and a group key, which must not be blank"),
         .UnserializableProperty => .Some("a property is not valid JSON, or is nested deeper than 120 levels"),
         .QueueFull => .Some("PostHog cannot be reached, or events come faster than they are sent: look for an earlier loss"),
+        .RateLimited => .Some("raise `logs.rate_limit`, or log less"),
         .Http { status } => http_hint(status),
         .ConnectionFailed | .DnsFailed | .TlsFailed => .Some("check `host` and the network"),
         .InvalidHost => .Some("`host` must be a URL, such as https://eu.i.posthog.com"),
@@ -137,6 +141,22 @@ pub struct Loss {
     pub events: Vec<LostEvent>,
 }
 
+/// Log records that were lost together, without their content.
+@derive(Eq, Show)
+pub struct LogLoss {
+    pub count: u64,
+    pub reason: LossReason,
+}
+
+/// One line that says how many records were lost and why, and what to change when the reason has
+/// one fix.
+pub fn LogLoss.summary(loss: LogLoss) -> str {
+    let line = "${loss.count} log record(s) lost (${loss.reason.code()}) for $LOGS_PATH"
+    let hint: Option<str> = if loss.reason == (.Http { status: 413 }) { .Some("the record is too large") } else { loss.reason.hint() }
+    if hint is .Some(text) { line.push(": $text") }
+    line
+}
+
 /// Where the SDK reports what it could not deliver. The default writes one line per loss to
 /// stderr, without event content. Provide your own layer to handle losses in code.
 ///
@@ -144,6 +164,12 @@ pub struct Loss {
 pub shareable service Reporter default Reporter.Stderr {
     /// Events that will not be delivered, also each one that a full queue refuses.
     fn lost(loss: Loss);
+    /// Log records that will not be delivered, also each one that a full queue or the rate limit
+    /// drops. A layer without this operation gets `warn` with the summary. `warn` also says once
+    /// that the queue is full or the limit reached, so those two get no summary.
+    fn lost_logs(loss: LogLoss) {
+        if !(loss.reason is .QueueFull) && !(loss.reason is .RateLimited) { Reporter.warn(loss.summary()) }
+    }
     /// Everything else that went wrong: a failed flags request, a token that disables the
     /// client, and once for as long as it lasts, a full queue.
     fn warn(message: str);

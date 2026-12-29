@@ -4,11 +4,14 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
-- Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
+- Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`, with the trace of the `std.Log` span around it. The `posthog.LogsFor` layer links those records to a person and a session. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
 - Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
 - Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
+- Added: `Reporter` has a `lost_logs` operation, which gets the number of lost log records and the reason. A layer can leave it out, and `warn` then gets a line.
 - Added: `Test.logs` returns the log records that arrived.
 - Added: `flags.is_enabled("payments", default_value: true)` answers `true` for a flag without a value, such as during an outage. A flag that PostHog evaluated keeps its own answer.
+- Changed: `posthog.Services` has a new service, `posthog.OsInfo`, which tells the version of the operating system for logs. `posthog.Live`, `posthog.native.Live`, `posthog.web.Live` and `posthog.Test` provide it. A program that provides the services one by one adds `posthog.OsInfo.Files`, or `posthog.OsInfo.None`.
+- Changed: `LossReason` has a new case, `.RateLimited`. A `match` without `_` needs an arm for it.
 
 ## 0.9.0 - 2026-12-29
 

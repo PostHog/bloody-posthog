@@ -457,7 +457,7 @@ test "evaluating flags sends the events that earlier reads queued" {
 }
 
 test "a background flush sends the events of flag reads" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 2, flush_interval_ms: 60_000, ..config() })
         let left = c.with_background_flush() {
             let flags = c.evaluate_flags(user())

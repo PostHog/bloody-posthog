@@ -4,7 +4,7 @@ priv const MAX_FRAMES: u64 = 128
 
 /// What a native `main` provides instead of `posthog.Live`: the same, with stack traces for
 /// errors and what `posthog.supervise` needs to report crashes.
-pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, StackTrace, Environment, Dyld, Glibc, Posix }
+pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix }
 
 /// The macOS calls behind `StackTrace`.
 @target(os: "macos")

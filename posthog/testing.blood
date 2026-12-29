@@ -17,7 +17,7 @@ namespace posthog
 /// `BeforeSend`, and only once they are flushed. It does not check the project token, apply
 /// PostHog's own limits, or decide a flag from its rules: a flag has the value the test gave it.
 pub bundle Test = {
-    TestControl.Memory, BeforeSend.None, StackTrace.None,
+    TestControl.Memory, BeforeSend.None, StackTrace.None, OsInfo.None,
     std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
 }
 

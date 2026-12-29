@@ -199,7 +199,7 @@ priv layer RedactLogs: BeforeSend {
 }
 
 test "BeforeSend changes and drops records, which then do not count for the rate limit" {
-    provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..config() })
         c.capture_log(LogRecord.new(" "))
         c.capture_log(LogRecord.new("dropped").with_level(.Debug))
@@ -221,7 +221,7 @@ priv layer Anonymous: BeforeSend {
 }
 
 test "BeforeSend can replace the person and remove the session" {
-    provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, Anonymous, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, Anonymous, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(config())
         c.logger(distinct_id: "secret-user", session_id: "secret-session").info("a")
         c.capture_log(LogRecord.new("b").with("posthogDistinctId", "secret-own").with("sessionId", "secret-own"))
@@ -421,7 +421,7 @@ test "shutdown reports the records it could not send" {
         let report = c.shutdown()
         assert report.logs == LogsReport { sent: 0, lost: 2, queued: 0 } && !report.is_complete()
         assert report.stopped == .Some(.ShutdownOutage) && report.lost == 0
-        assert Recorded.warnings() == ["2 log record(s) not sent (shutdown_outage) for /i/v1/logs"]
+        assert Recorded.warnings() == ["2 log record(s) lost (shutdown_outage) for /i/v1/logs"]
         assert Recorded.losses().is_empty()
     }
 }
@@ -484,7 +484,7 @@ priv fn log_loudly(client: Client) needs { std.Log, Services, std.tasks.Tasks } 
 
 test "what the SDK's own parts log is not sent" {
     let refusals = [reply(400, "") for _ in 0..100u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { logs: LogsConfig { flush_at: 1, flush_interval_ms: 20 }, ..config() })
         log_loudly(c)
         assert http.ClientStubCtrl.request_count() == 1
@@ -504,7 +504,7 @@ priv layer EventsStuck(logged: std.sync.Channel<bool>): http.Client needs { http
 
 @timeout(ms: 4_000)
 test "a stuck request for events does not hold up logs" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
         let logged = std.sync.Channel.new<bool>(1)
         provide { Script([]), EventsStuck(logged) } {
             let logs = LogsConfig { flush_interval_ms: 20 }
@@ -523,7 +523,7 @@ test "a stuck request for events does not hold up logs" {
 
 test "every record of many tasks is sent once, although requests fail" {
     let replies = [reply(if i % 2 == 0 { 503 } else { 200 }, "{}") for i in 0..40u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..config() })
         c.with_background_flush() {
             std.tasks.par_for([i for i in 0..500u64], { i => c.capture_log(LogRecord.new("$i")) })
@@ -583,7 +583,7 @@ priv fn flush_both(client: Client, arrived: std.sync.Atomic<u64>) needs { Servic
 
 @timeout(ms: 5_000)
 test "requests for events and logs that both flush do not wait for each other" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
         let _ = c.capture(named("A"))
         c.capture_log(LogRecord.new("a"))
@@ -612,7 +612,7 @@ test "a task that read the clock late does not start the rate window again" {
 }
 
 test "a wait that succeeds takes its time from the shared timeout" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(config())
         let stopped = std.sync.Semaphore.new(0)
         let left: u64 = 2_000
@@ -662,5 +662,255 @@ test "a flush inside a request for events does not start one for logs" {
         assert inside.load(.Acquire) == 0
         assert names(0) == "A" && bodies(1) == "a"
         assert c.shutdown().is_complete()
+    }
+}
+
+/// Requests for events take ten seconds and fail. Those for logs work.
+priv layer SlowEvents: http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let logs = req.url.contains(LOGS_PATH)
+        if !logs { std.sys.Clock.sleep(std.time.millis(std.num.min(req.timeout.total_ms, 10_000).to_i64())) }
+        http.ClientStubCtrl.set_default_reply(.Some(if logs { ok("{}") } else { reply(503, "") }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "events that use up their time at shutdown leave some for logs" {
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        provide { SlowEvents } {
+            let c = Client.new(config())
+            let _ = c.capture(named("A"))
+            c.capture_log(LogRecord.new("a"))
+            let report = c.shutdown()
+            assert report.logs == LogsReport { sent: 1 } && report.lost == 1
+            assert std.sys.Clock.wall().ns <= 30_000_000_000
+        }
+    }
+}
+
+priv fn log_in_spans(client: Client) needs { std.Log, Services } {
+    provide { Logs(client) } {
+        std.Log.info("before")
+        std.Log.with_span("checkout") {
+            std.Log.info("outer")
+            std.Log.with_span("pay") { std.Log.info("inner") }
+            std.Log.info("outer again")
+        }
+        std.Log.info("after")
+    }
+}
+
+test "records inside a span have its trace, also when the log below keeps no spans" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        log_in_spans(c)
+        let _ = c.shutdown()
+        assert bodies(0) == "before,outer,inner,outer again,after"
+        let traces = [at(0, "$RECORDS/$i/traceId") for i in 0..5u64]
+        let spans = [at(0, "$RECORDS/$i/spanId") for i in 0..5u64]
+        assert traces[0] == "absent" && traces[4] == "absent" && spans[4] == "absent"
+        assert traces[1].len() == 34 && spans[1].len() == 18
+        assert traces[2] == traces[1] && traces[3] == traces[1]
+        assert spans[2] != spans[1] && spans[3] == spans[1]
+    }
+}
+
+priv fn warn_in_info_span(client: Client) needs { std.Log, Services } {
+    provide { Logs(client) } { std.Log.with_span("checkout") { std.Log.info("not sent"); std.Log.warn("sent") } }
+}
+
+test "a span is there for records of a higher level" {
+    provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { min_level: .Warn }, ..config() })
+        warn_in_info_span(c)
+        let _ = c.shutdown()
+        assert bodies(0) == "sent" && at(0, "$RECORDS/0/traceId").len() == 34
+    }
+}
+
+/// A log that keeps spans, and writes down which it got and ended.
+priv layer SpanLog: std.Log, Logged {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    fn begin_span(_level: std.log.Level, _target: str, parent: Option<std.log.SpanContext>, name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let outer = if parent is .Some(p) { p.span_id.to_hex() } else { "none" }
+        let trace_id = std.log.TraceId.from_u64s(7, 7)?
+        let span_id = std.log.SpanId.from_u64(name.len())?
+        std.sync.Shared.with_mutex(kept, { mut lines => lines.push("begin $name in $outer") })
+        .Some(std.log.SpanOpen.new(std.log.SpanContext { trace_id, span_id, flags: 1 }, .None, 0))
+    }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let (ctx, _, _) = std.log.SpanOpen.into_parts(move open)
+        std.sync.Shared.with_mutex(kept, { mut lines => lines.push("end ${ctx.span_id.to_hex()}") })
+    }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut lines => lines.clone() }) }
+}
+
+test "the spans of the log below are used, and it ends them" {
+    provide { Fakes, SpanLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        log_in_spans(c)
+        let _ = c.shutdown()
+        assert Logged.lines() == ["begin checkout in none", "begin pay in 0000000000000008", "end 0000000000000003", "end 0000000000000008"]
+        assert at(0, "$RECORDS/1/traceId") == "\"00000000000000070000000000000007\"" && at(0, "$RECORDS/1/spanId") == "\"0000000000000008\""
+        assert at(0, "$RECORDS/2/spanId") == "\"0000000000000003\""
+        let off = Client.new(Config { disabled: true, ..config() })
+        log_in_spans(off)
+        let _ = off.shutdown()
+        assert Logged.lines().len() == 8
+    }
+}
+
+priv fn span_is_active(client: Client) -> bool needs { std.Log, Services } {
+    provide { Logs(client) } {
+        let span = std.Log.span("checkout")
+        let active = span.is_active()
+        span.end()
+        active
+    }
+}
+
+test "a disabled client starts no traces" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let on = Client.new(config())
+        assert span_is_active(on)
+        let _ = on.shutdown()
+        let off = Client.new(Config { disabled: true, ..config() })
+        assert !span_is_active(off)
+        let _ = off.shutdown()
+    }
+}
+
+priv fn span_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Logs(client) } {
+        std.tasks.par_for([i for i in 0..100u64], { i =>
+            std.Log.with_span("task") {
+                std.Log.info("a", [.Uint("n", i)])
+                std.Log.info("b", [.Uint("n", i)])
+            }
+            std.Log.info("outside")
+        })
+    }
+}
+
+test "tasks do not share their spans" {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.Log.Null, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 1_000 }, ..config() })
+        span_in_tasks(c)
+        assert c.shutdown().logs.sent == 300
+        let trace_of: Map<str, str> = Map.new()
+        for i in 0..300u64 {
+            let trace = at(0, "$RECORDS/$i/traceId")
+            if at(0, "$RECORDS/$i/body/stringValue") == "\"outside\"" { assert trace == "absent"; continue }
+            let n = attribute_at(0, "$RECORDS/$i/attributes", "n")
+            if trace_of.lookup(n) is .Some(known) { assert known == trace } else { trace_of.insert(n, trace) }
+        }
+        let distinct = Set.new<str>()
+        for n in trace_of.keys_view() { let _ = distinct.insert(trace_of.get(n)?) }
+        assert trace_of.len() == 100 && distinct.len() == 100
+    }
+}
+
+priv fn log_for_people(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Logs(client) } {
+        provide { LogsFor(LogContext { distinct_id: "user-1", session_id: "s-1" }) } {
+            std.Log.info("a", [.Uint("items", 3)])
+            std.Log.info("b", [.Str("posthogDistinctId", "own")])
+            std.tasks.par_for([0u64], { _ => std.Log.info("c") })
+        }
+        provide { LogsFor(LogContext { distinct_id: " " }) } { std.Log.info("d") }
+        std.Log.info("e")
+    }
+}
+
+test "LogsFor links the records inside it to a person and a session" {
+    provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        log_for_people(c)
+        let _ = c.shutdown()
+        assert bodies(0) == "a,b,c,d,e"
+        let person = [attribute_at(0, "$RECORDS/$i/attributes", "posthogDistinctId") for i in 0..5u64]
+        let session = [attribute_at(0, "$RECORDS/$i/attributes", "sessionId") for i in 0..5u64]
+        assert person == [r#"{"stringValue":"user-1"}"#, r#"{"stringValue":"own"}"#, r#"{"stringValue":"user-1"}"#, "absent", "absent"]
+        assert session == [r#"{"stringValue":"s-1"}"#, r#"{"stringValue":"s-1"}"#, r#"{"stringValue":"s-1"}"#, "absent", "absent"]
+        assert attribute_at(0, "$RECORDS/0/attributes", "items") == r#"{"intValue":"3"}"#
+    }
+}
+
+/// Writes down the losses of log records as code sees them.
+priv layer LogLosses: Reporter, Logged {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn lost(_loss: Loss) {}
+    fn warn(message: str) { std.sync.Shared.with_mutex(kept, { mut lines => lines.push("warn ${message[..14]}") }) }
+    fn lost_logs(loss: LogLoss) { std.sync.Shared.with_mutex(kept, { mut lines => lines.push("${loss.count} ${loss.reason.code()}") }) }
+    fn lines() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut lines => lines.clone() }) }
+}
+
+test "a Reporter gets every lost record with its reason" {
+    provide { LogLosses, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(400, ""), reply(503, "")]) } {
+        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 2, rate_limit: 5 }, ..logs_config() })
+        log_texts(c, 0, 4)
+        let _ = c.flush()
+        log_texts(c, 4, 7)
+        assert c.shutdown().logs.lost == 1
+        assert Logged.lines() == [
+            "warn the log queue ", "1 queue_full", "1 queue_full", "2 http_400",
+            "warn more than 5 lo", "1 rate_limited", "1 rate_limited", "1 shutdown_outage",
+        ]
+    }
+}
+
+test "numbers that are not finite arrive as what they are, or marked" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let resource_attributes = LogAttributes.new().with_float("load", std.f64.INFINITY).with("ratio", std.f64.NAN)
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let nothing: Option<f64> = .None
+        c.capture_log(
+            LogRecord.new("a").with_float("nan", std.f64.NAN).with_float("low", std.f64.NEG_INFINITY).with_float("half", 0.5)
+                .with("plain", std.f64.NAN).with("nothing", nothing)
+        )
+        let _ = c.shutdown()
+        let a = "$RECORDS/0/attributes"
+        for (key, want) in [
+            ("nan", r#"{"stringValue":"NaN"}"#), ("low", r#"{"stringValue":"-Infinity"}"#), ("half", r#"{"doubleValue":0.5}"#),
+            ("plain", r#"{"stringValue":"[Unserializable]"}"#), ("nothing", "absent"),
+        ] { assert attribute_at(0, a, key) == want }
+        let r = "resourceLogs/0/resource/attributes"
+        assert attribute_at(0, r, "load") == r#"{"stringValue":"Infinity"}"# && attribute_at(0, r, "ratio") == r#"{"stringValue":"[Unserializable]"}"#
+    }
+}
+
+priv layer FixedOs: OsInfo { fn version() -> Option<str> { .Some("27.3.1") } }
+
+test "records carry the version of the operating system, unless the program sets its own" {
+    provide { Recording, BeforeSend.None, StackTrace.None, FixedOs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+        for logs in [LogsConfig {}, LogsConfig { resource_attributes: LogAttributes.new().with("os.version", "own") }] {
+            let c = Client.new(Config { logs: logs.clone(), ..config() })
+            c.capture_log(LogRecord.new("a"))
+            let _ = c.shutdown()
+        }
+        assert attribute_at(0, "resourceLogs/0/resource/attributes", "os.version") == r#"{"stringValue":"27.3.1"}"#
+        assert attribute_at(1, "resourceLogs/0/resource/attributes", "os.version") == r#"{"stringValue":"own"}"#
+    }
+}
+
+test "the version of macOS is read from its property list" {
+    let plist = "<dict>\n<key>ProductName</key>\n<string>macOS</string>\n<key>ProductVersion</key>\n\t<string>27.3.1</string>\n</dict>"
+    assert macos_version(plist) == .Some("27.3.1")
+    for broken in ["", "<key>ProductVersion</key>", "<key>ProductVersion</key><string>27", "<key>ProductVersion</key><string> </string>"] {
+        assert macos_version(broken).is_none()
+    }
+    assert first_word("6.8.0-51-generic\n") == .Some("6.8.0-51-generic")
+}
+
+test "macOS and Linux tell their version" {
+    provide { std.sys.Host, OsInfo.Files } {
+        let version = OsInfo.version()
+        match std.os.target() {
+            .MacOs | .Linux => assert (version ?? "").contains("."),
+            .Windows | .Wasm => assert version.is_none(),
+        }
     }
 }

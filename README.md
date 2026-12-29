@@ -262,6 +262,7 @@ client.capture_log(
 | Method | Sets |
 | --- | --- |
 | `with(key, value)`, `with_fields(fields)` | attributes, from any `std.Json` value or from the fields of `std.Log` |
+| `with_float(key, value)` | a number that may be NaN or infinite, which arrives as text |
 | `with_level(level)` | the level, which is `.Info` without it |
 | `with_distinct_id(id)`, `with_session_id(id)` | the person and the session, as `posthogDistinctId` and `sessionId` |
 | `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
@@ -284,7 +285,19 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 ```
 
-The layer sends `info` and above, and a record's target as `log_target`. Set the `service_name`, by which PostHog groups logs. `logs` in the config takes these fields:
+The layer sends `info` and above, and a record's target as `log_target`. A record inside a `std.Log` span has the trace of that span. A task that you fork does not inherit the span: pass it the span's `context()`.
+
+To link the records of one request to a person and a session, provide `posthog.LogsFor` inside `posthog.Logs`. It also covers the tasks that the request forks:
+
+```blood
+fn handle(user_id: str) needs { std.Log } {
+    provide { posthog.LogsFor(distinct_id: user_id.clone()) } {
+        std.Log.info("checkout started")
+    }
+}
+```
+
+`posthog.LogsFor` adds the ids as the fields `posthogDistinctId` and `sessionId`, so the log underneath gets them too. Set the `service_name`, by which PostHog groups logs. `logs` in the config takes these fields:
 
 | Field | Default | |
 | --- | --- | --- |
@@ -300,7 +313,9 @@ The layer sends `info` and above, and a record's target as `log_target`. Set the
 
 **Not captured:** text that a program prints straight to stdout or stderr, for example with `std.sys.Stdio.eprintln`, and the spans of `std.Log`. To send such text, log it with `std.Log` inside the layer, or with a logger.
 
-Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. Losses go to `Reporter.warn`, as one line without the text of a record. A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
+**NaN and infinite numbers:** Blood's JSON turns them into `null`, so `with` sends `[Unserializable]` in their place. Inside a list or a struct they are left out. Use `with_float`, or the `.Float` field of a logger or `std.Log`, to send them as the text `NaN`, `Infinity` or `-Infinity`.
+
+Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
 **Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. A layer with `before_send` alone does not see logs:
 
@@ -486,11 +501,12 @@ layer Alerts: posthog.Reporter {
             }
         }
     }
+    fn lost_logs(loss: posthog.LogLoss) { page("lost ${loss.count} log records: ${loss.reason.code()}") }
     fn warn(message: str) { page(message) }
 }
 ```
 
-`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. An event that a full queue refuses arrives in `lost` too, with the reason `.QueueFull`. `warn` receives everything else as text: a failed flags request, a token that disables the client, and once for as long as it stays full, a full queue. The default reporter writes that one line and none for the refused events. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
+`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. An event that a full queue refuses arrives in `lost` too, with the reason `.QueueFull`. `warn` receives everything else as text: a failed flags request, a token that disables the client, and once for as long as it stays full, a full queue. The default reporter writes that one line and none for the refused events. `lost_logs` receives how many log records were lost and the reason, also for those that a full queue (`.QueueFull`) or the rate limit (`.RateLimited`) drops. A layer can leave it out, and then `warn` gets a line. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 

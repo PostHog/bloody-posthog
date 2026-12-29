@@ -36,7 +36,7 @@ client.capture_log(
 ```
 
 - The level is `.Info` without `with_level`. A blank text is not sent.
-- `with` takes any `std.Json` value, and leaves the attribute out for `null` and for a float that is NaN or infinite. `with_fields` and the logger send such a float as text.
+- `with` takes any `std.Json` value, and leaves the attribute out for `null`. For a float that may be NaN or infinite use `with_float`, which sends those as the text `NaN` or `Infinity`, as `with_fields` and the logger do. `with` sends `[Unserializable]` for them, and leaves them out inside a list or struct.
 - `with_trace(span)` takes a `std.log.SpanContext`, for example from `std.log.SpanContext.parse_traceparent(header)`. `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
 - Attributes set with `with` win over what `with_distinct_id`, `with_session_id` and `with_flags` set.
 
@@ -61,8 +61,9 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - Provide the layer in a function that **takes** the client. Blood refuses it where the client is created (`layer_captures_borrow`).
 - It sends `info` and above. `min_level: .Debug` sends more.
 - **Text printed straight to stdout or stderr is not captured**, for example with `std.sys.Stdio.eprintln`. Log it with `std.Log` or a logger instead.
-- Its records have no person. Add the id as a field, `.Str("posthogDistinctId", user_id)`, or use a logger.
-- A target becomes `log_target`. A record has a trace only when it was logged with a `ctx`: spans of `std.Log` are not sent.
+- Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
+- A target becomes `log_target`.
+- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
 
 ## Config
@@ -101,12 +102,13 @@ layer Redact: posthog.BeforeSend {
 
 - Logs have their own queue and requests. `flush` and `shutdown` send them after the events, and `report.logs` has `sent`, `lost` and `queued`. Like the counts of events, they are of that call: what a full queue or the rate limit dropped earlier was a warning then. The other counts of the report, `pending()`, `Test.lost()` and `Reporter.lost` are about events only.
 - During an outage records stay queued. Automatic flushes try again after 30 seconds, `flush` always tries.
-- Losses are one line on stderr, or `Reporter.warn`:
+- At shutdown, logs keep a quarter of `shutdown_timeout_ms` when events take long to fail.
+- Losses are one line on stderr. In code, the `lost_logs` operation of a `Reporter` layer gets a `posthog.LogLoss` with `count` and `reason`, also for records over the rate limit (`.RateLimited`) or the queue (`.QueueFull`). A layer without it gets `warn`:
 
 | On stderr | Meaning |
 |---|---|
 | `log record(s) lost (http_413)` | one record is too large |
-| `log record(s) not sent (shutdown_outage)` | PostHog could not be reached before the program ended |
+| `log record(s) lost (shutdown_outage)` | PostHog could not be reached before the program ended |
 | `the log queue is full` | an outage, or records come faster than they are sent |
 | `more than 10000 log records in 10000 ms` | over `rate_limit` |
 

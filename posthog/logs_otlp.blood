@@ -27,12 +27,12 @@ priv fn log_json(r: LogRecord, at_ns: i64) -> std.bytes.Bytes {
     out
 }
 
-priv fn logs_envelope(config: LogsConfig, records: Vec<QueuedLog>) -> std.bytes.Bytes {
+priv fn logs_envelope(config: LogsConfig, os_version: Option<str>, records: Vec<QueuedLog>) -> std.bytes.Bytes {
     let size: u64 = 512
     for r in records { size = size + r.json.len() + 1 }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":")
-    push_attributes(mut out, resource_of(config))
+    push_attributes(mut out, resource_of(config, os_version))
     out.push_str("},\"scopeLogs\":[{\"scope\":{")
     push_text_field(mut out, "name", LIB_NAME)
     out.push_byte(',')
@@ -46,10 +46,11 @@ priv fn logs_envelope(config: LogsConfig, records: Vec<QueuedLog>) -> std.bytes.
     out
 }
 
-priv fn resource_of(config: LogsConfig) -> Vec<Entry> {
+priv fn resource_of(config: LogsConfig, os_version: Option<str>) -> Vec<Entry> {
     let entries = copy_entries(config.resource_attributes.entries)
     let os = match std.os.target() { .Linux => "Linux", .MacOs => "macOS", .Windows => "Windows", .Wasm => "" }
     if !os.is_empty() { fill_entry(mut entries, "os.name", text_value(os)) }
+    if os_version is .Some(version) { fill_entry(mut entries, "os.version", text_value(version)) }
     put_entry(mut entries, "service.name", text_value(if blank(config.service_name) { "unknown_service" } else { config.service_name }))
     if !blank(config.service_version) { put_entry(mut entries, "service.version", text_value(config.service_version)) }
     if !blank(config.environment) { put_entry(mut entries, "deployment.environment", text_value(config.environment)) }
