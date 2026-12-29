@@ -50,11 +50,10 @@ jobs:
         if: runner.os == 'Linux'
         run: scripts/test-migration.sh
       - name: Supervise real processes
-        if: runner.os != 'Windows'
         run: |
-          blood build supervised.main --release --symbols -o "$RUNNER_TEMP/supervised"
-          blood build posthog_supervise.main -o "$RUNNER_TEMP/posthog-supervise"
-          node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised" "$RUNNER_TEMP/posthog-supervise"
+          blood build supervised.main --release --symbols -o "$RUNNER_TEMP/supervised.exe"
+          blood build posthog_supervise.main -o "$RUNNER_TEMP/posthog-supervise.exe"
+          node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised.exe" "$RUNNER_TEMP/posthog-supervise.exe"
 
   web:
     name: WebAssembly

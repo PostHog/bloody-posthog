@@ -411,10 +411,12 @@ test "an endpoint that fails for events and logs leaves time for spans" {
     }
 }
 
-/// Fails every request but those with spans.
-priv layer OnlyTraces: http.Client needs { http.Client, http.ClientStubCtrl } {
+/// Fails every request but those with spans, once its time is up.
+priv layer OnlyTraces: http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        http.ClientStubCtrl.set_default_reply(.Some(if req.url.ends_with(TRACES_PATH) { ok("{}") } else { reply(503, "") }))
+        let works = req.url.ends_with(TRACES_PATH)
+        if !works { std.sys.Clock.sleep(std.time.millis(req.timeout.total_ms.to_i64())) }
+        http.ClientStubCtrl.set_default_reply(.Some(if works { ok("{}") } else { reply(503, "") }))
         http.Client.open(req)?
     }
     ..
@@ -481,4 +483,29 @@ test "a number of 0 in the config is its default, and what is left out comes fro
     let found = std.text.join([a.key.clone() for a in resource.attributes], ",")
     assert found.contains("service.name") && found.contains("os.version") && found.contains("region")
     assert resource.attributes.contains(otel.Attribute.str("team", "b"))
+}
+
+priv fn fail_and_call(client: Client) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        provide { TracingHeaders(client, trace_propagation_targets: ["orders.example.com"]) } {
+            std.Log.with_span("checkout") {
+                let _ = client.capture_exception("declined", "user-1")
+                let _ = try { http.Client.execute(http.ClientRequest.get("https://orders.example.com/"))?.status } catch {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => 0u16
+                }
+            }
+        }
+    }
+}
+
+test "an exception and a request inside a span name the span that is sent" {
+    provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(traces_config())
+        fail_and_call(c)
+        let _ = c.shutdown()
+        let ctx = spans_of(trace_requests()[0])?[0].context.span
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://orders.example.com/" && header(0, "traceparent") == ctx.to_traceparent()
+        assert at(1, "batch/0/properties/$$span_id") == "\"${ctx.span_id.to_hex()}\"" && at(1, "batch/0/properties/$$trace_id") == "\"${ctx.trace_id.to_hex()}\""
+    }
 }

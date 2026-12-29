@@ -1,6 +1,7 @@
 Package {
     name: "supervised"
     entry: "supervised.main"
+    ffi: Ffi { symbols: ["RaiseException"] }
     deps: [
         Dep { name: "posthog", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "posthog.native", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

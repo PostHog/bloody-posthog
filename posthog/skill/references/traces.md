@@ -44,21 +44,19 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 ## Across services
 
-A request brings the trace of its caller in the `traceparent` header. Continue it, and pass your own on:
+A request brings the trace of its caller in the `traceparent` header. `posthog.TracingContext.read` finds it, and the `posthog.TracingHeaders` layer passes the open span on: [tracing-headers.md](tracing-headers.md).
 
 ```blood
-fn handle(traceparent: str) needs { std.Log } {
-    let caller = std.log.SpanContext.parse_traceparent(traceparent)
-    let span = std.Log.span_at(.Info, "", caller, "GET /orders/:id", [.Str("otel.kind", "server")])
-    if span.context() is .Some(own) {
-        let header = own.to_traceparent()
-        std.Log.debug("calling the next service", [.Str("traceparent", header)])
+fn handle(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone()) } {
+        let span = std.Log.span_at(.Info, "", tracing.trace, "GET /orders/:id", [.Str("otel.kind", "server")])
+        defer span.end()
+        std.Log.with_span("db.query") {}
     }
-    span.end()
 }
 ```
 
-A header that is missing or not valid starts a new trace. A trace that the caller did not sample is still sent, and passed on as not sampled.
+A header that is missing or not valid starts a new trace. A trace that the caller did not sample is still sent, and passed on as not sampled. An exception that is captured inside a span has its `$trace_id` and `$span_id`.
 
 ## The `otel` package
 

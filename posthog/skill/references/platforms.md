@@ -15,7 +15,7 @@ A desktop app or command-line tool on a person's own device is a client, not a s
 Events and flags work in full. For errors:
 
 - Caught errors have a type and message, but no stack trace. PostHog cannot read PDB files yet.
-- `supervise` runs the block without watching it, so traps, crashes and uncaught failures are not reported. The same code still builds and runs, so tell the user that crash reports are missing there.
+- `supervise` reports traps, crashes and uncaught failures, with the `posthog.native` package. The report has the function, file and line of a trap. Other functions need a build with `--symbols` and its PDB file next to the program.
 
 ## WebAssembly
 

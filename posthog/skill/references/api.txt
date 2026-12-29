@@ -2,7 +2,7 @@ The public API of posthog, posthog.native and posthog.web, written by scripts/ap
 For the whole documentation of one item: blood show --docs posthog.Client.capture
 
 native/stack_trace.blood:
-  pub layer Environment: posthog.Environment needs { Posix }  // Removes environment variables on macOS and Linux, and does nothing elsewhere.
+  pub layer Environment: posthog.Environment needs { Posix, Ucrt }  // Removes environment variables on macOS, Linux and Windows, and does nothing elsewhere.
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc }  // Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
 posthog/before_send.blood:
@@ -140,6 +140,9 @@ posthog/logs.blood:
   pub struct LoggerContext  // What the records of a `Logger` have in common.
   pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
   pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
+posthog/logs_stdio.blood:
+  pub layer LogsStdio(client: Client, streams: StdioLogs): std.sys.Stdio needs { std.sys.Stdio, Services }  // Wraps the `std.sys.Stdio` underneath: everything is still printed, and each line also goes to PostHog's Logs, with the stream (`stdout` or `stderr`) as the attribute `log.iostream`.
+  pub struct StdioLogs  // How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.
 posthog/os_info.blood:
   pub shareable service OsInfo default OsInfo.None  // What the operating system says about itself, which log records carry as `os.version`.
   pub layer OsInfo.Files: OsInfo needs { std.sys.Fs }  // Reads the version from the files in which macOS and Linux keep it.
@@ -212,6 +215,12 @@ posthog/traces.blood:
   pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord  // Removes an attribute, also from the events and links of the span, such as `exception.stacktrace`.
   pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord  // Removes the events of the span.
   pub layer Traces(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes: those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`.
+posthog/tracing_headers.blood:
+  pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
+  pub struct TracingContext  // Whom and which trace a request belongs to.
+  pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
+  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
+  pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
@@ -696,6 +705,15 @@ pub shareable service StackTrace default StackTrace.None {
     fn image() -> Option<BinaryImage>;
 }
 
+/// How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.
+@derive(Copy)
+pub struct StdioLogs {
+    /// Leave it out for a program whose output is data.
+    pub stdout: Option<LogLevel> = .Some(.Info),
+    /// Programs print more than errors here, so the level is no higher than that of `stdout`.
+    pub stderr: Option<LogLevel> = .Some(.Info),
+}
+
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
 pub shareable service TestControl {
     fn put_flag(key: str, move value: std.json.Value);
@@ -809,6 +827,28 @@ pub struct TracesConfig {
     pub max_events_per_span: u64 = 128,
     /// The most bytes of a text. The rest of it is cut off.
     pub max_attribute_value_length: u64 = 8_192,
+}
+
+/// Whom and which trace a request belongs to.
+pub struct TracingContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+    /// The span that the request was sent from.
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// Which requests the `TracingHeaders` layer adds headers to, and what they say.
+pub struct TracingHeadersConfig {
+    /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
+    pub context: TracingContext = TracingContext {},
+    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
+    /// host: no port, no path, and not its subdomains.
+    pub tracing_headers: Vec<str> = [],
+    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
+    /// for that scheme and port only.
+    pub trace_propagation_targets: Vec<str> = [],
 }
 
 /// The functions `posthog.js` gives the WebAssembly module.

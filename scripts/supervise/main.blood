@@ -4,35 +4,73 @@ namespace supervised
 @derive(Copy, Show)
 enum PayError { Declined }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { PayError } {
+/// Raises an exception that nothing handles, as an invalid memory access does.
+@target(os: "windows")
+priv shareable extern service Kernel {
+    fn raise(code: u32, flags: u32, count: u32, arguments: u64) = "RaiseException";
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, Kernel } fails { PayError } {
     std.sys.Stdio.eprintln("started ${std.sys.Env.var("MARK") ?? "-"} ${std.sys.Env.var("POSTHOG_SUPERVISED") ?? "-"}")
     let empty: Vec<u8> = []
+    let windows = std.os.target() is .Windows
     match std.sys.Env.arg(0) ?? "" {
         "trap" => empty[3],
         "failure" => fail .Declined,
         // Leaves a process behind that keeps writing to the same stderr.
         "noisy" => {
-            start("(i=0; while [ $$i -lt 600 ]; do echo tick >&2; i=$$((i+1)); sleep 0.05; done) &")
+            if windows { leave_behind() }
+            else { start(["/bin/sh", "-c", "(i=0; while [ $$i -lt 600 ]; do echo tick >&2; i=$$((i+1)); sleep 0.05; done) &"]) }
             empty[3]
         },
         "abort" => {
-            start("kill -ABRT $$PPID; sleep 5")
+            if windows { std.sys.Process.kill(std.sys.Process.pid().to_u64(), 6) ?? () }
+            else { start(["/bin/sh", "-c", "kill -ABRT $$PPID; sleep 5"]) }
+            0
+        },
+        "exception" => {
+            if windows { Kernel.raise(0xc0000005, 0, 0, 0) }
+            0
+        },
+        // Says who it is and waits to be stopped.
+        "wait" => {
+            std.sys.Stdio.eprintln("pid ${std.sys.Process.pid()}")
+            std.sys.Clock.sleep(std.time.seconds(30))
             0
         },
         _ => 7,
     }
 }
 
-fn start(script: str) needs { std.sys.Process } {
-    let command = std.sys.command("/bin/sh")
-    command.args = ["-c", script.clone()]
+/// What `noisy` leaves behind on Windows, which has no shell for it.
+fn tick() needs { std.sys.Stdio, std.sys.Clock } {
+    for _ in 0..600 {
+        std.sys.Stdio.eprintln("tick")
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+fn leave_behind() needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: true }
+    let child = std.sys.spawn_io(std.sys.argv_command([std.sys.Process.self_path() ?? "", "tick"]), options) ?? return
+    match child.detach() {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: kept, .. }) => { let _ = kept.abort() },
+    }
+}
+
+fn start(command: Vec<str>) needs { std.sys.Process } {
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
-    let child = std.sys.spawn_io(command, options) ?? return
+    let child = std.sys.spawn_io(std.sys.argv_command(command), options) ?? return
     let _ = child.wait() ?? .Unknown
 }
 
 pub fn main() -> u8 fails { PayError } {
-    provide { posthog.native.Live } {
+    provide { posthog.native.Live, Kernel } {
+        if std.sys.Env.arg(0) == .Some("tick") {
+            tick()
+            return 0
+        }
         if std.sys.Env.var("EARLY") is .Some(text) { std.sys.Stdio.write_err_bytes(text) ?? () }
         // The mock server has no TLS.
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {

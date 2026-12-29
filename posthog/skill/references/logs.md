@@ -7,6 +7,7 @@ Structured log records for [PostHog Logs](https://posthog.com/docs/logs). Logs s
 | A record about a request | `client.logger(distinct_id: ..)`, then `logger.info(..)` |
 | A record with nested values, or a trace by its ids | `client.capture_log(posthog.LogRecord.new(..))` |
 | Everything the program logs with `std.Log` | the `posthog.Logs(client)` layer |
+| Lines printed to stdout and stderr | the `posthog.LogsStdio(client, .{})` layer |
 
 `posthog.LogExceptions` is the layer that makes exceptions of errors, and sends nothing to Logs: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). To have both, provide one inside the other.
 
@@ -39,7 +40,7 @@ client.capture_log(
 
 - The level is `.Info` without `with_level`. A blank text is not sent.
 - `with` takes any `std.Json` value, and leaves the attribute out for `null`. For a float that may be NaN or infinite use `with_float`, which sends those as the text `NaN` or `Infinity`, as `with_fields` and the logger do. `with` sends `[Unserializable]` for them, and leaves them out inside a list or struct.
-- `with_trace(span)` takes a `std.log.SpanContext`, for example from `std.log.SpanContext.parse_traceparent(header)`. `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
+- `with_trace(span)` takes a `std.log.SpanContext`, for example the `trace` that `posthog.TracingContext.read` found in a request: [tracing-headers.md](tracing-headers.md). `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
 - Attributes set with `with` win over what `with_distinct_id`, `with_session_id` and `with_flags` set.
 
 ## `std.Log`
@@ -62,11 +63,29 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 - Provide the layer in a function that **takes** the client. Blood refuses it where the client is created (`layer_captures_borrow`).
 - It sends `info` and above. `layer_min_level: .Debug` sends more.
-- **Text printed straight to stdout or stderr is not captured**, for example with `std.sys.Stdio.eprintln`. Log it with `std.Log` or a logger instead.
+- Text printed straight to stdout or stderr is not captured by this layer: see [below](#stdout-and-stderr).
 - Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
 - A record inside `std.Log.with_span` has the span's trace. `posthog.Traces` sends the spans: [traces.md](traces.md). A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
+
+## Stdout and stderr
+
+```blood
+fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.Stdio } {
+    provide { posthog.LogsStdio(client, .{ stdout: .None, stderr: .Some(.Warn) }) } {
+        std.sys.Stdio.eprintln("cache is cold")
+    }
+}
+```
+
+- Prefer `std.Log` or a logger for new code: printed lines have no fields, person or trace. Use this layer for output that already exists.
+- Everything is still printed. Each line that is not blank is a record, with `stdout` or `stderr` as the attribute `log.iostream`.
+- `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
+- A line is sent once it ends, or at `shutdown`. One over 64 KiB becomes several records.
+- Provide a log that prints, such as `log.Stderr`, **outside** this layer when `posthog.Logs` sends its records already, or they arrive twice.
+- **Not captured:** child processes, C code, `dbg` and the message of a trap, which do not go through `std.sys.Stdio`. They need a collector outside the program.
+- Use it with `run` or `with_background_flush`, as `posthog.Logs`.
 
 ## Config
 

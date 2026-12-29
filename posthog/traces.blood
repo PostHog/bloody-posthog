@@ -335,10 +335,6 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
     if submit_span(c, move data) == .Queued { let _ = wake_background(c, .Traces) }
 }
 
-/// Whether this task is inside the HTTP client or `Reporter`, whose own spans would become spans
-/// to send, without end: see `call_out`.
-priv fn is_sending(c: Client) -> bool { c.state.with { mut s => s.outside.contains(std.tasks.job_id()) } }
-
 /// Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes:
 /// those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`. Records and spans still
 /// reach the log underneath. It sends nothing until `Config.traces` is set.
@@ -357,16 +353,15 @@ priv fn is_sending(c: Client) -> bool { c.state.with { mut s => s.outside.contai
 /// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.
 /// Ending a span never waits for the network, so send with `run` or `with_background_flush`.
 pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
-    let spans: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<OpenSpan>>>> = std.sync.Shared.new_mutex<Map<u64, Vec<OpenSpan>>>(Map.new())
-
     fn enabled(level: std.log.Level, target: str) -> bool { wants_span(client, level) || std.Log.enabled(level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let outer = if parent is .Some { parent } else { current_span(spans) }
+        let outer = if parent is .Some { parent } else { current_span(client) }
         let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
-        let records = !is_sending(client)
+        // Spans of the HTTP client or `Reporter` would become spans to send, without end.
+        let records = !is_outside(client)
         match move below {
             .Some(open) => {
                 // Whatever its level: a span inside it may be sent, and would miss its parent.
@@ -374,7 +369,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
                     let is_remote = if outer is .Some(p) { p.is_remote && open.parent_id == .Some(p.span_id) } else { false }
                     let _ = begin_live(client, config, open.ctx, open.parent_id, is_remote, name, fields)
                 }
-                push_span(spans, OpenSpan { ctx: open.ctx, is_below: true })
+                push_span(client, OpenSpan { ctx: open.ctx, is_below: true })
                 .Some(move open)
             },
             .None => {
@@ -384,15 +379,14 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
                 let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
                 let is_remote = if outer is .Some(p) { p.is_remote } else { false }
                 if !begin_live(client, config, ctx, parent_id, is_remote, name, fields) { return .None }
-                push_span(spans, OpenSpan { ctx, is_below: false })
+                push_span(client, OpenSpan { ctx, is_below: false })
                 .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
             },
         }
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
         end_live(client, open.ctx, status, fields)
-        if pop_span(spans, open.ctx) { std.Log.end_span(move open, status, fields) }
-        else { let _ = std.log.SpanOpen.into_parts(move open) }
+        close_span(client, move open, status, fields)
     }
 }
 

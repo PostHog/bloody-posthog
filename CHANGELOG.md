@@ -4,6 +4,10 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Added: tracing headers, which link the events, logs and errors of several services. `posthog.TracingContext.read` takes the person, the session and the trace from a request (`X-POSTHOG-DISTINCT-ID`, `X-POSTHOG-SESSION-ID` and the W3C `traceparent`), and `Event.with_tracing` puts them on an event. The `posthog.TracingHeaders` layer sends the headers to the hosts that you list, and to none without a list.
+- Added: an exception that is captured inside a `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer has `$trace_id` and `$span_id`.
+- Changed: `posthog.LogExceptions` gives a `std.Log` span its ids when the log underneath keeps no spans, as `posthog.Logs` does.
+- Added: the `posthog.LogsStdio` layer sends what a program prints through `std.sys.Stdio` to PostHog's Logs, one record for each line, and still prints it. `posthog.StdioLogs` sets the level of stdout and stderr, or leaves one out.
 - Added: distributed tracing. With `traces: .Some(posthog.TracesConfig {})` in the config, the `posthog.Traces` layer sends the spans of `std.Log` to PostHog, with their parents, status and fields, and `client.capture_span` sends spans of Blood's `otel` package. Log records of `posthog.Logs` have the ids of the span around them, and `posthog.LogsFor` links spans to a person and a session.
 - Added: `FlushReport.spans`, `client.span_counts()`, `Test.spans`, `Test.lost_spans` and the `lost_spans` operation of `Reporter`, which a layer can leave out.
 - Changed: the SDK depends on Blood's `otel` package, and needs one more grant. See "To upgrade" below.
@@ -12,6 +16,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Changed: `is_complete` of a flush report is `false` when a span was lost.
 - Changed: the SDK is built and tested with Blood 0.0.26, and no longer works with 0.0.25, whose `otel` package is different.
 - Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
+- Added: `supervise` and `posthog-supervise` report traps, crashes and uncaught failures on Windows. Before, they ran the program there and reported nothing. A program that already calls `supervise` now starts a second copy of itself on Windows, as it does on macOS and Linux.
 
 To upgrade:
 

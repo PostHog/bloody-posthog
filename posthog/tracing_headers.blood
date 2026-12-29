@@ -1,0 +1,183 @@
+/// The headers that link what services do for one request: PostHog's own, with the person and the
+/// session, and the `traceparent` of W3C Trace Context.
+namespace posthog
+
+priv const DISTINCT_ID_HEADER: str = "X-POSTHOG-DISTINCT-ID"
+priv const SESSION_ID_HEADER: str = "X-POSTHOG-SESSION-ID"
+/// posthog-js sends it. This SDK has no window, and never passes on the one of another session.
+priv const WINDOW_ID_HEADER: str = "X-POSTHOG-WINDOW-ID"
+priv const TRACEPARENT_HEADER: str = "traceparent"
+
+/// The longest id that is taken from a header, in characters.
+priv const MAX_HEADER_ID: u64 = 1_000
+
+/// Whom and which trace a request belongs to.
+pub struct TracingContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+    /// The span that the request was sent from.
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// Reads the tracing headers of a request with `header`, which gets a name and returns the value,
+/// in any letter case. A header that is missing, or a `traceparent` that is not valid, is left out.
+/// Ids lose control characters, surrounding spaces and what is past 1000 characters.
+///
+///     let tracing = posthog.TracingContext.read() { name => request.header(name) }
+///
+/// **Anyone can send these headers.** Use them for analytics only, never to decide who somebody is
+/// or what they may do.
+pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext {
+    TracingContext {
+        distinct_id: header_id(header(DISTINCT_ID_HEADER)),
+        session_id: header_id(header(SESSION_ID_HEADER)),
+        trace: if header(TRACEPARENT_HEADER) is .Some(raw) { std.log.SpanContext.parse_traceparent(raw) } else { .None },
+    }
+}
+
+/// An id without control characters and surrounding spaces, and not longer than `MAX_HEADER_ID`.
+priv fn header_id(value: Option<str>) -> str {
+    let .Some(raw) = value else { return "" }
+    let clean = ""
+    for ch in raw.chars() {
+        if ch >= 0x20 && (ch < 0x7f || ch > 0x9f) { clean.push_scalar(ch) }
+    }
+    let out = ""
+    let count: u64 = 0
+    for ch in clean.trim().chars() {
+        if count == MAX_HEADER_ID { break }
+        out.push_scalar(ch)
+        count += 1
+    }
+    out.trim()
+}
+
+/// Links the event to the person and the session of a request, where it has none of its own. An
+/// exception also gets the trace, as `$trace_id` and `$span_id`. Inside a `std.Log` span of the
+/// `Traces`, `Logs` or `LogExceptions` layer it gets that span instead of the one a request came from, but a
+/// span of this program that you pass wins. A `$groupidentify` stays as it is, because it is not
+/// about a person.
+///
+///     client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event {
+    if e.name == "$$groupidentify" { return e }
+    if blank(e.distinct_id) && !blank(context.distinct_id) { e = e.with_distinct_id(context.distinct_id) }
+    if !blank(context.session_id) { fill_entry(mut e.properties, "$$session_id", text_value(context.session_id)) }
+    if context.trace is .Some { e.trace = context.trace }
+    e
+}
+
+priv fn put_trace(mut properties: Vec<Entry>, span: std.log.SpanContext) {
+    put_entry(mut properties, "$$trace_id", text_value(span.trace_id.to_hex()))
+    put_entry(mut properties, "$$span_id", text_value(span.span_id.to_hex()))
+}
+
+/// Gives an exception the ids of the span it happened in. They are a pair, so an event with either
+/// of its own gets none.
+priv fn link_to_trace(c: Client, mut e: Event) {
+    if e.name != "$$exception" || has_entry(e.properties, "$$trace_id") || has_entry(e.properties, "$$span_id") { return }
+    if closest_span(c, e.trace) is .Some(span) { put_trace(mut e.properties, span) }
+}
+
+/// `given`, unless it is the span of a caller and this task has one open itself.
+priv fn closest_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    if given is .Some(own) && !own.is_remote { return given }
+    let open = current_span(c)
+    if open is .Some { open } else { given }
+}
+
+/// Which requests the `TracingHeaders` layer adds headers to, and what they say.
+pub struct TracingHeadersConfig {
+    /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
+    pub context: TracingContext = TracingContext {},
+    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
+    /// host: no port, no path, and not its subdomains.
+    pub tracing_headers: Vec<str> = [],
+    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
+    /// for that scheme and port only.
+    pub trace_propagation_targets: Vec<str> = [],
+}
+
+/// Wraps the `http.Client` underneath and adds tracing headers to the requests that the program
+/// sends to its own services. Without a host in `TracingHeadersConfig` it adds none.
+///
+///     provide { posthog.TracingHeaders(client, context: tracing, trace_propagation_targets: ["orders.internal"]) } {
+///         http.Client.execute(http.ClientRequest.get("https://orders.internal/v1/orders"))?
+///     }
+///
+/// The `traceparent` is the open `std.Log` span of the `Traces`, `Logs` or `LogExceptions` layer, then
+/// `TracingContext.trace`, then a new trace for each request. One that the request has already
+/// stays. The person and the session replace those that the request has.
+///
+/// Provide it before `http.Client.Redirects`, so that the host of every redirect is checked too. It
+/// never makes a request fail, does not touch those of the SDK, and does nothing for a client that
+/// is disabled.
+pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if traced(client, config, req) is .Some(own) { return http.Client.open(own)? }
+        http.Client.open(req)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        if !is_tracing(client, config) { return http.Client.execute_all(reqs, max_in_flight) }
+        let all = [traced(client, config, req) ?? copy_request(req) for req in reqs]
+        http.Client.execute_all(all, max_in_flight)
+    }
+    ..
+}
+
+priv fn is_tracing(c: Client, config: TracingHeadersConfig) -> bool {
+    c.enabled && !is_outside(c) && !(config.tracing_headers.is_empty() && config.trace_propagation_targets.is_empty())
+}
+
+/// The request with its headers, or `None` when it stays as it is.
+priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> Option<http.ClientRequest> needs { std.sys.Clock, std.sys.Random } {
+    if !is_tracing(c, config) { return .None }
+    let url = std.url.parse(req.url) ?? return .None
+    let origin = url.origin()
+    let ids = config.tracing_headers.any({ host => is_host(host, url.host) })
+    let trace = config.trace_propagation_targets.any({ target => is_target(target, url.host, origin) }) && !req.headers.contains(TRACEPARENT_HEADER)
+    if !ids && !trace { return .None }
+    let out = copy_request(req)
+    if ids { set_ids(mut out.headers, config.context) }
+    if trace && outgoing_span(c, config.context.trace) is .Some(span) { out.headers.set(TRACEPARENT_HEADER, span.to_traceparent()) ?? () }
+    .Some(move out)
+}
+
+priv fn is_host(allowed: str, host: str) -> bool { !host.is_empty() && std.text.ascii_lower_str(allowed.trim()) == host }
+
+priv fn is_target(target: str, host: str, origin: str) -> bool {
+    if !target.contains("://") { return is_host(target, host) }
+    let url = std.url.parse(target) ?? return false
+    url.origin() == origin
+}
+
+/// Replaces the ids. When one cannot be a header, there is none: a session alone would keep the
+/// service from finding the person in another way.
+priv fn set_ids(mut headers: http.ClientHeaders, context: TracingContext) {
+    for name in [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER] { headers.remove(name) }
+    if !is_header_text(context.distinct_id) || !is_header_text(context.session_id) { return }
+    if !blank(context.distinct_id) { headers.set(DISTINCT_ID_HEADER, context.distinct_id) ?? () }
+    if !blank(context.session_id) { headers.set(SESSION_ID_HEADER, context.session_id) ?? () }
+}
+
+/// Whether every reader gets the same text back. Servers disagree about the encoding of the rest.
+priv fn is_header_text(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) < 0x20 || value.byte(i) > 0x7e { return false } }
+    true
+}
+
+priv fn outgoing_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.sys.Clock, std.sys.Random } {
+    let open = current_span(c)
+    let .Some(span) = if open is .Some { open } else { given } else { return new_span(.None) }
+    // Only the sampled bit has a meaning in the version that is written.
+    .Some(std.log.SpanContext { flags: span.flags & 1, ..span })
+}
+
+priv fn copy_request(req: http.ClientRequest) -> http.ClientRequest {
+    http.ClientRequest {
+        method: req.method, url: req.url.clone(), headers: req.headers.clone(), body: req.body.clone(),
+        timeout: req.timeout, max_response_bytes: req.max_response_bytes,
+    }
+}
