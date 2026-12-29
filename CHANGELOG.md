@@ -9,6 +9,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
 - Added: `Reporter` has a `lost_logs` operation, which gets the number of lost log records and the reason. A layer can leave it out, and `warn` then gets a line.
 - Added: `Test.logs` returns the log records that arrived.
+- Added: `flags.is_enabled("payments", default_value: true)` answers `true` for a flag without a value, such as during an outage. A flag that PostHog evaluated keeps its own answer.
 - Changed: `posthog.Services` has a new service, `posthog.OsInfo`, which tells the version of the operating system for logs. `posthog.Live`, `posthog.native.Live`, `posthog.web.Live` and `posthog.Test` provide it. A program that provides the services one by one adds `posthog.OsInfo.Files`, or `posthog.OsInfo.None`.
 - Changed: `LossReason` has a new case, `.RateLimited`. A `match` without `_` needs an arm for it.
 

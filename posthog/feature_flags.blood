@@ -29,6 +29,9 @@ pub struct FeatureFlagEvaluations {
 pub struct FlagRead {
     /// Whether this read may send `$feature_flag_called` and `$experiment_exposure`.
     pub send_feature_flag_events: bool = true,
+    /// What `is_enabled` returns for a flag without a value: one that is missing, or that PostHog
+    /// could not evaluate. A flag that was evaluated keeps its own answer. `get_flag` ignores it.
+    pub default_value: bool = false,
 }
 
 /// Evaluates feature flags with one request to PostHog. Reads only queue their events, so this
@@ -87,12 +90,15 @@ priv fn find_record(records: Vec<FlagRecord>, key: str) -> Option<u64> {
     .None
 }
 
-/// Whether the flag is on: `true`, or any variant. A missing flag is off.
+/// Whether the flag is on: `true`, or any variant. A flag without a value is off, unless the read
+/// says otherwise:
+///
+///     flags.is_enabled("payments", default_value: true)
 pub fn FeatureFlagEvaluations.is_enabled(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> bool needs { Services } {
     match f.get_flag(key, read) {
         .Some(.Bool { value }) => value,
         .Some(.Variant { key: variant }) => !variant.is_empty(),
-        .None => false,
+        .None => read.default_value,
     }
 }
 

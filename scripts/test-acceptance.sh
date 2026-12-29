@@ -11,7 +11,8 @@ specs=$(cd "${2:?usage: scripts/test-acceptance.sh HARNESS SPECS}" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
 port=${PORT:-8087}
 work=$(mktemp -d)
-trap 'kill "$adapter" 2>/dev/null || true; rm -rf "$work"' EXIT
+adapter=""
+trap '[ -z "$adapter" ] || kill "$adapter" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 cd "$root"
 # With symbols, because the exception cases look for stack frames.
