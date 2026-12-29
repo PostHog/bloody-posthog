@@ -214,6 +214,26 @@ test "BeforeSend changes and drops records, which then do not count for the rate
     }
 }
 
+/// Replaces the person, and removes the session.
+priv layer Anonymous: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log.with_distinct_id("anonymous").with_session_id("")) }
+}
+
+test "BeforeSend can replace the person and remove the session" {
+    provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, Anonymous, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        c.logger(distinct_id: "secret-user", session_id: "secret-session").info("a")
+        c.capture_log(LogRecord.new("b").with("posthogDistinctId", "secret-own").with("sessionId", "secret-own"))
+        let _ = c.shutdown()
+        for i in 0..2u64 {
+            assert attribute_at(0, "$RECORDS/$i/attributes", "posthogDistinctId") == r#"{"stringValue":"anonymous"}"#
+            assert attribute_at(0, "$RECORDS/$i/attributes", "sessionId") == "absent"
+        }
+        assert !sent(0).contains("secret")
+    }
+}
+
 test "a disabled client sends no records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(Config { disabled: true, ..config() })
@@ -249,6 +269,43 @@ test "a full queue drops the oldest records" {
         let report = c.shutdown()
         assert report.logs.sent == 3 && !Recorded.warnings()[0].contains("event queue")
         assert bodies(0) == "3,4,5"
+    }
+}
+
+/// Captures "new" while the first request is on its way.
+priv layer LogsMeanwhile(client: Client): http.Client needs { http.Client, Services } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if client.logs.with({ mut s => s.next == 1 }) { client.capture_log(LogRecord.new("new")) }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn flush_meanwhile(client: Client) -> FlushReport needs { Services } {
+    provide { LogsMeanwhile(client) } { client.flush() }
+}
+
+test "a full queue keeps the newest record, also when an older one is being sent" {
+    for (status, sent_first) in [(503u16, 0u64), (200, 1)] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, "{}"), ok("{}")]) } {
+            let c = Client.new(Config { logs: LogsConfig { max_queue_size: 1 }, ..logs_config() })
+            c.capture_log(LogRecord.new("old"))
+            assert flush_meanwhile(c).logs == LogsReport { sent: sent_first, lost: 1 - sent_first, queued: 1 }
+            assert Recorded.warnings().len() == 1 - sent_first
+            assert c.shutdown().logs.sent == 1
+            assert bodies(0) == "old" && bodies(1) == "new"
+        }
+    }
+}
+
+test "a batch size without a limit keeps sending" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: std.u64.MAX }, ..config() })
+        for i in 0..2u64 {
+            log_texts(c, i, i + 1)
+            assert c.flush().logs.sent == 1
+        }
+        let _ = c.shutdown()
     }
 }
 
@@ -443,12 +500,15 @@ test "every record of many tasks is sent once, although requests fail" {
         }
         let _ = c.shutdown()
         assert Recorded.warnings().is_empty() && Recorded.losses().is_empty()
-        let seen = Set.new<str>()
-        let requests = http.ClientStubCtrl.requests()
-        for i in 0..requests.len() {
-            for text in bodies(i).split(",") { let _ = seen.insert(text.clone()) }
+        let accepted: Vec<str> = []
+        for i in 0..http.ClientStubCtrl.request_count() {
+            // Every other of the first 40 requests failed.
+            if i < 40 && i % 2 == 0 { continue }
+            for text in bodies(i).split(",") { accepted.push(text.clone()) }
         }
-        assert seen.len() == 500
+        let distinct = Set.new<str>()
+        for text in accepted { let _ = distinct.insert(text.clone()) }
+        assert accepted.len() == 500 && distinct.len() == 500
     }
 }
 

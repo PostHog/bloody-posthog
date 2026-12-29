@@ -53,7 +53,7 @@ priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
         s.last_ns = std.num.max(wall, s.last_ns + LOG_STEP_NS)
         s.last_ns
     }
-    for e in std.mem.take(mut log.context) { fill_entry(mut log.attributes, e.key, e.value.clone()) }
+    merge_context(mut log)
     let .Some(final) = BeforeSend.before_send_log(move log) else {
         report_debug(c, "BeforeSend dropped a log record")
         return false
@@ -63,22 +63,25 @@ priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
         return false
     }
     if !is_within_rate(c) { return false }
-    // `BeforeSend` may have added the context of a record of its own.
-    for e in std.mem.take(mut final.context) { fill_entry(mut final.attributes, e.key, e.value.clone()) }
+    // `BeforeSend` may have made a new record.
+    merge_context(mut final)
     let json = log_json(final, at_ns)
     let warn = c.logs.with { mut s =>
         s.queue.push_back(QueuedLog { number: s.next, json: move json })
         s.next += 1
         drop_oldest(mut s, c.config.logs.max_queue_size)
     }
-    if warn { report_warning(c, "the log queue is full; dropping the oldest records: ${LossReason.QueueFull.hint() ?? ""}") }
+    if warn { report_warning(c, full_logs()) }
     true
 }
 
+priv fn full_logs() -> str { "the log queue is full; dropping the oldest records: ${LossReason.QueueFull.hint() ?? ""}" }
+
 /// Makes the queue fit again, and returns whether to warn: once for as long as it stays full.
+/// Records that are being sent do not count. They are the oldest, so newer ones would go for them.
 priv fn drop_oldest(mut s: LogState, max: u64) -> bool {
     let dropped = false
-    while s.queue.len() + s.in_flight > max && s.queue.pop_front().is_some() {
+    while s.queue.len() > max && s.queue.pop_front().is_some() {
         s.lost += 1
         dropped = true
     }
@@ -128,12 +131,14 @@ priv fn take_logs(c: Client, end: u64) -> Vec<QueuedLog> {
     }
 }
 
-/// Puts the records of a request that failed back ahead of the others.
-priv fn return_logs(c: Client, move batch: Vec<QueuedLog>) {
-    c.logs.with { mut s =>
+/// Puts the records of a request that failed back ahead of the others, as far as there is room.
+priv fn return_logs(c: Client, move batch: Vec<QueuedLog>, mut warnings: Vec<str>) {
+    let warn = c.logs.with { mut s =>
         s.in_flight = 0
         while batch.try_pop() is .Some(r) { s.queue.push_front(move r) }
+        drop_oldest(mut s, c.config.logs.max_queue_size)
     }
+    if warn { warnings.push(full_logs()) }
 }
 
 priv fn is_retryable_log_status(status: u16) -> bool { status == 408 || status == 429 || (status >= 500 && status < 600) }
@@ -174,7 +179,7 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
         let retry_after: Option<u64> = .None
         let (reason, retryable) = match send(c, .Logs, body, "", attempt, deadline) {
             .Cancelled => {
-                return_logs(c, move batch)
+                return_logs(c, move batch, mut warnings)
                 return .Some(.ShutdownCancelled)
             },
             .Unreachable { reason, retryable } => (reason.clone(), retryable),
@@ -187,7 +192,7 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
                 }
                 if status == 413 && count > 1 {
                     if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: 413 for $count log record(s); sending ${count / 2} at a time") }
-                    return_logs(c, move batch)
+                    return_logs(c, move batch, mut warnings)
                     c.logs.with { mut s => s.batch_limit = count / 2 }
                     continue(attempt)
                 }
@@ -204,7 +209,7 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
             warnings.push(lost_logs(count, "lost", reason))
             continue(1)
         }
-        return_logs(c, move batch)
+        return_logs(c, move batch, mut warnings)
         // The failure may come from the cancellation.
         if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
         let wait = backoff_ms(attempt, 750 + (std.rand.below(501) ?? 250), retry_after)
@@ -224,7 +229,7 @@ priv fn settle_logs(c: Client, count: u64) {
         s.sent += count
         s.retry_at_ns = 0
         s.full_warned = false
-        s.batch_limit = std.num.min(s.batch_limit + 1, c.config.logs.max_batch_size)
+        if s.batch_limit < c.config.logs.max_batch_size { s.batch_limit += 1 }
     }
 }
 

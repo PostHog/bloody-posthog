@@ -52,6 +52,8 @@ pub struct LogRecord {
     priv attributes: Vec<Entry> = [],
     /// What the SDK knows by itself, which the record's own attributes win over.
     priv context: Vec<Entry> = [],
+    /// Whether `context` is among the attributes already, as `BeforeSend` sees them.
+    priv is_merged: bool = false,
     priv trace_id: str = "",
     priv span_id: str = "",
     priv trace_flags: Option<u32> = .None,
@@ -87,21 +89,21 @@ pub fn LogRecord.with_fields(move r: LogRecord, fields: [std.log.Field]) -> LogR
 
 /// Links the record to a person, as `posthogDistinctId`. A blank id is left out.
 pub fn LogRecord.with_distinct_id(move r: LogRecord, distinct_id: str) -> LogRecord {
-    put_context(mut r, "posthogDistinctId", distinct_id)
+    put_context(mut r, "posthogDistinctId", if blank(distinct_id) { .Null } else { text_value(distinct_id) })
     r
 }
 
 /// Links the record to a session and its replay, as `sessionId`. The id is the one that
 /// `posthog.get_session_id()` gives in the browser. A blank id is left out.
 pub fn LogRecord.with_session_id(move r: LogRecord, session_id: str) -> LogRecord {
-    put_context(mut r, "sessionId", session_id)
+    put_context(mut r, "sessionId", if blank(session_id) { .Null } else { text_value(session_id) })
     r
 }
 
 /// Lists the flags of `flags` that are on, as `feature_flags`. Sends no event.
 pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) -> LogRecord {
     let on = [text_value(f.key) for f in flags.records if is_on_value(f.value)]
-    if !on.is_empty() { put_entry(mut r.context, "feature_flags", .List { items: on.items }) }
+    put_context(mut r, "feature_flags", if on.is_empty() { .Null } else { .List { items: on.items } })
     r
 }
 
@@ -146,9 +148,22 @@ pub fn LogRecord.level(r: LogRecord) -> LogLevel { r.level }
 /// `sessionId`.
 pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value> { entry_value(r.attributes, key) }
 
-priv fn put_context(mut r: LogRecord, key: str, id: str) {
-    let _ = take_entry(mut r.context, key)
-    if !blank(id) { put_entry(mut r.context, key, text_value(id)) }
+/// Sets what the SDK knows, or removes it for `Null`. Once merged there is only the attribute to
+/// change, or a `BeforeSend` that replaces a person would leave the old one in place.
+priv fn put_context(mut r: LogRecord, key: str, move value: std.json.Value) {
+    if r.is_merged {
+        let _ = take_entry(mut r.attributes, key)
+        if !(value is .Null) { put_entry(mut r.attributes, key, move value) }
+    } else {
+        let _ = take_entry(mut r.context, key)
+        if !(value is .Null) { put_entry(mut r.context, key, move value) }
+    }
+}
+
+/// Puts the context among the attributes, where the record has none of its own.
+priv fn merge_context(mut r: LogRecord) {
+    for e in std.mem.take(mut r.context) { fill_entry(mut r.attributes, e.key, e.value.clone()) }
+    r.is_merged = true
 }
 
 priv fn is_on_value(value: Option<FlagValue>) -> bool {

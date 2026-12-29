@@ -415,7 +415,8 @@ pub struct LogsConfig {
     pub flush_interval_ms: u64 = 3_000,
     /// The most records in one request.
     pub max_batch_size: u64 = 100,
-    /// Records held in memory. Beyond it, the oldest are dropped.
+    /// Records held in memory, not counting the request being sent. Beyond it, the oldest are
+    /// dropped.
     pub max_queue_size: u64 = 10_000,
     /// The most records accepted in each `rate_window_ms`. More are dropped. 0 is no limit.
     pub rate_limit: u64 = 10_000,
