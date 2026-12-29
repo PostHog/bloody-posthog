@@ -410,7 +410,16 @@ pub fn main() -> u8 {
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
 - The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
 - The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
-- `SIGKILL`, which an out-of-memory kill uses, is not reported.
+- On Linux, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. See [Out of memory](#out-of-memory) for when it cannot be. Any other `SIGKILL` is not reported.
+
+#### Out of memory
+
+Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events` of the control group, rose in the last seconds. So a `kill -9` or a forced stop is not taken for one. There is no report:
+
+- When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. The kubelet setting `singleProcessOOMKill: true` turns it off. With systemd it is `OOMPolicy=kill`, which is not the default.
+- With control groups v1, and on macOS, where nothing says why the program was killed.
+
+An allocation that the system refuses, for example under `ulimit -v`, is a trap like any other and is reported everywhere.
 
 #### Without changing the program
 

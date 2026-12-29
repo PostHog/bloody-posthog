@@ -2,6 +2,11 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. Other `SIGKILL`s are still not reported. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
+- Changed: `posthog.SupervisorServices` includes `std.sys.Fs`. A `main` that provides `posthog.native.Live` does not change. A function that names the services of `supervise` one by one, or a test that provides them so, needs `std.sys.Fs` too.
+
 ## 0.12.0 - 2026-12-29
 
 - Changed: `client.logger` takes a `posthog.LoggerContext`, which has the `flags` and `trace` that `LogContext` had in 0.11.0. `LogContext` is for `posthog.LogsFor` and has the person and the session only. A call with named settings, such as `client.logger(distinct_id: id)`, does not change. Replace `LogContext { .. }` with `LoggerContext { .. }` where it is passed to `client.logger`.

@@ -19,6 +19,15 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Pay
             start("kill -ABRT $$PPID; sleep 5")
             0
         },
+        "kill" => {
+            start("kill -KILL $$PPID; sleep 5")
+            0
+        },
+        "oom" => {
+            let hog: Vec<Vec<u8>> = []
+            for i in 0..1024 { hog.push(Vec.filled<u8>(1 << 20, (i % 200 + 1).to_u8())) }
+            hog.len().to_u8()
+        },
         _ => 7,
     }
 }

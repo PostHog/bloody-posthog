@@ -1,12 +1,20 @@
 // Runs scripts/supervise as a real process and checks what `supervise` reports.
-// Usage: node scripts/test-supervise.mjs <supervised executable> <posthog-supervise executable>
+// Usage: node scripts/test-supervise.mjs <supervised executable> <posthog-supervise executable> [--oom]
+// `--oom` runs out of memory in services with a limit, which takes Linux, systemd and sudo.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { resolve as resolvePath } from "node:path";
 
 const events = [];
+let refusals = 0;
 const server = createServer(async (request, response) => {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
+  if (refusals > 0) {
+    refusals -= 1;
+    response.writeHead(503).end();
+    return;
+  }
   events.push(...JSON.parse(Buffer.concat(chunks)).batch);
   response.end('{"results":{}}');
 });
@@ -36,6 +44,7 @@ const cases = [
   ["trap", 101, ["bounds_check", "trap"]],
   ["failure", 1, ["supervised.PayError", "failure"]],
   ["abort", 134, ["SIGABRT", "signal"]],
+  ["kill", 137, null],
 ];
 for (const [how, status, expected] of cases) {
   const seen = await run(how);
@@ -59,6 +68,23 @@ for (const [when, early] of [["", undefined], [" after early output", "starting 
   check(`wrapped${when}: the program's own supervisor reports, once`,
     seen.status === 101 && seen.exceptions.length === 1 && !seen.stderr.includes("http_not_allowed"), seen);
   check(`wrapped${when}: no greeting shows`, seen.stderr.includes("started kept -\n") && !seen.stderr.includes("posthog-supervised"), seen);
+}
+
+if (process.argv.includes("--oom")) {
+  // By default systemd stops the rest of the service, the supervisor, right after the kill. The
+  // refusal makes the report take long enough for that.
+  const service = (...command) => ["sudo", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=stop", "-E", "MARK=kept",
+    "-E", `POSTHOG_HOST=http://127.0.0.1:${server.address().port}`, ...command.map((path) => resolvePath(path))];
+  for (const [name, command] of [["oom", [process.argv[2]]], ["wrapped oom", [process.argv[3], process.argv[2]]]]) {
+    refusals = 1;
+    const seen = await run("oom", service(...command));
+    const [exception] = seen.exceptions;
+    check(`${name}: one exception is reported`, seen.exceptions.length === 1 && exception.type === "OutOfMemory"
+      && exception.mechanism.type === "signal" && !exception.mechanism.handled, seen);
+  }
+  const killed = await run("kill", service(process.argv[2]));
+  check("kill in a service with a limit: nothing is reported", killed.status === 137 && killed.exceptions.length === 0, killed);
 }
 
 server.closeAllConnections();

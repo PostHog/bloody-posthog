@@ -54,7 +54,7 @@ jobs:
         run: |
           blood build supervised.main --release --symbols -o "$RUNNER_TEMP/supervised"
           blood build posthog_supervise.main -o "$RUNNER_TEMP/posthog-supervise"
-          node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised" "$RUNNER_TEMP/posthog-supervise"
+          node scripts/test-supervise.mjs "$RUNNER_TEMP/supervised" "$RUNNER_TEMP/posthog-supervise" ${{ runner.os == 'Linux' && '--oom' || '' }}
 
   web:
     name: WebAssembly
