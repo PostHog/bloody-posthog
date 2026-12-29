@@ -54,9 +54,10 @@ priv fn header_id(value: Option<str>) -> str {
 }
 
 /// Links the event to the person and the session of a request, where it has none of its own. An
-/// exception also gets the trace, as `$trace_id` and `$span_id`, unless it is captured inside a
-/// `std.Log` span of the `Logs` or `LogExceptions` layer: that span is closer to it than the one
-/// of the caller. A `$groupidentify` stays as it is, because it is not about a person.
+/// exception also gets the trace, as `$trace_id` and `$span_id`. Inside a `std.Log` span of the
+/// `Logs` or `LogExceptions` layer it gets that span instead of the one a request came from, but a
+/// span of this program that you pass wins. A `$groupidentify` stays as it is, because it is not
+/// about a person.
 ///
 ///     client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
 pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event {
@@ -118,16 +119,20 @@ pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): htt
         http.Client.open(req)?
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        if !is_tracing(client, config) { return http.Client.execute_all(reqs, max_in_flight) }
         let all = [traced(client, config, req) ?? copy_request(req) for req in reqs]
         http.Client.execute_all(all, max_in_flight)
     }
     ..
 }
 
+priv fn is_tracing(c: Client, config: TracingHeadersConfig) -> bool {
+    c.enabled && !is_outside(c) && !(config.tracing_headers.is_empty() && config.trace_propagation_targets.is_empty())
+}
+
 /// The request with its headers, or `None` when it stays as it is.
 priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> Option<http.ClientRequest> needs { std.sys.Clock, std.sys.Random } {
-    if !c.enabled || is_outside(c) { return .None }
-    if config.tracing_headers.is_empty() && config.trace_propagation_targets.is_empty() { return .None }
+    if !is_tracing(c, config) { return .None }
     let url = std.url.parse(req.url) ?? return .None
     let origin = url.origin()
     let ids = config.tracing_headers.any({ host => is_host(host, url.host) })
@@ -163,7 +168,8 @@ priv fn is_header_text(value: str) -> bool {
 }
 
 priv fn outgoing_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.sys.Clock, std.sys.Random } {
-    let .Some(span) = closest_span(c, given) else { return new_span(.None) }
+    let open = current_span(c)
+    let .Some(span) = if open is .Some { open } else { given } else { return new_span(.None) }
     // Only the sampled bit has a meaning in the version that is written.
     .Some(std.log.SpanContext { flags: span.flags & 1, ..span })
 }
