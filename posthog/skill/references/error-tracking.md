@@ -81,7 +81,7 @@ pub fn main() -> u8 {
 - `main` returns `u8`, and the block's last value is the status. A trap gives 101, a crash 128 plus the signal.
 - Events still queued in the program at the crash are lost. With `run` those are the last few seconds.
 - The report has no person and no log steps. Put what is true for the whole program in `defaults`.
-- On Linux with control groups v2, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. Other `SIGKILL`s are not reported.
+- On Linux with control groups v2, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. Other `SIGKILL`s are not reported, unless another process of the same control group ran out of memory in the ten seconds before.
 - **Kubernetes kills the whole container by default, the first copy too, so nothing is reported.** The kubelet setting `singleProcessOOMKill: true` changes that. systemd's `OOMPolicy=kill` does the same as Kubernetes, but is not its default.
 - The program's stderr is a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
 - On Windows and WebAssembly nothing is reported. Windows still runs the block. Do not call it on WebAssembly.

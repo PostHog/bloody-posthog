@@ -4,7 +4,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
-- Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. Other `SIGKILL`s are still not reported. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
+- Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. A `SIGKILL` for another reason is still not reported, unless another process of the same control group ran out of memory just before. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
 - Changed: `posthog.SupervisorServices` includes `std.sys.Fs`. A `main` that provides `posthog.native.Live` does not change. A function that names the services of `supervise` one by one, or a test that provides them so, needs `std.sys.Fs` too.
 
 ## 0.12.0 - 2026-12-29

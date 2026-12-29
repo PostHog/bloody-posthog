@@ -260,6 +260,30 @@ test "a kill for memory is one that Linux counted in the last seconds" {
     }
 }
 
+test "a kill while the count could not be read is not taken for a recent one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/\n")?
+        put_oom_kills("", 3)?
+        let kills = count_oom_kills()
+        std.sys.write_text("/sys/fs/cgroup/memory.events", "")?
+        for _ in 0..2 {
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+        }
+        put_oom_kills("", 4)?
+        assert !oom_kills_rose(kills)
+        // Works again once two reads succeeded.
+        for _ in 0..2 {
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            refresh_oom_kills(mut kills)
+        }
+        assert !oom_kills_rose(kills)
+        put_oom_kills("", 5)?
+        assert oom_kills_rose(kills)
+    }
+}
+
 test "without a count no kill is for memory" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert !oom_kills_rose(count_oom_kills())

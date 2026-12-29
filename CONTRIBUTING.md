@@ -26,6 +26,7 @@ scripts/test-migration.sh # rewrites a program written for 0.6.3, which it insta
 blood build supervised.main --release --symbols -o supervised
 blood build posthog_supervise.main -o posthog-supervise
 node scripts/test-supervise.mjs ./supervised ./posthog-supervise
+# on Linux with systemd and sudo, add --oom to run out of memory too
 ```
 
 The WebAssembly tests need Clang, `wasm-ld` and something to run in, listed in `scripts/test-web.mjs`:

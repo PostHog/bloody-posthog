@@ -34,7 +34,8 @@ priv fn refresh_oom_kills(mut k: OomKills) needs { std.sys.Fs, std.sys.Clock } {
     if now - k.read_at < OOM_READ_NS { return }
     k.read_at = now
     k.before = k.last
-    k.last = read_oom_kills(k.path) ?? k.last
+    // Nothing rises above this, so an older count never stands in for one that could not be read.
+    k.last = read_oom_kills(k.path) ?? std.u64.MAX
 }
 
 priv fn oom_kills_rose(k: OomKills) -> bool needs { std.sys.Fs } {
