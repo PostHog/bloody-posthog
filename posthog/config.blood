@@ -122,7 +122,8 @@ pub struct TracesConfig {
     pub flush_interval_ms: u64 = 5_000,
     /// Spans held in memory, including those being sent. New spans are dropped beyond it.
     pub max_queue_size: u64 = 2_048,
-    /// The most spans in one request, and the queued spans that trigger a flush.
+    /// The most spans in one request, and the queued spans that trigger a flush. At most
+    /// `max_queue_size`.
     pub max_export_batch_size: u64 = 512,
     /// Spans of the `Traces` layer that are open at the same time. More are not sent.
     pub max_live_spans: u64 = 10_000,
@@ -132,7 +133,8 @@ pub struct TracesConfig {
     pub max_attributes_per_span: u64 = 128,
     /// The first ones are kept.
     pub max_events_per_span: u64 = 128,
-    /// The most bytes of a text. The rest of it is cut off.
+    /// The most bytes of a text. The rest of it is cut off, but not of the ids of the person and the
+    /// session.
     pub max_attribute_value_length: u64 = 8_192,
 }
 

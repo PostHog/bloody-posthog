@@ -276,7 +276,8 @@ test "a span fits the limits, and keeps its person" {
         let spans = spans_of(trace_requests()[0])?
         let s = spans[0]
         assert s.name == "unknown" && [a.key.clone() for a in s.attributes] == ["a", "b", DISTINCT_ID] && s.dropped_attributes_count == 1
-        assert s.attributes[0].value == .Str("1234")
+        // Part of an id could be the id of someone else.
+        assert s.attributes[0].value == .Str("1234") && s.attributes[2].value == .Str("12345é")
         assert s.events.len() == 1 && s.dropped_events_count == 2 && s.events[0].attributes.len() == 128 && s.events[0].dropped_attributes_count == 2
         // The test clock stands at 0.
         assert s.start_time_unix_nano == 0 && s.end_time_unix_nano == 2_000 && s.events[0].time_unix_nano == 0
@@ -287,8 +288,9 @@ test "a span fits the limits, and keeps its person" {
 test "a full queue refuses new spans and says so once" {
     provide { Test } {
         let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_queue_size: 2 }))
-        capture_spans(c, 0, 2)
-        assert c.capture_span(otel_span("2")) == .QueueFull && c.capture_span(otel_span("3")) == .QueueFull
+        // As the layer does, which leaves the sending to others.
+        for i in 0..2u64 { assert submit_span(c, otel_span("$i")) == .Queued }
+        assert submit_span(c, otel_span("2")) == .QueueFull && submit_span(c, otel_span("3")) == .QueueFull
         assert Test.lost_spans() == [SpanLoss { count: 2, reason: .QueueFull }] && Test.warnings().len() == 1
         let report = c.flush()
         assert report.spans == SpansReport { sent: 2, lost: 0, queued: 0 }
@@ -507,5 +509,75 @@ test "an exception and a request inside a span name the span that is sent" {
         let requests = http.ClientStubCtrl.requests()
         assert requests[0].url == "https://orders.example.com/" && header(0, "traceparent") == ctx.to_traceparent()
         assert at(1, "batch/0/properties/$$span_id") == "\"${ctx.span_id.to_hex()}\"" && at(1, "batch/0/properties/$$trace_id") == "\"${ctx.trace_id.to_hex()}\""
+    }
+}
+
+test "a queue that an outage filled is sent again once the outage is over" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), ok("{}")]) } {
+        // The batch is larger than the queue, which must not keep it from being sent.
+        let c = Client.new(Config { traces: .Some(TracesConfig { max_queue_size: 1 }), ..traces_config() })
+        assert c.capture_span(otel_span("a")) == .Queued
+        assert c.capture_span(otel_span("b")) == .Queued && c.capture_span(otel_span("c")) == .QueueFull
+        std.sys.Clock.sleep(std.time.millis(30_000))
+        assert c.capture_span(otel_span("d")) == .Queued
+        assert c.shutdown().spans == SpansReport { sent: 0, lost: 0, queued: 0 }
+        assert [span_names(r)? for r in trace_requests()] == ["a", "b", "d"]
+    }
+}
+
+priv layer HideCards: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> {
+        if span.attribute("card") == .Some(text_value("4242")) { .None } else { .Some(span) }
+    }
+}
+
+test "BeforeSend sees the value that a repeated key is sent with" {
+    provide { Test } {
+        provide { HideCards } {
+            let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+            for (last, captured) in [("4242", SpanCaptured.Dropped), ("none", .Queued)] {
+                let span = otel_span("a")
+                span.attributes = [otel.Attribute.str("card", "4242"), otel.Attribute.str("card", last)]
+                if last == "4242" { span.attributes[0] = otel.Attribute.str("card", "none") }
+                assert c.capture_span(span) == captured
+            }
+            let _ = c.shutdown()
+            assert Test.spans().len() == 1 && Test.spans()[0].attribute("card") == .Some(text_value("none"))
+        }
+    }
+}
+
+/// A log whose spans all have the same id, each in the trace of its parent.
+priv layer SameIds: std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    fn begin_span(_level: std.log.Level, _target: str, parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let outer = parent?
+        .Some(std.log.SpanOpen.new(outer.child(std.log.SpanId.from_u64(1)?), .Some(outer.span_id), 0))
+    }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn overlap(client: Client, one: std.log.SpanContext, two: std.log.SpanContext) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        let first = std.Log.span_at(.Info, "", .Some(one), "first")
+        let second = std.Log.span_at(.Info, "", .Some(two), "second")
+        first.end()
+        second.end()
+    }
+}
+
+test "spans of two traces may have the same id" {
+    let one = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+    let two = std.log.SpanContext.parse_traceparent("00-1af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+    provide { Test, SameIds } {
+        let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+        overlap(c, one, two)
+        let _ = c.shutdown()
+        let spans = Test.spans()
+        assert [s.name.clone() for s in spans] == ["first", "second"]
+        assert spans[0].trace_id == one.trace_id.to_hex() && spans[1].trace_id == two.trace_id.to_hex()
     }
 }

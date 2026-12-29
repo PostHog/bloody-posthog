@@ -145,17 +145,19 @@ priv fn put_span_fields(mut data: otel.SpanData, fields: [std.log.Field]) {
     }
 }
 
-/// The attributes within the limits, and how many that cost. The earliest win. The ids that link a
-/// span to a person and a session do not count, or many attributes would cost that link.
+/// The attributes within the limits, and how many that cost. The earliest win, and the last value of
+/// a repeated key. The ids that link a span to a person and a session are left out of the limits:
+/// part of an id could be the id of someone else.
 priv fn bounded(attributes: Vec<otel.Attribute>, max: u32, max_length: u32) -> (Vec<otel.Attribute>, u32) {
     let kept: Vec<otel.Attribute> = []
     let dropped: u32 = 0
     let limit = max
     for a in attributes {
         if a.key.is_empty() { continue }
-        if a.key == DISTINCT_ID || a.key == SESSION_ID { limit = limit.saturating_add(1) }
+        let is_id = a.key == DISTINCT_ID || a.key == SESSION_ID
+        if is_id { limit = limit.saturating_add(1) }
         let value = if a.value is .Float(n) { if n.is_finite() { a.value.clone() } else { attr_of(float_value(n)) ?? continue } } else { a.value.clone() }
-        if !otel.upsert_attribute(mut kept, a.key, value, limit, max_length) { dropped += 1 }
+        if !otel.upsert_attribute(mut kept, a.key, value, limit, if is_id { 0 } else { max_length }) { dropped += 1 }
     }
     (kept, dropped)
 }
@@ -164,6 +166,12 @@ priv fn fit_part(mut attributes: Vec<otel.Attribute>, mut dropped_count: u32, ma
     let (kept, dropped) = bounded(attributes, MAX_PART_ATTRIBUTES, max_length)
     attributes = kept
     dropped_count = dropped_count.saturating_add(dropped)
+}
+
+/// Leaves one value for each key, so that `BeforeSend` sees the one that is sent.
+priv fn without_repeats(attributes: Vec<otel.Attribute>) -> Vec<otel.Attribute> {
+    let (kept, _) = bounded(attributes, std.u32.MAX, 0)
+    kept
 }
 
 /// Makes the span fit the limits, and repairs what would make PostHog refuse its whole request.
@@ -222,9 +230,15 @@ pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool { c == .Queued }
 /// fills the queue to `TracesConfig.max_export_batch_size` sends it before returning, unless `run`
 /// or `with_background_flush` does it on another task.
 pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services } {
+    // An outage can leave the queue full, and then no span is accepted that would send it.
+    send_spans_if_due(c)
     let captured = submit_span(c, move span)
-    if captured == .Queued && !wake_background(c, .Traces) && is_due(c, .Traces) { flush_automatically(c, .Traces) }
+    if captured == .Queued { send_spans_if_due(c) }
     captured
+}
+
+priv fn send_spans_if_due(c: Client) needs { Services } {
+    if !wake_background(c, .Traces) && is_due(c, .Traces) { flush_automatically(c, .Traces) }
 }
 
 /// The spans of the client since it was made: `sent`, `queued` now, and `lost`, which counts every
@@ -242,6 +256,9 @@ priv fn submit_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs {
     let .Some(config) = tracing(c) else { return .Disabled }
     let context = span.context.clone()
     let parent = span.parent_span_id
+    span.attributes = without_repeats(span.attributes)
+    for i in 0..span.events.len() { span.events[i].attributes = without_repeats(span.events[i].attributes) }
+    for i in 0..span.links.len() { span.links[i].attributes = without_repeats(span.links[i].attributes) }
     let .Some(SpanRecord { data }) = BeforeSend.before_send_span(SpanRecord { data: move span }) else {
         report_debug(c, "BeforeSend dropped a span")
         return .Dropped
@@ -284,6 +301,11 @@ priv struct LiveSpan {
     start_ns: u64,
 }
 
+/// The key of a span in `TraceState.live`: only its ids, which are unique together.
+priv fn live_key(trace_id: std.log.TraceId, span_id: std.log.SpanId) -> std.log.SpanContext {
+    std.log.SpanContext { trace_id, span_id, flags: 0, is_remote: false }
+}
+
 /// Starts to record the span `ctx`, and returns whether there was room for it.
 priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent_id: Option<std.log.SpanId>, is_remote: bool, name: str, fields: [std.log.Field]) -> bool
     needs { Services } {
@@ -295,20 +317,18 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
         data.start_time_unix_nano = wall_ns
         // On the clock of its parent, so that it does not seem to begin before it.
         if parent_id is .Some(id) {
-            if s.live.get_view(id.as_u64()) is .Some(p) {
-                if p.data.context.span.trace_id == ctx.trace_id { data.start_time_unix_nano = p.data.start_time_unix_nano + std.u64.saturating_sub(now, p.start_ns) }
-            }
+            if s.live.get_view(live_key(ctx.trace_id, id)) is .Some(p) { data.start_time_unix_nano = p.data.start_time_unix_nano + std.u64.saturating_sub(now, p.start_ns) }
         }
         let evicted: u64 = 0
         if s.live.len() >= config.max_live_spans {
             let max_age_ns = std.u64.saturating_mul(config.max_span_age_ms, 1_000_000)
-            let old: Vec<u64> = []
+            let old: Vec<std.log.SpanContext> = []
             s.live.for_each({ id, open => if std.u64.saturating_sub(now, open.start_ns) >= max_age_ns { old.push(id) } })
             for id in old { let _ = s.live.remove(id) }
             evicted = old.len()
         }
         let began = s.live.len() < config.max_live_spans
-        if began { let _ = s.live.insert(ctx.span_id.as_u64(), LiveSpan { data: move data, start_ns: now }) }
+        if began { let _ = s.live.insert(live_key(ctx.trace_id, ctx.span_id), LiveSpan { data: move data, start_ns: now }) }
         let lost = evicted + (if began { 0 } else { 1 })
         let first = lost > 0 && !s.live_warned
         if lost > 0 { s.live_warned = true }
@@ -327,7 +347,7 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
 /// Queues the span `ctx`, if `begin_live` recorded its beginning.
 priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus, fields: [std.log.Field]) needs { Services } {
     let now = std.sys.Clock.now()
-    let .Some(LiveSpan { data, start_ns }) = c.traces.with({ mut s => s.live.remove(ctx.span_id.as_u64()) }) else { return }
+    let .Some(LiveSpan { data, start_ns }) = c.traces.with({ mut s => s.live.remove(live_key(ctx.trace_id, ctx.span_id)) }) else { return }
     put_span_fields(mut data, fields)
     data.end_time_unix_nano = data.start_time_unix_nano + std.u64.saturating_sub(now, start_ns)
     data.status = match status { .Unset => .Unset, .Ok => .Ok, .Error => .Error("") }

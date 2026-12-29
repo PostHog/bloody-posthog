@@ -6,8 +6,8 @@ priv const TRACES_PATH: str = "/i/v1/traces"
 priv struct TraceState {
     queue: std.VecDeque<otel.SpanData>,
     in_flight: u64 = 0,
-    /// The spans that have not ended, by their id.
-    live: Map<u64, LiveSpan> = Map.new(),
+    /// The spans that have not ended, by `live_key`.
+    live: Map<std.log.SpanContext, LiveSpan> = Map.new(),
     /// The most spans in the next request, which a 413 lowers for a while.
     batch_limit: u64,
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
@@ -40,6 +40,8 @@ priv fn complete_traces(move t: TracesConfig, logs: LogsConfig) -> TracesConfig 
     if t.flush_interval_ms == 0 { t.flush_interval_ms = defaults.flush_interval_ms }
     if t.max_export_batch_size == 0 { t.max_export_batch_size = defaults.max_export_batch_size }
     if t.max_queue_size == 0 { t.max_queue_size = defaults.max_queue_size }
+    // The depth of the queue is what triggers a send, so a larger batch would never go out.
+    t.max_export_batch_size = std.num.min(t.max_export_batch_size, t.max_queue_size)
     if t.max_live_spans == 0 { t.max_live_spans = defaults.max_live_spans }
     if t.max_span_age_ms == 0 { t.max_span_age_ms = defaults.max_span_age_ms }
     if t.max_attributes_per_span == 0 { t.max_attributes_per_span = defaults.max_attributes_per_span }
