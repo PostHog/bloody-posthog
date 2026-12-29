@@ -393,16 +393,24 @@ priv const STUCK_GRACE_MS: u64 = 1_000
 priv enum Taken {
     /// This task may send, and calls `end_turn` after.
     Granted,
-    /// Called by the HTTP client or clock of a send, which would wait for itself. That send, or
-    /// the next one, takes what is queued.
+    /// Called by the HTTP client or clock of a send, which would wait for itself, or for a send
+    /// that waits for it. That send, or the next one, takes what is queued.
     Nested,
     GaveUp,
 }
 
+priv fn holds(l: Lane, job: u64) -> bool { l.turn.with { mut t => t.sender == job } }
+
 /// Waits until no other task sends on `l`.
 priv fn take_turn(c: Client, l: Lane) -> Taken {
     let job = std.tasks.job_id()
-    if l.turn.with({ mut t => t.sender == job }) { return .Nested }
+    if holds(l, job) { return .Nested }
+    // Two sends that wait for each other's lane would never end.
+    if holds(c.events_lane, job) || holds(c.logs_lane, job) {
+        if !l.sending.try_acquire(1) { return .Nested }
+        l.turn.with { mut t => t.sender = job }
+        return .Granted
+    }
     // A cancelled task must not wait for another task's retries, nor the only thread for itself.
     let seen = l.turn.with { mut t => t.progress }
     let still_ms: u64 = 0
@@ -551,14 +559,18 @@ priv fn stop_background(c: Client, stop_at_ns: std.sync.Atomic<u64>, stopped: st
 }
 
 /// Wakes the background flush until it has stopped, and returns whether it did in the `left`
-/// milliseconds, from which it takes the time it waited. The
-/// worker of another scope may take a wake, so one is not enough.
-priv fn wait_for_stop(l: Lane, stopped: std.sync.Semaphore, mut left: u64) -> bool {
+/// milliseconds, from which it takes the time it waited. The worker of another scope may take a
+/// wake, so one is not enough.
+priv fn wait_for_stop(l: Lane, stopped: std.sync.Semaphore, mut left: u64) -> bool needs { std.sys.Clock } {
     // Longer each time, because every wait runs a little late.
     loop (again: u64 = WAKE_AGAIN_MS) {
         let _ = l.wake.try_send(())
         let slice = std.num.min(left, again)
-        if stopped.acquire_timeout(1, std.time.millis(slice.to_i64())) { return true }
+        let timer = std.time.Timer.start()
+        if stopped.acquire_timeout(1, std.time.millis(slice.to_i64())) {
+            left = left - std.num.min(timer.elapsed_ms(), slice)
+            return true
+        }
         left = left - slice
         if left == 0 { return false }
         continue(std.num.min(again * 2, 1_000))

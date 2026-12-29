@@ -96,7 +96,8 @@ priv fn is_within_rate(c: Client) -> bool needs { Services } {
     if limit == 0 || window_ns == 0 { return true }
     let now = std.sys.Clock.now()
     let (within, warn) = c.logs.with { mut s =>
-        if now < s.window_start_ns || now - s.window_start_ns >= window_ns {
+        // Another task may have read the clock later and got here first.
+        if std.u64.saturating_sub(now, s.window_start_ns) >= window_ns {
             s.window_start_ns = now
             s.window_count = 0
             s.window_warned = false
@@ -115,11 +116,12 @@ priv fn is_within_rate(c: Client) -> bool needs { Services } {
 }
 
 /// Takes the next request's records off the queue, up to the one numbered `end`: at most
-/// `batch_limit`, and under the byte target unless a single record is larger.
-priv fn take_logs(c: Client, end: u64) -> Vec<QueuedLog> {
+/// `batch_limit`, and within the byte target together with the `envelope_bytes` around them, unless
+/// a single record is larger.
+priv fn take_logs(c: Client, end: u64, envelope_bytes: u64) -> Vec<QueuedLog> {
     c.logs.with { mut s =>
         let batch: Vec<QueuedLog> = []
-        let bytes: u64 = 0
+        let bytes = envelope_bytes
         while batch.len() < s.batch_limit {
             let size = if s.queue.front() is .Some(r) { if r.number < end { r.json.len() + 1 } else { break } } else { break }
             if !batch.is_empty() && bytes + size > LOGS_BYTES_TARGET { break }
@@ -166,12 +168,13 @@ priv fn send_logs(c: Client, deadline: Deadline, trigger: Trigger) -> Option<Los
 
 priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut said: Vec<str>) -> Option<LossReason> needs { Services } {
     let end = c.logs.with { mut s => s.next }
+    let envelope_bytes = logs_envelope(c.config.logs, []).len()
     let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
     loop (attempt: u64 = 1) {
         if c.logs.with({ mut s => s.queue.is_empty() }) { return .None }
         if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
         if left_ms(deadline) == 0 { return .Some(.ShutdownTimeout) }
-        let batch = take_logs(c, end)
+        let batch = take_logs(c, end, envelope_bytes)
         if batch.is_empty() { return .None }
         let count = batch.len()
         let plain = logs_envelope(c.config.logs, batch)

@@ -338,7 +338,7 @@ test "requests stay under the size limit" {
         for _ in 0..5 { c.capture_log(LogRecord.new(text)) }
         assert c.shutdown().logs.sent == 5
         assert http.ClientStubCtrl.request_count() == 3
-        for i in 0..3u64 { assert sent(i).len() < LOGS_BYTES_TARGET + 1_000 }
+        for i in 0..3u64 { assert sent(i).len() <= LOGS_BYTES_TARGET }
     }
 }
 
@@ -526,5 +526,85 @@ test "a program's test reads the records that arrived" {
         assert logs[1].level == .Fatal && logs[1].attribute("tags") == .Some(json(r#"["x",{"y":1.5}]"#))
         assert logs[0].resource.get("service.name")? == .Str { value: "checkout" }
         assert Test.events().is_empty() && Test.warnings().is_empty()
+    }
+}
+
+/// Flushes the client inside each request, once requests for events and for logs are both under way.
+priv layer FlushesInside(client: Client, arrived: std.sync.Atomic<u64>): http.Client needs { http.Client, Services } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = arrived.fetch_add(1, .AcqRel)
+        while arrived.load(.Acquire) < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let _ = client.flush()
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn flush_both(client: Client, arrived: std.sync.Atomic<u64>) needs { Services, std.tasks.Tasks } {
+    provide { FlushesInside(client, arrived) } {
+        scope {
+            let events = fork { let _ = send_queue(client, deadline_in(std.u64.MAX), .Asked) }
+            let logs = fork { let _ = send_logs(client, deadline_in(std.u64.MAX), .Asked) }
+            std.tasks.Task.join_ok(move events)
+            std.tasks.Task.join_ok(move logs)
+        }
+    }
+}
+
+@timeout(ms: 5_000)
+test "requests for events and logs that both flush do not wait for each other" {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
+        let _ = c.capture(named("A"))
+        c.capture_log(LogRecord.new("a"))
+        let arrived = std.sync.Atomic.new(0u64)
+        flush_both(c, arrived)
+        assert http.ClientStubCtrl.request_count() == 2
+        assert c.shutdown().is_complete()
+    }
+}
+
+/// A clock whose monotonic time is `at_ns`.
+priv layer Now(at_ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { at_ns }
+    ..
+}
+
+test "a task that read the clock late does not start the rate window again" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1, rate_window_ms: 1_000 }, ..config() })
+        provide { Now(2_000_000_000) } { log_texts(c, 0, 1) }
+        provide { Now(1_999_999_999) } { log_texts(c, 1, 2) }
+        provide { Now(2_000_000_001) } { log_texts(c, 2, 3) }
+        let _ = c.shutdown()
+        assert bodies(0) == "0"
+    }
+}
+
+test "a wait that succeeds takes its time from the shared timeout" {
+    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(config())
+        let stopped = std.sync.Semaphore.new(0)
+        let left: u64 = 2_000
+        scope {
+            // Inside the wait that lasts from 310 to 630 ms.
+            let worker = fork { std.sys.Clock.sleep(std.time.millis(550)); stopped.release(1) }
+            assert wait_for_stop(c.events_lane, stopped, mut left)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert left <= 1_500
+        let _ = c.shutdown()
+    }
+}
+
+test "the size limit counts what describes the program" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let resource_attributes = LogAttributes.new().with("notes", std.text.from_utf8_lossy(Vec.filled<u8>(300_000, 'x')))
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let text = std.text.from_utf8_lossy(Vec.filled<u8>(400_000, 'x'))
+        for _ in 0..2 { c.capture_log(LogRecord.new(text)) }
+        assert c.shutdown().logs.sent == 2
+        assert http.ClientStubCtrl.request_count() == 2
+        for i in 0..2u64 { assert sent(i).len() <= LOGS_BYTES_TARGET }
     }
 }
