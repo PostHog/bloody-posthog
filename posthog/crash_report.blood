@@ -18,12 +18,15 @@ priv struct CrashReport {
 ///
 ///     blood trap: bounds_check in app:app.index at main.blood:6: index 9 out of bounds for len 2
 ///     blood crash: SIGSEGV (signal 11) addr=0x0
+///     blood crash: exception 0xc0000005 pc=0x7ff6a1b2c3d4
 ///     blood failure: app.PayError
 ///
 /// A program killed for its memory prints nothing, so `oom_killed` says that the system did that.
 priv fn read_crash_report(stderr: str, exit: std.sys.Exit, oom_killed: bool = false) -> Option<CrashReport> {
     match exit {
         .Code { code: 101 } => {
+            // Windows programs end with the same status after a crash.
+            if ends_in_exception(stderr) { return read_exception(stderr) }
             let (line, frames) = last_report(stderr, "blood trap: ") ?? return .None
             let (kind, rest) = split_once(line, " in ")
             let (place, detail) = split_once(rest, ": ")
@@ -59,6 +62,37 @@ priv fn read_crash(stderr: str, number: u8) -> Option<CrashReport> {
         report.frames = frames.clone()
     }
     .Some(report)
+}
+
+priv const EXCEPTION: str = "blood crash: exception 0x"
+
+priv fn ends_in_exception(stderr: str) -> bool {
+    let found = false
+    for line in stderr.lines() {
+        if line.starts_with(EXCEPTION) { found = true } else if line.starts_with("blood trap: ") { found = false }
+    }
+    found
+}
+
+/// Reads the crash of a Windows program, which has an exception code instead of a signal.
+priv fn read_exception(stderr: str) -> Option<CrashReport> {
+    let (line, frames) = last_report(stderr, EXCEPTION) ?? return .None
+    let (code, _) = split_once(line, " ")
+    // The rest of the line is an address, which differs from one run to the next.
+    let kind = exception_name(code)
+    .Some(CrashReport { kind: kind.clone(), value: "$kind (0x$code)", mechanism: "exception", source: "blood.crash", frames })
+}
+
+priv fn exception_name(code: str) -> str {
+    match code {
+        "80000003" => "EXCEPTION_BREAKPOINT",
+        "c0000005" => "EXCEPTION_ACCESS_VIOLATION",
+        "c0000006" => "EXCEPTION_IN_PAGE_ERROR",
+        "c000001d" => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        "c0000094" => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        "c00000fd" => "EXCEPTION_STACK_OVERFLOW",
+        _ => "EXCEPTION_0x$code",
+    }
 }
 
 /// Signals that mean a bug. Others, such as `SIGTERM` and `SIGKILL`, end a program from outside:
@@ -107,16 +141,20 @@ priv fn last_report(stderr: str, prefix: str) -> Option<(str, Vec<StackFrame>)> 
     .Some((lines[start][prefix.len()..lines[start].len()].clone(), frames))
 }
 
-/// Reads `  #1 app_app.main (0x100ff5e20)` or `  #3 0x19799cf8c`.
+/// Reads `  #1 app_app.main (0x100ff5e20)` or `  #3 0x19799cf8c`, and on Windows
+/// `  #1 app_app.main + 0x1c (0x7ff6a1b2c3d4)` or `  #3 app.exe+0x520c (0x7ff6a1b2520c)`.
 priv fn read_frame(line: str) -> Option<StackFrame> {
     let (_, text) = split_once(line[3..line.len()].clone(), " ")
     let (symbol, hex) = split_once(text, " (0x")
-    if hex.is_empty() { symbol = "" }
+    let on_windows = symbol.contains(" + 0x")
+    if on_windows { symbol = split_once(symbol, " + 0x").0 }
+    if hex.is_empty() || symbol.contains("+0x") { symbol = "" }
     let address = frame_address(if hex.is_empty() { text } else { "0x$hex" }) ?? return .None
     if address == std.u64.MAX { return .None }
     let function = function_name(symbol)
     // An instance of a generic function, which has a hash, may have the program's code inlined.
-    let in_app = !is_system(symbol) || function != symbol
+    // Windows also names its own functions, which have no namespace.
+    let in_app = (!is_system(symbol) || function != symbol) && (!on_windows || symbol.contains("."))
     // The runtime prints the address of each call, and PostHog reads each as the one after.
     .Some(StackFrame { address: address + 1, function, in_app })
 }

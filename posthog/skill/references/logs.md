@@ -40,7 +40,7 @@ client.capture_log(
 
 - The level is `.Info` without `with_level`. A blank text is not sent.
 - `with` takes any `std.Json` value, and leaves the attribute out for `null`. For a float that may be NaN or infinite use `with_float`, which sends those as the text `NaN` or `Infinity`, as `with_fields` and the logger do. `with` sends `[Unserializable]` for them, and leaves them out inside a list or struct.
-- `with_trace(span)` takes a `std.log.SpanContext`, for example from `std.log.SpanContext.parse_traceparent(header)`. `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
+- `with_trace(span)` takes a `std.log.SpanContext`, for example the `trace` that `posthog.TracingContext.read` found in a request: [tracing-headers.md](tracing-headers.md). `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
 - Attributes set with `with` win over what `with_distinct_id`, `with_session_id` and `with_flags` set.
 
 ## `std.Log`

@@ -182,7 +182,7 @@ priv fn drawn_text(mut t: std.Tape) -> str {
     let pieces = [
         "blood trap: ", "blood crash: ", "blood failure: ", "backtrace:", "hint: ", "\n", "\n  #", "  [... 2 frames repeated ...]", " in ", " at ", ": ", ":", " ",
         " (expr ", " (0x", "0x", ")", "ffffffffffffffff", "99999999999999999999", "7", "_36f0", "demo:demo.work", "demo_demo.work", "demo_demo.main", "main.blood:4", "é", "\u{0}",
-        "a_name_of_sixty_four_bytes_é_a_name_of_sixty_four_bytes_a_name_ab", "utf8_boundary", "__blood_rt_trap", "std.rt.x",
+        " + 0x", "+0x", "a_name_of_sixty_four_bytes_é_a_name_of_sixty_four_bytes_a_name_ab", "utf8_boundary", "__blood_rt_trap", "std.rt.x",
     ]
     let out = ""
     for _ in 0..t.pick(40) { out.push(pieces[t.pick(pieces.len())]) }
@@ -298,6 +298,31 @@ test "without a count no kill is for memory" {
     }
 }
 
+test "a crash on Windows is read from the exception code" {
+    let text = "blood crash: exception 0xc0000005 pc=0x7ff6a1b25200\nbacktrace:\n  #0 a_a.f + 0x1c (0x10)\n  #1 a.exe+0x520c (0x20)\n  #2 dispatch_exception + 0x54d (0x30)\n"
+    let r = read_crash_report(text, .Code { code: 101 }) ?? CrashReport { kind: "", value: "", mechanism: "", source: "" }
+    assert r.kind == "EXCEPTION_ACCESS_VIOLATION" && r.value == "EXCEPTION_ACCESS_VIOLATION (0xc0000005)"
+    assert r.mechanism == "exception" && r.source == "blood.crash"
+    assert [f.function.clone() for f in r.frames] == ["a.f", "", "dispatch_exception"]
+    assert [f.address for f in r.frames] == [0x11, 0x21, 0x31]
+    assert r.frames[0].in_app && !r.frames[2].in_app
+    for (code, kind) in [("80000003", "EXCEPTION_BREAKPOINT"), ("c0000006", "EXCEPTION_IN_PAGE_ERROR"), ("c000001d", "EXCEPTION_ILLEGAL_INSTRUCTION"),
+        ("c0000094", "EXCEPTION_INT_DIVIDE_BY_ZERO"), ("c00000fd", "EXCEPTION_STACK_OVERFLOW"), ("e06d7363", "EXCEPTION_0xe06d7363")] {
+        assert exception_name(code) == kind
+    }
+    // The one that ended the program is the last. The other may be of a program that it ran.
+    let trap = "blood trap: integer_overflow in demo:demo.work at main.blood:4\n"
+    assert read_crash_report("$trap$text", .Code { code: 101 }).map({ move r => r.kind.clone() }) == .Some("EXCEPTION_ACCESS_VIOLATION")
+    assert read_crash_report("$text$trap", .Code { code: 101 }).map({ move r => r.kind.clone() }) == .Some("integer_overflow")
+    assert read_crash_report(text, .Code { code: 1 }).is_none()
+}
+
+test "a trap on Windows is put on the frame of its function" {
+    let trap = "bounds_check in demo:demo.work at main.blood:4"
+    assert trap_frames(trap, "  #0 __blood_trap_bounds + 0x4 (0x10)\n  #1 demo_demo.work + 0x20 (0x20)\n  #2 mainCRTStartup + 0x9 (0x30)\n")
+        == "0x11 __blood_trap_bounds system, 0x21 demo.work main.blood:4, 0x31 mainCRTStartup system"
+}
+
 test "an uncaught failure is read by name" {
     assert read_crash_report("x\nblood failure: app.PayError\n", .Code { code: 1 })
         == .Some(CrashReport { kind: "app.PayError", value: "uncaught app.PayError", mechanism: "failure", source: "blood.failure" })
@@ -382,14 +407,11 @@ test "the end of another program is reported without this program's image" {
     }
 }
 
-test "a program that is only run keeps its environment" {
+test "a watched program is told so, and always prints its backtrace" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Env.Test, std.sys.SystemProcess } {
         std.sys.Env.Test.set("BLOOD_BACKTRACE", "7")
-        let script = "[ -z \"$$POSTHOG_WRAPPED\" ] && exit \"$${BLOOD_BACKTRACE:-1}\""
-        assert run_only(std.sys.argv_command(["/bin/sh", "-c", script]))? == 7
-        // A watched program is told so, and always prints its backtrace.
-        let watched = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), .Some(WRAPPED), .Inherit)?
+        let watched = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), WRAPPED, .Inherit)?
         assert exit_status(watched.wait()?) == 11
     }
 }

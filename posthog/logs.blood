@@ -333,8 +333,6 @@ priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Fie
 ///         provide { posthog.Logs(client) } { serve() }
 ///     }
 pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
-    let spans: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<OpenSpan>>>> = std.sync.Shared.new_mutex<Map<u64, Vec<OpenSpan>>>(Map.new())
-
     fn enabled(level: std.log.Level, target: str) -> bool {
         // `std.Log` asks the same for a span, which records of a higher level inside it need.
         (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
@@ -343,86 +341,18 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
         if !client.enabled || log_level(level) < client.config.logs.layer_min_level { return }
         // Logged by the HTTP client or `Reporter`: see `call_out`.
-        if client.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
+        if is_outside(client) { return }
         let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
         if !blank(target) { put_entry(mut record.context, "log_target", text_value(target)) }
-        let span = if ctx is .Some { ctx } else { current_span(spans) }
+        let span = if ctx is .Some { ctx } else { current_span(client) }
         if span is .Some(found) { record = record.with_trace(found) }
         // Sending here would wait for the network, and for itself when the HTTP client logs.
         if submit_log(client, move record) == .Queued { let _ = wake_background(client, .Logs) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let outer = if parent is .Some { parent } else { current_span(spans) }
-        let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
-        match move below {
-            .Some(open) => {
-                push_span(spans, OpenSpan { ctx: open.ctx, is_below: true })
-                .Some(move open)
-            },
-            .None => {
-                if !client.enabled { return .None }
-                // The log underneath keeps no spans, so this one gets its ids here.
-                let ctx = new_span(outer) ?? return .None
-                let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
-                push_span(spans, OpenSpan { ctx, is_below: false })
-                .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
-            },
-        }
+        open_span(client, level, target, parent, name, fields)
     }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        if pop_span(spans, open.ctx) { std.Log.end_span(move open, status, fields) }
-        else { let _ = std.log.SpanOpen.into_parts(move open) }
-    }
-}
-
-/// A span of the `Logs` layer that has not ended.
-@derive(Copy)
-priv struct OpenSpan {
-    ctx: std.log.SpanContext,
-    /// Whether the log underneath opened it, and has to end it.
-    is_below: bool,
-}
-
-/// The innermost open span of this task.
-priv fn current_span(spans: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<OpenSpan>>>>) -> Option<std.log.SpanContext> {
-    let job = std.tasks.job_id()
-    std.sync.Shared.with_mutex(spans, { mut s =>
-        let .Some(open) = s.get_view(job) else { return .None }
-        if open.is_empty() { .None } else { .Some(open[open.len() - 1].ctx) }
-    })
-}
-
-priv fn push_span(spans: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<OpenSpan>>>>, span: OpenSpan) {
-    let job = std.tasks.job_id()
-    std.sync.Shared.with_mutex(spans, { mut s =>
-        let open = s.remove(job) ?? []
-        open.push(span)
-        s.insert(job, move open)
-    })
-}
-
-/// Forgets the span, and returns whether the log underneath has to end it.
-priv fn pop_span(spans: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<OpenSpan>>>>, ctx: std.log.SpanContext) -> bool {
-    let job = std.tasks.job_id()
-    std.sync.Shared.with_mutex(spans, { mut s =>
-        let is_below = true
-        let open = s.remove(job) ?? []
-        // Spans usually end in the reverse of the order they began in.
-        let i = open.len()
-        while i > 0 && open[i - 1].ctx != ctx { i -= 1 }
-        if i > 0 && open.try_remove(i - 1) is .Some(found) { is_below = found.is_below }
-        if !open.is_empty() { s.insert(job, move open) }
-        is_below
-    })
-}
-
-/// A new span inside `outer`, or in a trace of its own.
-priv fn new_span(outer: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.sys.Clock, std.sys.Random } {
-    let span_id = std.log.SpanId.from_hex(new_uuid().replace("-", "")[16..]) ?? return .None
-    if outer is .Some(parent) { return .Some(parent.child(span_id)) }
-    let trace_id = std.log.TraceId.from_hex(new_uuid().replace("-", "")) ?? return .None
-    // Sampled, or the services that the program passes the trace to would not record their part.
-    .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { close_span(client, move open, status, fields) }
 }
 
 /// Wraps the `std.Log` underneath and links every record to the person and the session of

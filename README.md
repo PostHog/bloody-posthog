@@ -266,7 +266,7 @@ client.capture_log(
 | `with_level(level)` | the level, which is `.Info` without it |
 | `with_distinct_id(id)`, `with_session_id(id)` | the person and the session, as `posthogDistinctId` and `sessionId` |
 | `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
-| `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from `std.log.SpanContext.parse_traceparent` |
+| `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from a request: see [Tracing headers](#tracing-headers) |
 
 To send what your program already logs with `std.Log`, provide the `posthog.Logs` layer in a function that takes the client. Every record still reaches the log underneath:
 
@@ -344,6 +344,59 @@ layer RedactLogs: posthog.BeforeSend {
     }
 }
 ```
+
+### Tracing headers
+
+Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` carry the person and the browser session, which `posthog-js` sends to the hosts in its `tracing_headers`. The W3C `traceparent` carries the trace. The programs below also depend on Blood's `http` package.
+
+**Read them** from a request with the function that your server has for a header:
+
+```blood
+fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
+    let tracing = posthog.TracingContext.read() { name => request.header(name) }
+    provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
+        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
+        defer span.end()
+        std.Log.info("checkout started")
+        let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+    }
+}
+```
+
+- `with_tracing` gives an event the person and the session, unless it has its own. An event without either is sent without a person profile.
+- The span continues the caller's trace, so the log records inside it are in the same trace as those of the caller. Without spans, pass the trace on yourself: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
+- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
+- **Anyone can send these headers.** Never use them to decide who somebody is or what they may do. When you know the person, set the distinct id yourself.
+
+**Send them** with the `posthog.TracingHeaders` layer around the requests to your own services:
+
+```blood
+fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) -> http.ClientResponse
+    needs { posthog.Services } fails { http.ClientError } {
+    provide {
+        posthog.TracingHeaders(client,
+            context: tracing,
+            tracing_headers: ["orders.example.com"],
+            trace_propagation_targets: ["https://orders.example.com"],
+        )
+    } {
+        http.Client.execute(http.ClientRequest.get("https://orders.example.com/v1/orders"))?
+    }
+}
+```
+
+| Field | |
+| --- | --- |
+| `context` | the person, the session and the trace to pass on |
+| `tracing_headers` | the hosts that get the person and the session |
+| `trace_propagation_targets` | the hosts that get a `traceparent`. With a scheme, such as `https://api.example.com:8443`, that origin only |
+
+- Both lists are empty by default, and match a host exactly, without its subdomains. Requests to other hosts stay as they are.
+- The `traceparent` is the open `std.Log` span, then the trace of `context`, then a new trace for each request. One that the request already has stays.
+- The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.
+- To follow redirects, provide `http.Client.Redirects` inside `posthog.TracingHeaders`, so that the host of each redirect is checked too.
+
+The SDK does not send spans, and does not read or pass on `tracestate`.
 
 ### Errors from your log
 
@@ -431,7 +484,7 @@ pub fn main() -> u8 {
 Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events` of the control group, rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in about the ten seconds before a `kill -9`, the report is wrong. There is no report:
 
 - When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. The kubelet setting `singleProcessOOMKill: true` turns it off. With systemd it is `OOMPolicy=kill`, which is not the default.
-- With control groups v1, and on macOS, where nothing says why the program was killed.
+- With control groups v1, and on macOS and Windows, where nothing says why the program was killed.
 
 An allocation that the system refuses, for example under `ulimit -v`, is a trap like any other and is reported everywhere.
 
@@ -467,14 +520,16 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
-Stack traces work on macOS and on Linux with glibc, with `posthog.native.Live`.
+Stack traces with uploaded symbols work on macOS and on Linux with glibc, with `posthog.native.Live`.
 
 ### Error tracking on Windows
 
 Only error tracking is limited on Windows:
 
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program, with its environment as it is.
+- `supervise` and `posthog-supervise` report traps, crashes and uncaught failures, but with only the frames that have a name: the function that trapped, and in a program built with `--symbols` and run next to its PDB file, those that led to it. Uploaded symbols are not used.
+- A crash has the name of its exception, such as `EXCEPTION_ACCESS_VIOLATION`, and the status 101 that Blood gives it. A program that Windows ends without an exception handler, such as for a corrupted heap, has the status 128 plus the closest signal.
+- Windows has no signals to pass on. Ending the first copy ends the second too, and Ctrl-C reaches both.
 
 ### Default properties
 

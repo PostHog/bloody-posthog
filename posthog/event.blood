@@ -19,6 +19,8 @@ pub struct Event {
     priv disable_geoip: Option<bool> = .None,
     priv exception: Option<Exception> = .None,
     priv fingerprint: str = "",
+    /// From `with_tracing`. Only an exception has it on the wire.
+    priv trace: Option<std.log.SpanContext> = .None,
     priv unserializable: bool = false,
     /// Why the event cannot be sent, when it was built from missing ids.
     priv invalid: Option<LossReason> = .None,
