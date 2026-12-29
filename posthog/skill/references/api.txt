@@ -103,7 +103,8 @@ posthog/logs.blood:
   pub struct LogAttributes  // Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
   pub fn LogAttributes.new() -> LogAttributes  // No attributes yet.
   pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T) -> LogAttributes  // Sets an attribute, from any `std.Json` value.
-  pub struct LogContext  // Whom the records of a `Logger` are about.
+  pub fn LogAttributes.with_float(move a: LogAttributes, key: str, value: f64) -> LogAttributes  // Sets an attribute to a number, also one that is not finite.
+  pub struct LogContext  // Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
   pub enum LogLevel  // How serious a log record is.
   pub struct LogRecord  // One log record, for `Client.capture_log`.
   pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
@@ -115,6 +116,7 @@ posthog/logs.blood:
   pub fn LogRecord.with_distinct_id(move r: LogRecord, distinct_id: str) -> LogRecord  // Links the record to a person, as `posthogDistinctId`.
   pub fn LogRecord.with_fields(move r: LogRecord, fields: [std.log.Field]) -> LogRecord  // Sets an attribute for each of the fields that `std.Log` takes.
   pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) -> LogRecord  // Lists the flags of `flags` that are on, as `feature_flags`.
+  pub fn LogRecord.with_float(move r: LogRecord, key: str, value: f64) -> LogRecord  // Sets an attribute to a number, also one that is not finite: those arrive as the text `NaN`, `Infinity` or `-Infinity`.
   pub fn LogRecord.with_level(move r: LogRecord, level: LogLevel) -> LogRecord  // Sets how serious the record is.
   pub fn LogRecord.with_session_id(move r: LogRecord, session_id: str) -> LogRecord  // Links the record to a session and its replay, as `sessionId`.
   pub fn LogRecord.with_span_id(move r: LogRecord, span_id: str) -> LogRecord  // Links the record to a span, by its 16 hexadecimal digits.
@@ -130,7 +132,14 @@ posthog/logs.blood:
   pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Trace`.
   pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Warn`.
   pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.min_level` and above also go to PostHog's Logs, with their fields as attributes.
+  pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
+posthog/os_info.blood:
+  pub shareable service OsInfo default OsInfo.None  // What the operating system says about itself, which log records carry as `os.version`.
+  pub layer OsInfo.Files: OsInfo needs { std.sys.Fs }  // Reads the version from the files in which macOS and Linux keep it.
+  pub layer OsInfo.None: OsInfo  // Says nothing.
 posthog/reporter.blood:
+  pub struct LogLoss  // Log records that were lost together, without their content.
+  pub fn LogLoss.summary(loss: LogLoss) -> str  // One line that says how many records were lost and why, and what to change when the reason has one fix.
   pub struct Loss  // Events that were lost together, for example the events of one request.
   pub fn Loss.summary(loss: Loss) -> str  // One line that says how many events were lost and why, without their content, and what to change when the reason has one fix.
   pub enum LossKind  // At which step events were lost.
@@ -369,7 +378,7 @@ pub struct FlushReport {
 pub struct LogAttributes {
 }
 
-/// Whom the records of a `Logger` are about.
+/// Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
 pub struct LogContext {
     /// The person.
     pub distinct_id: str = "",
@@ -380,6 +389,13 @@ pub struct LogContext {
 /// How serious a log record is.
 @derive(Copy, Eq, Ord, Show)
 pub enum LogLevel { Trace, Debug, Info, Warn, Error, Fatal }
+
+/// Log records that were lost together, without their content.
+@derive(Eq, Show)
+pub struct LogLoss {
+    pub count: u64,
+    pub reason: LossReason,
+}
 
 /// One log record, for `Client.capture_log`. Keep the text constant and put what varies in
 /// attributes, which take any `std.Json` value.
@@ -430,8 +446,8 @@ pub struct LogsConfig {
 pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
     pub sent: u64 = 0,
-    /// Records lost for good while it ran. `Reporter.warn` got the reason, as it does for those
-    /// that a full queue or the rate limit dropped before, which are not counted here.
+    /// Records lost for good while it ran. `Reporter.lost_logs` got the reason, as it does for
+    /// those that a full queue or the rate limit dropped before, which are not counted here.
     pub lost: u64 = 0,
     /// Records still queued. After `shutdown` there are none.
     pub queued: u64 = 0,
@@ -472,6 +488,8 @@ pub enum LossReason {
     UnserializableProperty,
     /// The queue holds `Config.max_queue_size` events.
     QueueFull,
+    /// More log records than `LogsConfig.rate_limit` allows.
+    RateLimited,
     /// PostHog answered with this status.
     Http { status: u16 },
     ConnectionFailed,
@@ -514,6 +532,12 @@ pub struct LostEvent {
     pub reason: LossReason,
 }
 
+/// What the operating system says about itself, which log records carry as `os.version`.
+pub shareable service OsInfo default OsInfo.None {
+    /// The version of macOS, or of the Linux kernel. `None` where the layer cannot tell.
+    fn version() -> Option<str>;
+}
+
 /// Where the SDK reports what it could not deliver. The default writes one line per loss to
 /// stderr, without event content. Provide your own layer to handle losses in code.
 ///
@@ -521,6 +545,12 @@ pub struct LostEvent {
 pub shareable service Reporter default Reporter.Stderr {
     /// Events that will not be delivered, also each one that a full queue refuses.
     fn lost(loss: Loss);
+    /// Log records that will not be delivered, also each one that a full queue or the rate limit
+    /// drops. A layer without this operation gets `warn` with the summary. `warn` also says once
+    /// that the queue is full or the limit reached, so those two get no summary.
+    fn lost_logs(loss: LogLoss) {
+        if !(loss.reason is .QueueFull) && !(loss.reason is .RateLimited) { Reporter.warn(loss.summary()) }
+    }
     /// Everything else that went wrong: a failed flags request, a token that disables the
     /// client, and once for as long as it lasts, a full queue.
     fn warn(message: str);

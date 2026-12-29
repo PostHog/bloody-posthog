@@ -25,6 +25,8 @@ priv struct LogState {
     window_start_ns: u64 = 0,
     window_count: u64 = 0,
     window_warned: bool = false,
+    /// What `OsInfo` said, once it was asked.
+    os_version: Option<Option<str>> = .None,
     /// Since the client was made.
     sent: u64 = 0,
     lost: u64 = 0,
@@ -43,6 +45,28 @@ priv fn logs_report(c: Client) -> LogsReport {
 priv fn logs_since(c: Client, before: LogsReport) -> LogsReport {
     let now = logs_report(c)
     LogsReport { sent: now.sent - before.sent, lost: now.lost - before.lost, queued: now.queued }
+}
+
+/// The time that `shutdown` gives to events: all of it, or three quarters when logs wait too. An
+/// endpoint that takes long to fail would otherwise leave them none.
+priv fn before_logs(c: Client, all: Deadline) -> Deadline {
+    let waiting = logs_report(c).queued > 0
+    if waiting && all.timeout_ms != std.u64.MAX { Deadline { timeout_ms: all.timeout_ms - all.timeout_ms / 4, ..all } } else { all }
+}
+
+/// The version of the operating system, which is read once.
+priv fn os_version(c: Client) -> Option<str> needs { OsInfo } {
+    if c.logs.with({ mut s => s.os_version.clone() }) is .Some(known) { return known.clone() }
+    let version = OsInfo.version()
+    c.logs.with { mut s => s.os_version = .Some(version.clone()) }
+    version
+}
+
+/// What a step has to say, for when no lock is held and the turn is over.
+priv struct LogNotes {
+    said: Vec<str> = [],
+    losses: Vec<LogLoss> = [],
+    is_newly_full: bool = false,
 }
 
 /// Queues `log`, and returns whether it did.
@@ -66,28 +90,33 @@ priv fn submit_log(c: Client, move log: LogRecord) -> bool needs { Services } {
     // `BeforeSend` may have made a new record.
     merge_context(mut final)
     let json = log_json(final, at_ns)
-    let warn = c.logs.with { mut s =>
+    let (dropped, is_newly_full) = c.logs.with { mut s =>
         s.queue.push_back(QueuedLog { number: s.next, json: move json })
         s.next += 1
         drop_oldest(mut s, c.config.logs.max_queue_size)
     }
-    if warn { report_warning(c, full_logs()) }
+    if dropped > 0 { report_logs(c, LogNotes { losses: [LogLoss { count: dropped, reason: .QueueFull }], is_newly_full }) }
     true
 }
 
-priv fn full_logs() -> str { "the log queue is full; dropping the oldest records: ${LossReason.QueueFull.hint() ?? ""}" }
-
-/// Makes the queue fit again, and returns whether to warn: once for as long as it stays full.
-/// Records that are being sent do not count. They are the oldest, so newer ones would go for them.
-priv fn drop_oldest(mut s: LogState, max: u64) -> bool {
-    let dropped = false
-    while s.queue.len() > max && s.queue.pop_front().is_some() {
-        s.lost += 1
-        dropped = true
+priv fn report_logs(c: Client, notes: LogNotes) needs { Reporter } {
+    call_out(c) {
+        for line in notes.said { Reporter.debug(line) }
+        if notes.is_newly_full { Reporter.warn("the log queue is full; dropping the oldest records: ${LossReason.QueueFull.hint() ?? ""}") }
+        for loss in notes.losses { Reporter.lost_logs(loss) }
     }
-    let warn = dropped && !s.full_warned
-    if dropped { s.full_warned = true }
-    warn
+}
+
+/// Makes the queue fit again. Returns how many records that cost, and whether to warn: once for as
+/// long as it stays full. Records that are being sent do not count. They are the oldest, so newer
+/// ones would go for them.
+priv fn drop_oldest(mut s: LogState, max: u64) -> (u64, bool) {
+    let dropped: u64 = 0
+    while s.queue.len() > max && s.queue.pop_front().is_some() { dropped += 1 }
+    s.lost += dropped
+    let warn = dropped > 0 && !s.full_warned
+    if dropped > 0 { s.full_warned = true }
+    (dropped, warn)
 }
 
 priv fn is_within_rate(c: Client) -> bool needs { Services } {
@@ -112,7 +141,8 @@ priv fn is_within_rate(c: Client) -> bool needs { Services } {
             (false, first)
         }
     }
-    if warn { report_warning(c, "more than $limit log records in ${c.config.logs.rate_window_ms} ms; dropping the rest of them: raise `logs.rate_limit`, or log less") }
+    if warn { report_warning(c, "more than $limit log records in ${c.config.logs.rate_window_ms} ms; dropping the rest of them: ${LossReason.RateLimited.hint() ?? ""}") }
+    if !within { call_out(c) { Reporter.lost_logs(LogLoss { count: 1, reason: .RateLimited }) } }
     within
 }
 
@@ -135,13 +165,14 @@ priv fn take_logs(c: Client, end: u64, envelope_bytes: u64) -> Vec<QueuedLog> {
 }
 
 /// Puts the records of a request that failed back ahead of the others, as far as there is room.
-priv fn return_logs(c: Client, move batch: Vec<QueuedLog>, mut warnings: Vec<str>) {
-    let warn = c.logs.with { mut s =>
+priv fn return_logs(c: Client, move batch: Vec<QueuedLog>, mut notes: LogNotes) {
+    let (dropped, warn) = c.logs.with { mut s =>
         s.in_flight = 0
         while batch.try_pop() is .Some(r) { s.queue.push_front(move r) }
         drop_oldest(mut s, c.config.logs.max_queue_size)
     }
-    if warn { warnings.push(full_logs()) }
+    if warn { notes.is_newly_full = true }
+    if dropped > 0 { notes.losses.push(LogLoss { count: dropped, reason: .QueueFull }) }
 }
 
 priv fn is_retryable_log_status(status: u16) -> bool { status == 408 || status == 429 || (status >= 500 && status < 600) }
@@ -155,21 +186,17 @@ priv fn send_logs(c: Client, deadline: Deadline, trigger: Trigger) -> Option<Los
         .GaveUp => return .Some(.ShutdownCancelled),
     }
     let ready = trigger is .Asked || is_outage_over(c, .Logs)
-    // What the send has to say, kept until the turn ends.
-    let warnings: Vec<str> = []
-    let said: Vec<str> = []
-    let left: Option<LossReason> = if ready { drain_logs(c, deadline, mut warnings, mut said) } else { .None }
+    let notes = LogNotes {}
+    let left: Option<LossReason> = if ready { drain_logs(c, deadline, mut notes) } else { .None }
     end_turn(c.logs_lane)
-    call_out(c) {
-        for line in said { Reporter.debug(line) }
-        for line in warnings { Reporter.warn(line) }
-    }
+    report_logs(c, notes)
     left
 }
 
-priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut said: Vec<str>) -> Option<LossReason> needs { Services } {
+priv fn drain_logs(c: Client, deadline: Deadline, mut notes: LogNotes) -> Option<LossReason> needs { Services } {
     let end = c.logs.with { mut s => s.next }
-    let envelope_bytes = logs_envelope(c.config.logs, []).len()
+    let version = os_version(c)
+    let envelope_bytes = logs_envelope(c.config.logs, version, []).len()
     let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
     loop (attempt: u64 = 1) {
         if c.logs.with({ mut s => s.queue.is_empty() }) { return .None }
@@ -178,25 +205,25 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
         let batch = take_logs(c, end, envelope_bytes)
         if batch.is_empty() { return .None }
         let count = batch.len()
-        let plain = logs_envelope(c.config.logs, batch)
+        let plain = logs_envelope(c.config.logs, version, batch)
         let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
         let retry_after: Option<u64> = .None
         let (reason, retryable) = match send(c, .Logs, body, "", attempt, deadline) {
             .Cancelled => {
-                return_logs(c, move batch, mut warnings)
+                return_logs(c, move batch, mut notes)
                 return .Some(.ShutdownCancelled)
             },
             .Unreachable { reason, retryable } => (reason.clone(), retryable),
             .Response { response } => {
                 let status = response.status
                 if status >= 200 && status < 300 {
-                    if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: $status for $count log record(s), attempt $attempt") }
+                    if c.debug { notes.said.push("POST ${shown(c.host)}$LOGS_PATH: $status for $count log record(s), attempt $attempt") }
                     settle_logs(c, count)
                     continue(1)
                 }
                 if status == 413 && count > 1 {
-                    if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: 413 for $count log record(s); sending ${count / 2} at a time") }
-                    return_logs(c, move batch, mut warnings)
+                    if c.debug { notes.said.push("POST ${shown(c.host)}$LOGS_PATH: 413 for $count log record(s); sending ${count / 2} at a time") }
+                    return_logs(c, move batch, mut notes)
                     c.logs.with { mut s => s.batch_limit = count / 2 }
                     continue(attempt)
                 }
@@ -204,17 +231,17 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
                 (LossReason.Http { status }, is_retryable_log_status(status))
             },
         }
-        if c.debug { said.push("POST ${shown(c.host)}$LOGS_PATH: ${reason.code()} for $count log record(s), attempt $attempt") }
+        if c.debug { notes.said.push("POST ${shown(c.host)}$LOGS_PATH: ${reason.code()} for $count log record(s), attempt $attempt") }
         if !retryable {
             c.logs.with { mut s =>
                 s.in_flight = 0
                 s.lost += count
                 s.full_warned = false
             }
-            warnings.push(lost_logs(count, "lost", reason))
+            notes.losses.push(LogLoss { count, reason })
             continue(1)
         }
-        return_logs(c, move batch, mut warnings)
+        return_logs(c, move batch, mut notes)
         // The failure may come from the cancellation.
         if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
         let wait = backoff_ms(attempt, 750 + (std.rand.below(501) ?? 250), retry_after)
@@ -253,14 +280,7 @@ priv fn abandon_logs(c: Client, reason: LossReason) needs { Reporter } {
         s.lost += count
         count
     }
-    if count > 0 { report_warning(c, lost_logs(count, "not sent", reason)) }
-}
-
-priv fn lost_logs(count: u64, verb: str, reason: LossReason) -> str {
-    let line = "$count log record(s) $verb (${reason.code()}) for $LOGS_PATH"
-    let hint: Option<str> = if reason == (.Http { status: 413 }) { .Some("the record is too large") } else { reason.hint() }
-    if hint is .Some(text) { line.push(": $text") }
-    line
+    if count > 0 { call_out(c) { Reporter.lost_logs(LogLoss { count, reason: reason.clone() }) } }
 }
 
 /// The seconds that `Retry-After` asks for, also as an HTTP date. One that has passed asks for none.

@@ -151,7 +151,7 @@ test "the environment names the token, the host, the runtime and debugging" {
         ("POSTHOG_PROJECT_TOKEN", " phc_env "), ("POSTHOG_HOST", "https://eu.i.posthog.com/"),
         ("POSTHOG_RUNTIME", "client"), ("POSTHOG_DEBUG", "1"),
     ])?
-    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Fixed(move vars), http.Client.Stub(.empty()), Script([]), Debugged } {
+    provide { BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Fixed(move vars), http.Client.Stub(.empty()), Script([]), Debugged } {
         let c = Client.new()
         let _ = c.capture(named("A"))
         let _ = c.evaluate_flags(FlagContext.new("user-1"))
@@ -325,7 +325,7 @@ test "a flush leaves out the batches that were over before it began" {
 }
 
 test "a name with a line break is one line of debugging" {
-    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
+    provide { BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
         let c = Client.new(Config { debug: true, ..config() })
         let _ = c.capture(named("Signed Up\nposthog: forged"))
         let _ = c.shutdown()
@@ -344,7 +344,7 @@ test "debugging shows a host without its user and password" {
     assert shown("https://eu.i.posthog.com/flags/?v=4") == "https://eu.i.posthog.com/flags/?v=4"
     assert shown("https://proxy.example/a@b") == "https://proxy.example/a@b"
     assert shown("not a url") == "not a url"
-    provide { BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
+    provide { BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]), Debugged } {
         let c = Client.new(Config { host: proxy.clone(), debug: true, ..config() })
         let _ = c.capture(named("A"))
         let _ = c.evaluate_flags(FlagContext.new("user-1"))

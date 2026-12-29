@@ -1,14 +1,14 @@
 namespace posthog
 
 /// What a function that captures or flushes needs. `Live` provides it.
-pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace }
+pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace, OsInfo }
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
 /// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
 ///
 /// Errors have no stack trace, and `supervise` is not provided for. Both need the `posthog.native`
 /// package, whose `posthog.native.Live` takes the place of this bundle.
-pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.None }
+pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files }
 
 priv struct State {
     queue: std.VecDeque<Queued>,
@@ -324,8 +324,8 @@ pub struct FlushReport {
 pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
     pub sent: u64 = 0,
-    /// Records lost for good while it ran. `Reporter.warn` got the reason, as it does for those
-    /// that a full queue or the rate limit dropped before, which are not counted here.
+    /// Records lost for good while it ran. `Reporter.lost_logs` got the reason, as it does for
+    /// those that a full queue or the rate limit dropped before, which are not counted here.
     pub lost: u64 = 0,
     /// Records still queued. After `shutdown` there are none.
     pub queued: u64 = 0,
@@ -613,7 +613,7 @@ pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
     let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
     let logs_before = logs_report(c)
     let deadline = deadline_in(c.config.shutdown_timeout_ms)
-    let done = send_queue(c, deadline, .Asked)
+    let done = send_queue(c, before_logs(c, deadline), .Asked)
     let logs_left = send_logs(c, deadline, .Asked)
     abandon_logs(c, logs_left.clone() ?? .ShutdownTimeout)
     let logs = logs_since(c, logs_before)

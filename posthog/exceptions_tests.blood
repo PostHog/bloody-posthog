@@ -18,7 +18,7 @@ priv layer FakeStack: StackTrace {
     fn image() -> Option<BinaryImage> { .Some(test_image()) }
 }
 
-priv bundle NoStackFakes = { Recording, BeforeSend.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
+priv bundle NoStackFakes = { Recording, BeforeSend.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
 
 test "a caught error is captured with the stack of the caller" {
     provide { NoStackFakes, FakeStack, http.Client.Stub(.empty()), Script([]) } {

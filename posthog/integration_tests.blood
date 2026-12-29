@@ -670,7 +670,7 @@ test "gzip is the default" {
 }
 
 test "a background flush sends on the interval and at flush_at" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 2, flush_interval_ms: 20, ..config() })
         let answer = c.with_background_flush() {
             let _ = c.capture(named("A"))
@@ -691,7 +691,7 @@ test "a background flush sends on the interval and at flush_at" {
 }
 
 test "tasks can capture through one client" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 7, ..config() })
         let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
         std.tasks.par_for(workers, { w =>
@@ -964,7 +964,7 @@ priv layer NoRandom: std.sys.Random {
 }
 
 test "events are sent without system randomness" {
-    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new(config())
         std.sys.Clock.Test.set_step(std.time.millis(1))
         let a = c.capture(named("A")).uuid() ?? ""
@@ -978,7 +978,7 @@ test "events are sent without system randomness" {
 
 test "the default reporter says once that the queue is full, whatever it refuses" {
     provide {
-        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
+        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
         http.Client.Stub(.empty()), Script([]),
     } {
         let c = Client.new(Config { max_queue_size: 1, flush_at: 10, ..config() })
@@ -992,7 +992,7 @@ test "the default reporter says once that the queue is full, whatever it refuses
 
 test "the default reporter writes one line per loss to stderr" {
     provide {
-        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
+        Reporter.Stderr, std.sys.Stdio.Capture, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test,
         http.Client.Stub(.empty()), Script([reply(401, "")]),
     } {
         let c = Client.new(config())
@@ -1005,7 +1005,7 @@ test "the default reporter writes one line per loss to stderr" {
 }
 
 test "reaching flush_at wakes the background flush before its interval" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 2, flush_interval_ms: 60_000, ..config() })
         let left = c.with_background_flush() {
             for name in ["A", "B"] { let _ = c.capture(named(name)) }
@@ -1020,7 +1020,7 @@ test "reaching flush_at wakes the background flush before its interval" {
 }
 
 test "a background flush in an outage waits out the cooldown" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([reply(503, "")]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([reply(503, "")]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 2, flush_interval_ms: 10, max_batch_size: 1, request_capture_max_retries: 0, shutdown_timeout_ms: std.u64.MAX, ..config() })
         let requests = c.with_background_flush() {
             let _ = c.capture(named("A"))
@@ -1039,7 +1039,7 @@ test "a background flush in an outage waits out the cooldown" {
 }
 
 test "the last background flush gives up a retry in progress" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([slow_down("30")]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([slow_down("30")]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 2, flush_interval_ms: 60_000, shutdown_timeout_ms: 100, ..config() })
         let timer = std.time.Timer.start()
         c.with_background_flush() {
@@ -1065,7 +1065,7 @@ priv fn capture_in_background(c: Client) needs { Services, std.tasks.Tasks } {
 }
 
 test "a cancelled background flush does not start another batch" {
-    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Slow(500) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Slow(500) } {
         let c = Client.new(Config { max_batch_size: 1, flush_interval_ms: 60_000, shutdown_timeout_ms: 100, ..config() })
         capture_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1
@@ -1088,7 +1088,7 @@ priv fn background_work(c: Client) -> u64 needs { Services, std.tasks.Tasks } fa
 }
 
 test "a background flush delivers and passes on a failure of its body" {
-    provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script([reply(400, "")]), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([reply(400, "")]), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_interval_ms: 60_000, ..config() })
         let stopped = try { background_work(c)? == 0 } catch { Stopped { .. } => true }
         assert stopped
@@ -1188,7 +1188,7 @@ test "an event without a person stays without one whatever the defaults" {
 }
 
 test "ids differ without randomness even when the clock stands still" {
-    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, NoRandom, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(config())
         defer c.shutdown()
         assert c.capture(named("A")) != c.capture(named("B"))
@@ -1288,7 +1288,7 @@ priv fn stop_later(stop_at_ns: std.sync.Atomic<u64>) needs { std.sys.Clock } {
 
 @timeout(ms: 10_000)
 test "a background flush that passes on a wake sends nothing without its own deadline" {
-    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
         // Only the deadline of the last flush can give this request a timeout.
         let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
         let _ = c.capture(named("A"))
@@ -1390,7 +1390,7 @@ test "a flush in a task that a send waits for gives up" {
 
 @timeout(ms: 20_000)
 test "a flush waits for another task's send for as long as that makes progress" {
-    provide { Recording, BeforeSend.None, StackTrace.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([slow_down("3")]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([slow_down("3")]) } {
         // The server asks for a wait that is longer than a request may take.
         let c = Client.new(Config { request_capture_timeout_ms: 100, ..config() })
         let _ = c.capture(named("A"))

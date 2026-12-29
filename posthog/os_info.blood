@@ -1,0 +1,39 @@
+namespace posthog
+
+/// What the operating system says about itself, which log records carry as `os.version`.
+pub shareable service OsInfo default OsInfo.None {
+    /// The version of macOS, or of the Linux kernel. `None` where the layer cannot tell.
+    fn version() -> Option<str>;
+}
+
+/// Says nothing.
+pub layer OsInfo.None: OsInfo { fn version() -> Option<str> { .None } }
+
+/// Reads the version from the files in which macOS and Linux keep it. Windows has none.
+pub layer OsInfo.Files: OsInfo needs { std.sys.Fs } {
+    fn version() -> Option<str> {
+        match std.os.target() {
+            .MacOs => macos_version(try_read("/System/Library/CoreServices/SystemVersion.plist") ?? ""),
+            .Linux => first_word(try_read("/proc/sys/kernel/osrelease") ?? ""),
+            .Windows | .Wasm => .None,
+        }
+    }
+}
+
+priv fn try_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// The text after the key `ProductVersion` in macOS's property list.
+priv fn macos_version(plist: str) -> Option<str> {
+    let key = "<key>ProductVersion</key>"
+    let from = (plist.find(key) ?? return .None) + key.len()
+    let start = (plist.find_from("<string>", from) ?? return .None) + "<string>".len()
+    let end = plist.find_from("</string>", start) ?? return .None
+    first_word(plist[start..end])
+}
+
+priv fn first_word(text: str) -> Option<str> {
+    let word = text.trim()
+    if word.is_empty() { .None } else { .Some(word) }
+}
