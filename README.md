@@ -19,7 +19,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.9.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.10.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -378,7 +378,7 @@ Reading the call stack and reporting a crash take calls into the operating syste
 ```blood
 Dep {
     name: "posthog.native"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.9.0", path: "native" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.10.0", path: "native" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -547,7 +547,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.9.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.10.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }

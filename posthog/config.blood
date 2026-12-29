@@ -3,7 +3,7 @@ namespace posthog
 /// The name the SDK sends as `$lib`.
 pub const LIB_NAME: str = "posthog-blood"
 /// The version of the SDK, sent as `$lib_version`.
-pub const LIB_VERSION: str = "0.9.0"
+pub const LIB_VERSION: str = "0.10.0"
 /// PostHog's US cloud, which a client uses without a `host` and without `POSTHOG_HOST`.
 pub const DEFAULT_HOST: str = "https://us.i.posthog.com"
 

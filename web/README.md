@@ -2,7 +2,7 @@
 
 Runs the `posthog` package as WebAssembly, in browsers and in JavaScript runtimes such as Node. `posthog.js` and `posthog-async.js` in this folder load the module.
 
-This is version 0.9.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.9.0#readme>.
+This is version 0.10.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.10.0#readme>.
 
 An export provides `posthog.web.Live` instead of `posthog.Live`.
 
@@ -12,7 +12,7 @@ A skill teaches a coding agent to use this version of the SDK, with examples and
 
 ```sh
 sdk=$(mktemp -d) &&
-  git clone --depth 1 --branch v0.9.0 https://github.com/PostHog/bloody-posthog.git "$sdk" &&
+  git clone --depth 1 --branch v0.10.0 https://github.com/PostHog/bloody-posthog.git "$sdk" &&
   cp -R "$sdk/posthog/skill" .claude/skills/posthog
 ```
 
