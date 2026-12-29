@@ -60,6 +60,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 - Provide the layer in a function that **takes** the client. Blood refuses it where the client is created (`layer_captures_borrow`).
 - It sends `info` and above. `min_level: .Debug` sends more.
+- **Text printed straight to stdout or stderr is not captured**, for example with `std.sys.Stdio.eprintln`. Log it with `std.Log` or a logger instead.
 - Its records have no person. Add the id as a field, `.Str("posthogDistinctId", user_id)`, or use a logger.
 - A target becomes `log_target`. A record has a trace only when it was logged with a `ctx`: spans of `std.Log` are not sent.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.

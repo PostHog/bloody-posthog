@@ -292,6 +292,8 @@ The layer sends `info` and above, and a record's target as `log_target`. Set the
 | `max_queue_size` | 10000 | the oldest records are dropped beyond it |
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more records are dropped until the window ends. `0` is no limit |
 
+**Not captured:** text that a program prints straight to stdout or stderr, for example with `std.sys.Stdio.eprintln`, and the spans of `std.Log`. To send such text, log it with `std.Log` inside the layer, or with a logger.
+
 Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. Losses go to `Reporter.warn`, as one line without the text of a record. A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
 **Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. A layer with `before_send` alone does not see logs:
