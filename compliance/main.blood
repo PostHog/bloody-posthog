@@ -127,7 +127,14 @@ layer Counted: http.Client needs { http.Client, Ledger } {
     ..
 }
 
-struct Session { client: Option<posthog.Client>, captured: u64 = 0, accepted: u64 = 0 }
+struct Session {
+    client: Option<posthog.Client>,
+    captured: u64 = 0,
+    accepted: u64 = 0,
+    /// The receiver of the second protocol, and the calls it has had.
+    fixture: str = "",
+    calls: Vec<str> = [],
+}
 
 fn new_session() -> std.sync.Mutex<Session> { std.sync.Mutex.new(Session { client: .None }) }
 
@@ -292,7 +299,7 @@ fn report(session: view std.sync.Mutex<Session>) -> http.Response needs { Ledger
     })
 }
 
-layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
+layer Adapter: http.App needs { posthog.Services, std.sys.Env, std.sys.Stdio, Ledger } {
     let session: std.sync.Mutex<Session> = new_session()
     defer end_session(move session)
 
@@ -305,6 +312,10 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
         b.add(.Post, "/reset", 5)?
         b.add(.Post, "/get_feature_flag", 6)?
         b.add(.Post, "/get_feature_flag_payload", 7)?
+        b.add(.Post, "/v2/negotiate", 8)?
+        b.add(.Post, "/v2/fixtures/allocate", 9)?
+        b.add(.Post, "/v2/invoke", 10)?
+        b.add(.Post, "/v2/fixtures/close", 11)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -326,6 +337,10 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
             4 => report(session),
             6 => read_flag(session, req.body_bytes(), false),
             7 => read_flag(session, req.body_bytes(), true),
+            8 => negotiate(req.body_bytes()),
+            9 => allocate(session, req.body_bytes()),
+            10 => invoke(session, req.body_bytes()),
+            11 => close(session, req.body_bytes()),
             _ => {
                 session.with { mut s =>
                     close_client(std.mem.replace(mut s.client, .None))
@@ -340,13 +355,17 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, Ledger } {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide {
-        std.sys.Host, http.DnsLookup, Recorder, posthog.StackTrace.None,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        Counted, Adapter,
-    } {
-        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
-        std.sys.Stdio.eprintln("posthog-blood adapter on port $port")
-        http.serve(port.to_u16())?
+    // For the stack traces of the exception cases. What follows takes the place of its reporter
+    // and its HTTP client.
+    provide { posthog.native.Live } {
+        provide {
+            std.sys.Host, http.DnsLookup, Recorder,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            Counted, Adapter,
+        } {
+            let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+            std.sys.Stdio.eprintln("posthog-blood adapter on port $port")
+            http.serve(port.to_u16())?
+        }
     }
 }

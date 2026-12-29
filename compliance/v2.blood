@@ -1,0 +1,341 @@
+/// The second protocol of PostHog's SDK test harness, `sdk-compliance-v2-draft2`, which runs the
+/// acceptance cases of sdk-specs. The harness allocates a receiver for each case, invokes public
+/// operations on it by route, and closes it. It runs one case at a time, so there is one receiver.
+namespace compliance
+
+const PROTOCOL: str = "sdk-compliance-v2-draft2"
+const PROFILE: str = "posthog-blood"
+
+/// The operations of the SDK that the harness may invoke.
+const ROUTES: [str; 10] = [
+    "/setup", "/capture", "/flush", "/identify", "/alias", "/group_identify", "/capture_exception",
+    "/get_feature_flag", "/get_feature_flag_payload", "/evaluate_flags/read",
+]
+
+/// What the SDK does, in the harness's names. A case that requires another one is not run.
+const SDK_CAPABILITIES: [str; 11] = [
+    "capture_v1", "encoding_gzip", "event_uuid_override", "flags_response_v4", "feature_flag_payloads",
+    "flags_geoip_default_disabled", "flags_getter_remote_uncached",
+    "flag_snapshot_value_scalar", "flag_snapshot_payload_decoded", "flag_snapshot_missing_null",
+    "flag_snapshot_exposure_missing_null",
+]
+
+fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(value.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+fn text(value: std.json.Value, key: str) -> Option<str> {
+    if member(value, key) is .Some(found) { found.as_str() } else { .None }
+}
+
+fn number(value: std.json.Value, key: str) -> Option<u64> {
+    if member(value, key) is .Some(found) { found.as_u64() } else { .None }
+}
+
+fn flag(value: std.json.Value, key: str) -> Option<bool> {
+    if member(value, key) is .Some(found) { found.as_bool() } else { .None }
+}
+
+fn refuse(status: u16, message: str) -> http.Response { http.Response.error_json(status, "invalid", message) }
+
+fn object_of(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], values[i].clone()) }
+    out.finish()
+}
+
+fn list_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = std.bytes.Bytes.new()
+    text.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { text.push_byte(',') }
+        text.push_str(items[i].encode())
+    }
+    text.push_byte(']')
+    std.json.Value.parse_bytes(text) ?? .Null
+}
+
+fn names_of(names: [str]) -> std.json.Value { list_of([std.json.Value.Str { value: n.clone() } for n in names]) }
+
+fn void() -> std.json.Value { object_of(["kind"], [.Str { value: "void" }]) }
+fn value_of(move value: std.json.Value) -> std.json.Value { object_of(["kind", "value"], [.Str { value: "value" }, move value]) }
+
+/// An operation that the adapter cannot perform, which is not the SDK's failure.
+fn unsupported(message: str) -> std.json.Value {
+    object_of(["kind", "failure"], [.Str { value: "harness" }, object_of(
+        ["kind", "code", "message"],
+        [.Str { value: "unsupported_binding" }, .Str { value: "unsupported" }, .Str { value: message.clone() }],
+    )])
+}
+
+fn is_failure(outcome: std.json.Value) -> bool { text(outcome, "kind") == .Some("harness") }
+
+fn completed(move outcome: std.json.Value) -> std.json.Value {
+    if is_failure(outcome) { return outcome }
+    object_of(["kind", "outcome"], [.Str { value: "sdk" }, move outcome])
+}
+
+fn negotiate(body: [u8]) -> http.Response {
+    let data = std.json.Value.parse_bytes(body) ?? return refuse(400, "the body is not JSON")
+    if text(data, "protocol") != .Some(PROTOCOL) { return refuse(400, "another protocol") }
+    let profile = object_of(
+        ["id", "sdk_type", "sdk_capabilities", "fixture_capabilities"],
+        [.Str { value: PROFILE }, .Str { value: "server" }, names_of(SDK_CAPABILITIES), names_of(["storage.empty.v1"])],
+    )
+    http.Response.json(200, object_of(
+        ["protocol", "supported_routes", "profiles", "max_timeout_ms"],
+        [.Str { value: PROTOCOL }, names_of(ROUTES), list_of([profile]), std.json.Value.from_u64(60_000)],
+    ))
+}
+
+fn fixture_answer(id: str) -> http.Response { http.Response.json(200, object_of(["fixture_id"], [.Str { value: id.clone() }])) }
+
+/// Starts a case with nothing left of the one before.
+fn allocate(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services, Ledger } {
+    let data = std.json.Value.parse_bytes(body) ?? return refuse(400, "the body is not JSON")
+    let id = text(data, "fixture_id") ?? return refuse(400, "no fixture_id")
+    if text(data, "profile_id") != .Some(PROFILE) { return refuse(409, "another profile") }
+    let taken = session.with { mut s =>
+        if s.fixture == id { return true }
+        close_client(std.mem.replace(mut s.client, .None))
+        s.fixture = id.clone()
+        s.calls = []
+        false
+    }
+    if taken { return refuse(409, "the fixture exists already") }
+    Ledger.restart(.Null)
+    fixture_answer(id)
+}
+
+fn close(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services } {
+    let data = std.json.Value.parse_bytes(body) ?? return refuse(400, "the body is not JSON")
+    let id = text(data, "fixture_id") ?? return refuse(400, "no fixture_id")
+    let known = session.with { mut s =>
+        if s.fixture != id { return false }
+        close_client(std.mem.replace(mut s.client, .None))
+        s.fixture = ""
+        true
+    }
+    if known { fixture_answer(id) } else { refuse(404, "no such fixture") }
+}
+
+fn invoke(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response needs { posthog.Services, std.sys.Env, std.sys.Stdio } {
+    let data = std.json.Value.parse_bytes(body) ?? return refuse(400, "the body is not JSON")
+    let id = text(data, "fixture_id") ?? return refuse(400, "no fixture_id")
+    let call = text(data, "call_id") ?? return refuse(400, "no call_id")
+    let route = text(data, "route") ?? return refuse(400, "no route")
+    let args = member(data, "args") ?? std.json.object().finish()
+    let fresh = session.with { mut s =>
+        if s.fixture != id || s.calls.contains(call) { return false }
+        s.calls.push(call.clone())
+        true
+    }
+    if !fresh { return refuse(409, "no such fixture, or the call was made before") }
+    let outcome = match route {
+        "/setup" => setup(session, args),
+        "/capture" => session.with { mut s => with_client(mut s, void(), { c => capture_v2(c, args) }) },
+        "/flush" => session.with { mut s => with_client(mut s, void(), { c =>
+            let _ = c.flush()
+            void()
+        }) },
+        "/identify" => session.with { mut s => with_client(mut s, void(), { c => identify(c, args) }) },
+        "/alias" => session.with { mut s => with_client(mut s, void(), { c => alias(c, args) }) },
+        "/group_identify" => session.with { mut s => with_client(mut s, void(), { c => group_identify(c, args) }) },
+        "/capture_exception" => session.with { mut s => with_client(mut s, void(), { c => capture_exception_v2(c, args) }) },
+        "/get_feature_flag" => session.with { mut s => with_client(mut s, value_of(.Null), { c => read_one(c, args, false) }) },
+        "/get_feature_flag_payload" => session.with { mut s => with_client(mut s, value_of(.Null), { c => read_one(c, args, true) }) },
+        "/evaluate_flags/read" => session.with { mut s => with_client(mut s, value_of(.Null), { c => evaluate_and_read(c, args) }) },
+        _ => unsupported("the adapter has no route $route"),
+    }
+    http.Response.json(200, object_of(
+        ["fixture_id", "call_id", "completion"],
+        [.Str { value: id.clone() }, .Str { value: call.clone() }, completed(move outcome)],
+    ))
+}
+
+/// The settings that the harness names, each given to the SDK under its own name. A setting that
+/// the SDK does not have is refused, not imitated.
+fn setup(session: view std.sync.Mutex<Session>, args: std.json.Value) -> std.json.Value needs { posthog.Services, std.sys.Env, std.sys.Stdio } {
+    let given = member(args, "config") ?? std.json.object().finish()
+    let defaults = posthog.Config {}
+    let config = posthog.Config {
+        project_token: text(args, "project_token") ?? "",
+        host: text(given, "host") ?? "",
+        // Without a word about it the harness wants the events as it sent them.
+        compression: .None,
+        ..defaults
+    }
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = values[i].clone()
+            match keys[i] {
+                "host" => {},
+                "flush_at" => config.flush_at = value.as_u64() ?? config.flush_at,
+                "flush_interval_ms" => config.flush_interval_ms = value.as_u64() ?? config.flush_interval_ms,
+                "max_retries" => config.request_capture_max_retries = value.as_u64() ?? config.request_capture_max_retries,
+                "feature_flags_request_max_retries" => config.request_flags_max_retries = value.as_u64() ?? config.request_flags_max_retries,
+                "disabled" => config.disabled = value.as_bool() ?? false,
+                "disable_geoip" => config.disable_geoip = value.as_bool() ?? config.disable_geoip,
+                "compression" => match value.as_str() ?? "" {
+                    "gzip" => config.compression = .Gzip,
+                    "none" => config.compression = .None,
+                    other => return unsupported("the SDK has no compression `$other`"),
+                },
+                other => {
+                    std.sys.Stdio.eprintln("v2: the SDK has no setting `$other`")
+                    return unsupported("the SDK has no setting `$other`")
+                },
+            }
+        }
+    }
+    session.with { mut s => close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(move config)))) }
+    void()
+}
+
+fn capture_v2(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let event = posthog.Event.new(text(args, "distinct_id") ?? "", text(args, "event") ?? "")
+    if member(args, "properties").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with(keys[i], values[i]) }
+    }
+    if member(args, "options").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with_option(keys[i], values[i]) }
+    }
+    if text(args, "timestamp") is .Some(at) {
+        event = event.with_timestamp(std.time.parse_rfc3339(at) ?? return unsupported("the timestamp is not RFC 3339"))
+    }
+    if text(args, "uuid") is .Some(uuid) { event = event.with_uuid(uuid) }
+    let _ = c.capture(move event)
+    void()
+}
+
+fn identify(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let event = posthog.Event.identify(text(args, "distinct_id") ?? "")
+    if member(args, "set").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with_person_property(keys[i], values[i]) }
+    }
+    if member(args, "set_once").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with_person_property_once(keys[i], values[i]) }
+    }
+    let _ = c.capture(move event)
+    void()
+}
+
+fn alias(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let _ = c.capture(posthog.Event.alias(text(args, "distinct_id") ?? "", text(args, "alias") ?? ""))
+    void()
+}
+
+fn group_identify(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let event = posthog.Event.group_identify(text(args, "group_type") ?? "", text(args, "group_key") ?? "")
+    if text(args, "distinct_id") is .Some(id) { event = event.with_distinct_id(id) }
+    if member(args, "properties").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with_group_property(keys[i], values[i]) }
+    }
+    let _ = c.capture(move event)
+    void()
+}
+
+/// Reports an error with a type and a message, or a value that is not an error at all, as a
+/// program may pass anything that can be shown. A Blood failure has no cause, no members and no
+/// stack of its own, so a case that gives one is not the SDK's to pass.
+@inline(never)
+fn capture_exception_v2(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let error = member(args, "error") ?? return unsupported("no error")
+    for extra in ["cause", "errors", "stack"] {
+        if member(error, extra).is_some() { return unsupported("a Blood failure has no `$extra`") }
+    }
+    let event = if member(error, "value") is .Some(raw) {
+        if member(raw, "stack").is_some() { return unsupported("a Blood value has no stack of its own") }
+        match raw {
+            .Str { value } => posthog.Event.exception(value),
+            other => posthog.Event.exception(other),
+        }
+    } else {
+        posthog.Event.exception(text(error, "message") ?? "").with_exception_type(text(error, "type") ?? "Error")
+    }
+    event = event.with_distinct_id(text(args, "distinct_id") ?? "")
+    if member(args, "properties").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { event = event.with(keys[i], values[i]) }
+    }
+    let _ = c.capture(move event)
+    void()
+}
+
+/// Who and what a flags request is for, from the harness's names.
+fn flag_context(distinct_id: str, options: std.json.Value) -> posthog.FlagContext {
+    let context = posthog.FlagContext.new(distinct_id)
+    if member(options, "person_properties").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { context = context.with_person_property(keys[i], values[i]) }
+    }
+    if member(options, "groups").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() { context = context.with_group(keys[i], values[i].as_str() ?? "") }
+    }
+    if member(options, "group_properties").unwrap_or(.Null) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Object { keys: names, values: found } {
+                for n in 0..names.len() { context = context.with_group_property(keys[i], names[n], found[n]) }
+            }
+        }
+    }
+    if flag(options, "disable_geoip") is .Some(disabled) { context = context.with_geoip_disabled(disabled) }
+    if member(options, "flag_keys") is .Some(.List { items }) {
+        context = context.with_flag_keys([items[i].as_str() ?? "" for i in 0..items.len()])
+    }
+    context
+}
+
+fn flag_json(value: Option<posthog.FlagValue>) -> std.json.Value {
+    match value {
+        .Some(.Bool { value: on }) => .Bool { value: on },
+        .Some(.Variant { key }) => .Str { value: key.clone() },
+        .None => .Null,
+    }
+}
+
+/// One flag with a request of its own, as the older getters of other SDKs do.
+fn read_one(c: posthog.Client, args: std.json.Value, payload: bool) -> std.json.Value needs { posthog.Services } {
+    let key = text(args, "key") ?? ""
+    let flags = c.evaluate_flags(flag_context(text(args, "distinct_id") ?? "", args).with_flag_keys([key.clone()]))
+    value_of(if payload { flags.get_flag_payload(key).unwrap_or(.Null) } else { flag_json(flags.get_flag(key)) })
+}
+
+fn evaluate_and_read(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let options = member(args, "options") ?? std.json.object().finish()
+    let flags = c.evaluate_flags(flag_context(text(args, "distinct_id") ?? "", options))
+    let read = read_all(flags, member(args, "reads") ?? .Null)
+    if is_failure(read) { read } else { value_of(move read) }
+}
+
+/// Reads a snapshot as the case says, in its order, and gives each result.
+fn read_all(flags: posthog.FeatureFlagEvaluations, reads: std.json.Value) -> std.json.Value needs { posthog.Services } {
+    let results: Vec<std.json.Value> = []
+    if reads is .List { items } {
+        for at in 0..items.len() {
+            let read = items[at].clone()
+            let key = text(read, "key") ?? ""
+            let nested = member(read, "reads") ?? .Null
+            let result: std.json.Value = match text(read, "method") ?? "" {
+                "is_enabled" => .Bool { value: flags.is_enabled(key) },
+                "get_flag" => flag_json(flags.get_flag(key)),
+                "get_flag_payload" => flags.get_flag_payload(key).unwrap_or(.Null),
+                "keys" => names_of(flags.keys()),
+                "only" => {
+                    let keys: Vec<str> = if member(read, "keys") is .Some(.List { items: wanted }) { [wanted[i].as_str() ?? "" for i in 0..wanted.len()] } else { [] }
+                    let inner = read_all(flags.only(keys), nested)
+                    // What a read inside could not do is not a result of this one. A payload is
+                    // never looked at this way, because it may be any JSON.
+                    if is_failure(inner) { return inner }
+                    inner
+                },
+                "only_accessed" => {
+                    let inner = read_all(flags.only_accessed(), nested)
+                    if is_failure(inner) { return inner }
+                    inner
+                },
+                other => return unsupported("the SDK's snapshot has no `$other`"),
+            }
+            results.push(value_of(move result))
+        }
+    }
+    object_of(["results"], [list_of(results)])
+}
