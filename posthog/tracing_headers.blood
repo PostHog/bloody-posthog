@@ -22,7 +22,8 @@ pub struct TracingContext {
 }
 
 /// Reads the tracing headers of a request with `header`, which gets a name and returns the value,
-/// in any letter case. A header that is missing or not valid is left out.
+/// in any letter case. A header that is missing, or a `traceparent` that is not valid, is left out.
+/// Ids lose control characters, surrounding spaces and what is past 1000 characters.
 ///
 ///     let tracing = posthog.TracingContext.read() { name => request.header(name) }
 ///

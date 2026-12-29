@@ -23,7 +23,7 @@ fn handle(client: posthog.Client, request: http.Request) needs { posthog.Service
 }
 ```
 
-- `TracingContext.read` takes any function from a header's name to its `Option<str>`, so it works with every server. Names are compared without letter case by the server's function. What is missing or not valid is left out, and it never fails.
+- `TracingContext.read` takes any function from a header's name to its `Option<str>`, so it works with every server. Names are compared without letter case by the server's function. A header that is missing, or a `traceparent` that is not valid, is left out. An id loses its control characters and surrounding spaces, and what is past 1000 characters. It never fails.
 - There is no global request context. Pass `tracing` to what needs it.
 - `with_tracing` fills the person and the session where the event has none. An id of the event wins. With neither, the event has no person profile.
 - **Never use these ids for login or permissions: anyone can send them.** When the program knows the person, use that id: `posthog.Event.new(user_id, "Checked Out").with_tracing(tracing)`.
