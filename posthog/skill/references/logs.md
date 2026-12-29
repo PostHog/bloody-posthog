@@ -63,7 +63,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - **Text printed straight to stdout or stderr is not captured**, for example with `std.sys.Stdio.eprintln`. Log it with `std.Log` or a logger instead.
 - Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
-- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
+- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
 
 ## Config

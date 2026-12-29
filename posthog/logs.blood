@@ -271,7 +271,8 @@ priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Fie
 /// `LogsConfig.min_level` and above also go to PostHog's Logs, with their fields as attributes.
 /// Logging never waits for the network, so send with `run` or `with_background_flush`.
 ///
-/// A record inside a `std.Log` span has the span's trace. The spans themselves are not sent. A
+/// A record inside a `std.Log` span has the span's trace. The spans themselves are not sent, and
+/// those below `Info` count only when `LogsConfig.min_level` or the log underneath wants them. A
 /// forked task does not inherit the span: pass its `context()` as `ctx`, or as the parent of a span.
 ///
 /// `Log` is the other layer, which turns errors into exceptions. A program can provide both.
