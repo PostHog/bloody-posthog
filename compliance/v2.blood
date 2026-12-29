@@ -235,17 +235,25 @@ fn group_identify(c: posthog.Client, args: std.json.Value) -> std.json.Value nee
     void()
 }
 
-/// Reports an error with a type and a message. A Blood failure has no cause, no members and no
+/// Reports an error with a type and a message, or a value that is not an error at all, as a
+/// program may pass anything that can be shown. A Blood failure has no cause, no members and no
 /// stack of its own, so a case that gives one is not the SDK's to pass.
 @inline(never)
 fn capture_exception_v2(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
     let error = member(args, "error") ?? return unsupported("no error")
-    for extra in ["cause", "errors", "stack", "value"] {
+    for extra in ["cause", "errors", "stack"] {
         if member(error, extra).is_some() { return unsupported("a Blood failure has no `$extra`") }
     }
-    let event = posthog.Event.exception(text(error, "message") ?? "")
-        .with_exception_type(text(error, "type") ?? "Error")
-        .with_distinct_id(text(args, "distinct_id") ?? "")
+    let event = if member(error, "value") is .Some(raw) {
+        if member(raw, "stack").is_some() { return unsupported("a Blood value has no stack of its own") }
+        match raw {
+            .Str { value } => posthog.Event.exception(value),
+            other => posthog.Event.exception(other),
+        }
+    } else {
+        posthog.Event.exception(text(error, "message") ?? "").with_exception_type(text(error, "type") ?? "Error")
+    }
+    event = event.with_distinct_id(text(args, "distinct_id") ?? "")
     if member(args, "properties").unwrap_or(.Null) is .Object { keys, values } {
         for i in 0..keys.len() { event = event.with(keys[i], values[i]) }
     }

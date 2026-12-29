@@ -123,7 +123,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # The harness has no published image for its second protocol, so both come from source.
+      # From source, to choose the commit of sdk-specs. The published image,
+      # ghcr.io/posthog/sdk-test-harness-v2, has the cases of the commit that its release names.
       HARNESS_COMMIT: 90627c393f29e04eb9e6d1902ccdd62395a0582f
       SPECS_COMMIT: 3cb702eb73cfef7c1ef0e0462800023901787c67
     steps:

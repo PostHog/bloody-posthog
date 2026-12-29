@@ -3,15 +3,11 @@
 
 # How many cases pass, with the commits of the harness and of sdk-specs that CI names. It changes
 # with those commits, and when the adapter says that the SDK can do more or less.
-passed | 263 cases
+passed | 267 cases
 
-# A Blood failure is a value. It has no stack of its own, no cause and no members, and it is not a
-# raw JSON value. The stack that is reported is that of the capture, which the SDK marks as synthetic.
+# A Blood failure is a value. It has no stack of its own, no cause and no members. The stack that
+# is reported is that of the capture, which the SDK marks as synthetic.
 failed_assertion | acceptance/public/capture-exception.feature::Server exception capture delivers a native handled exception with caller properties
-unsupported_binding | acceptance:server:capture-exception:normalized:string
-unsupported_binding | acceptance:server:capture-exception:normalized:zero
-unsupported_binding | acceptance:server:capture-exception:normalized:false
-unsupported_binding | acceptance:server:capture-exception:normalized:object
 unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture preserves existing crash-first stack frames in entry-first order
 unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture orders a wrapper before its root cause
 unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture attaches aggregate members to their parent
