@@ -108,6 +108,7 @@ priv fn is_within_rate(c: Client) -> bool needs { Services } {
         } else {
             let first = !s.window_warned
             s.window_warned = true
+            s.lost += 1
             (false, first)
         }
     }
@@ -208,6 +209,7 @@ priv fn drain_logs(c: Client, deadline: Deadline, mut warnings: Vec<str>, mut sa
             c.logs.with { mut s =>
                 s.in_flight = 0
                 s.lost += count
+                s.full_warned = false
             }
             warnings.push(lost_logs(count, "lost", reason))
             continue(1)
