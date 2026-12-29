@@ -105,8 +105,9 @@ priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Str
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
-        if std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
-        env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
+        let name = std.text.from_utf8_lossy(e.key)
+        if name == "BLOOD_BACKTRACE" || (std.os.target() is .Windows && std.text.ascii_lower_str(name) == "blood_backtrace") { continue }
+        env.push("$name=${std.text.from_utf8_lossy(e.value)}")
     }
     env.push("$mark=1")
     command.env = .Some(env)

@@ -32,13 +32,14 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function stop(command) {
   events.length = 0;
   const env = { ...process.env, POSTHOG_HOST: `http://127.0.0.1:${server.address().port}` };
+  delete env.EARLY;
   const child = spawn(command[0], [...command.slice(1), "wait"], { env, stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   const pid = await new Promise((resolve, reject) => {
     child.once("exit", () => reject(new Error(`ended early: ${stderr}`)));
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
-      const found = /^pid (\d+)$/m.exec(stderr);
+      const found = /^pid (\d+)\n/m.exec(stderr);
       if (found) resolve(Number(found[1]));
     });
   });
@@ -48,7 +49,7 @@ async function stop(command) {
     await wait(100);
     try { process.kill(pid, 0); } catch { return { ended: true, reports: events.length }; }
   }
-  process.kill(pid, "SIGKILL");
+  // It ends on its own.
   return { ended: false, reports: events.length };
 }
 
@@ -76,6 +77,8 @@ for (const [how, status, expected] of cases) {
 }
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
 check("trap after early output: the stack is still reported", early.exceptions[0]?.stacktrace?.frames.length > 1 && !early.stderr.includes("posthog-supervised"), early);
+const quiet = await run("trap", [process.argv[2]], { [windows ? "Blood_Backtrace" : "BLOOD_BACKTRACE"]: "0" });
+check("trap with backtraces turned off: the backtrace is still printed", quiet.status === 101 && quiet.stderr.includes("backtrace:"), quiet);
 const noisy = await run("noisy");
 check("noisy: a process left behind does not hold up the report", noisy.status === 101 && noisy.exceptions.length === 1 && noisy.seconds < 25, noisy);
 
