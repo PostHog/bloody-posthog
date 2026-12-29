@@ -2,6 +2,10 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: the `posthog.LogsStdio` layer sends what a program prints through `std.sys.Stdio` to PostHog's Logs, one record for each line, and still prints it. `posthog.StdioLogs` sets the level of stdout and stderr, or leaves one out.
+
 ## 0.12.0 - 2026-12-29
 
 - Changed: `client.logger` takes a `posthog.LoggerContext`, which has the `flags` and `trace` that `LogContext` had in 0.11.0. `LogContext` is for `posthog.LogsFor` and has the person and the session only. A call with named settings, such as `client.logger(distinct_id: id)`, does not change. Replace `LogContext { .. }` with `LoggerContext { .. }` where it is passed to `client.logger`.

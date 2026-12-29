@@ -1,0 +1,129 @@
+namespace posthog
+
+priv fn print_all(client: Client) needs { Services, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LogsStdio(client, .{}) } {
+        std.sys.Stdio.write_out("one\ntw")?
+        std.sys.Stdio.eprintln("careful")
+        std.sys.Stdio.write_out_no_sigpipe("o\r\n\n  \n")?
+        std.sys.Stdio.write_err_bytes("a\nb\n")?
+        std.sys.Stdio.write_err_bytes_no_sigpipe("c\n")?
+        std.sys.Stdio.write_out("no end")?
+    }
+}
+
+test "what a program prints is sent line by line, and still printed" {
+    provide { Fakes, std.sys.Stdio.Capture, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 1 }, ..config() })
+        assert (try print_all(c)).is_ok()
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "one\ntwo\r\n\n  \nno end"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "careful\na\nb\nc\n"
+        assert http.ClientStubCtrl.request_count() == 0
+        assert c.log_counts().queued == 6
+        assert c.shutdown().logs == LogsReport { sent: 7 }
+        assert bodies(0) == "one,careful,two,a,b,c,no end"
+        for i in 0..7u64 {
+            let stream = if i == 0 || i == 2 || i == 6 { "stdout" } else { "stderr" }
+            assert attribute_at(0, "$RECORDS/$i/attributes", "log.iostream") == "{\"stringValue\":\"$stream\"}"
+        }
+        assert at(0, "$RECORDS/0/severityText") == "\"INFO\"" && at(0, "$RECORDS/1/severityText") == "\"INFO\""
+    }
+}
+
+priv fn print_errors_only(client: Client) needs { Services, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LogsStdio(client, .{ stdout: .None, stderr: .Some(.Error) }) } {
+        std.sys.Stdio.write_out("data\n")?
+        std.sys.Stdio.eprintln("failed")
+        std.sys.Stdio.write_err_bytes("cut")?
+    }
+}
+
+test "a stream is left out or has a level of its own" {
+    provide { Fakes, std.sys.Stdio.Capture, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        assert (try print_errors_only(c)).is_ok()
+        let _ = c.shutdown()
+        assert bodies(0) == "failed,cut"
+        assert at(0, "$RECORDS/0/severityText") == "\"ERROR\"" && at(0, "$RECORDS/1/severityText") == "\"ERROR\""
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "data\n"
+        let off = Client.new(Config { disabled: true, ..config() })
+        assert (try print_all(off)).is_ok()
+        assert off.shutdown().logs == LogsReport {} && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv fn print_buffered(client: Client) needs { Services, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LogsStdio(client, .{}) } {
+        let w = std.io.StdoutWriter.new()
+        w.write_str("buffered\n")?
+        w.finish()?
+    }
+}
+
+test "a buffered writer is seen, and output that failed is not" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        provide { std.sys.Stdio.Capture } {
+            assert (try print_buffered(c)).is_ok()
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "buffered\n"
+        }
+        provide { std.sys.Stdio.BrokenPipe } { assert (try print_buffered(c)).is_err() }
+        assert c.shutdown().logs.sent == 1 && bodies(0) == "buffered"
+    }
+}
+
+/// Reports to the stream that `LogsStdio` listens to.
+priv fn print_with_reporter(client: Client) needs { Services, std.sys.Stdio } {
+    provide { LogsStdio(client, .{}) } {
+        provide { Reporter.Stderr } {
+            std.sys.Stdio.eprintln("mine")
+            client.capture_log(LogRecord.new(" "))
+        }
+        std.sys.Stdio.eprintln("also mine")
+    }
+}
+
+test "the lines of the SDK's reporter are not sent" {
+    provide { Fakes, std.sys.Stdio.Capture, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { debug: true, ..config() })
+        print_with_reporter(c)
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("without text")
+        let _ = c.shutdown()
+        assert bodies(0) == "mine,also mine"
+    }
+}
+
+test "a line that never ends is cut between characters" {
+    let long = ""
+    while long.len() < MAX_PRINTED_BYTES - 1 { long.push("a") }
+    long.push("é!")
+    let pending = std.bytes.Bytes.new()
+    let first = take_lines(mut pending, long)
+    assert first.len() == 1 && first[0].len() == MAX_PRINTED_BYTES - 1
+    assert take_lines(mut pending, "\n") == ["é!"]
+}
+
+test "however the output is cut into writes, the lines are the same" {
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let bytes = [b"ab\n\r \xc3\xa9\xf0\x9f\x92\xa9\xff"[t.pick(12)] for _ in 0..t.pick(80)]
+        let whole = std.bytes.Bytes.new()
+        let want = take_lines(mut whole, bytes)
+        let pending = std.bytes.Bytes.new()
+        let got: Vec<str> = []
+        let from: u64 = 0
+        while from < bytes.len() {
+            let to = std.num.min(from + 1 + t.pick(9), bytes.len())
+            for line in take_lines(mut pending, bytes.view_of()[from..to]) { got.push(line.clone()) }
+            from = to
+        }
+        got == want && pending.view_of() == whole.view_of()
+    }
+}
+
+test "binary output without line breaks is cut and never traps" {
+    verify.property(seed: 22, trials: 30) { mut t =>
+        let byte = [0u8, 0x80, 0xbf, 0xc3, 0xf0, 0xff][t.pick(6)]
+        let pending = std.bytes.Bytes.new()
+        let lines = take_lines(mut pending, Vec.filled<u8>(3 * MAX_PRINTED_BYTES + t.pick(9), byte))
+        lines.len() == 3 && pending.len() < MAX_PRINTED_BYTES
+    }
+}
