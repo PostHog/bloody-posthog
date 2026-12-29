@@ -511,7 +511,7 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
-Stack traces with uploaded symbols work on macOS and on Linux with glibc, with `posthog.native.Live`.
+Stack traces with uploaded symbols work on macOS and on Linux, with glibc or musl (Alpine), with `posthog.native.Live`.
 
 ### Error tracking on Windows
 

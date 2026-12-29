@@ -10,7 +10,7 @@ priv shareable extern service Kernel {
     fn raise(code: u32, flags: u32, count: u32, arguments: u64) = "RaiseException";
 }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, Kernel } fails { PayError } {
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Kernel, posthog.Services } fails { PayError } {
     std.sys.Stdio.eprintln("started ${std.sys.Env.var("MARK") ?? "-"} ${std.sys.Env.var("POSTHOG_SUPERVISED") ?? "-"}")
     let empty: Vec<u8> = []
     let windows = std.os.target() is .Windows
@@ -38,8 +38,22 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
             std.sys.Clock.sleep(std.time.seconds(30))
             0
         },
+        "caught" => {
+            report([posthog.Event.exception(PayError.Declined)])
+            0
+        },
+        "caught-worker" => {
+            report(std.tasks.run_workers(2) { _i => posthog.Event.exception(PayError.Declined) })
+            0
+        },
         _ => 7,
     }
+}
+
+fn report(events: Vec<posthog.Event>) needs { std.sys.Env, posthog.Services } {
+    let client = posthog.Client.new(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None)
+    for e in events { let _ = client.capture(e.clone()) }
+    let _ = client.shutdown()
 }
 
 /// What `noisy` leaves behind on Windows, which has no shell for it.
@@ -73,7 +87,7 @@ pub fn main() -> u8 fails { PayError } {
         }
         if std.sys.Env.var("EARLY") is .Some(text) { std.sys.Stdio.write_err_bytes(text) ?? () }
         // The mock server has no TLS.
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { std.tasks.PoolTasks, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             posthog.supervise(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }
         }
     }
