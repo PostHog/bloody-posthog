@@ -68,16 +68,32 @@ priv fn log_printed(c: Client, stream: Stream, level: Option<LogLevel>, bytes: [
     if !c.enabled || bytes.is_empty() { return }
     // Printed by the HTTP client or `Reporter`: see `call_out`.
     if c.state.with({ mut s => s.outside.contains(std.tasks.job_id()) }) { return }
-    let lines = c.printed.with { mut p =>
-        match stream {
-            .Stdout => { p.stdout_level = as_level; take_lines(mut p.stdout, bytes) },
-            .Stderr => { p.stderr_level = as_level; take_lines(mut p.stderr, bytes) },
-        }
-    }
     let is_queued = false
-    for line in lines { if submit_line(c, stream, as_level, line) { is_queued = true } }
+    let from: u64 = 0
+    // In pieces, so that a large text is not in memory again as all of its lines.
+    while from < bytes.len() {
+        let to = piece_end(bytes, from)
+        let lines = c.printed.with { mut p =>
+            match stream {
+                .Stdout => { p.stdout_level = as_level; take_lines(mut p.stdout, bytes[from..to]) },
+                .Stderr => { p.stderr_level = as_level; take_lines(mut p.stderr, bytes[from..to]) },
+            }
+        }
+        for line in lines { if submit_line(c, stream, as_level, line) { is_queued = true } }
+        from = to
+    }
     // Sending here would wait for the network.
     if is_queued { let _ = wake_background(c, .Logs) }
+}
+
+/// Where the piece that starts at `from` ends: after a line if it has one, so that another task
+/// cannot print into the middle of the next.
+priv fn piece_end(bytes: [u8], from: u64) -> u64 {
+    let limit = std.num.min(from + MAX_PRINTED_BYTES, bytes.len())
+    if limit == bytes.len() { return limit }
+    let end = limit
+    while end > from && bytes[end - 1] != '\n' { end -= 1 }
+    if end == from { limit } else { end }
 }
 
 priv fn submit_line(c: Client, stream: Stream, level: LogLevel, line: str) -> bool needs { Services } {

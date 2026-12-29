@@ -71,6 +71,21 @@ test "a buffered writer is seen, and output that failed is not" {
     }
 }
 
+priv fn print_text(client: Client, text: str) needs { Services, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LogsStdio(client, .{}) } { std.sys.Stdio.write_out(text)? }
+}
+
+test "a large text printed at once keeps all of its lines, in order" {
+    provide { Fakes, std.sys.Stdio.Capture, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 1_000 }, ..config() })
+        let padding = std.text.from_utf8_lossy(Vec.filled<u8>(300, '.'))
+        let want = ["$i$padding" for i in 0..600u64]
+        assert (try print_text(c, std.text.join(want, "\n"))).is_ok()
+        assert c.shutdown().logs.sent == 600
+        assert bodies(0) == std.text.join(want, ",")
+    }
+}
+
 /// Reports to the stream that `LogsStdio` listens to.
 priv fn print_with_reporter(client: Client) needs { Services, std.sys.Stdio } {
     provide { LogsStdio(client, .{}) } {
