@@ -394,8 +394,8 @@ priv const STUCK_GRACE_MS: u64 = 1_000
 priv enum Taken {
     /// This task may send, and calls `end_turn` after.
     Granted,
-    /// Called by the HTTP client or clock of a send, which would wait for itself, or for a send
-    /// that waits for it. That send, or the next one, takes what is queued.
+    /// Called by the HTTP client or clock of a send, which would wait for itself. That send, or
+    /// the next one, takes what is queued.
     Nested,
     GaveUp,
 }
@@ -405,13 +405,9 @@ priv fn holds(l: Lane, job: u64) -> bool { l.turn.with { mut t => t.sender == jo
 /// Waits until no other task sends on `l`.
 priv fn take_turn(c: Client, l: Lane) -> Taken {
     let job = std.tasks.job_id()
-    if holds(l, job) { return .Nested }
-    // Two sends that wait for each other's lane would never end.
-    if holds(c.events_lane, job) || holds(c.logs_lane, job) {
-        if !l.sending.try_acquire(1) { return .Nested }
-        l.turn.with { mut t => t.sender = job }
-        return .Granted
-    }
+    // Also for the other lane: two sends could wait for each other, and an HTTP client may not
+    // expect a request from inside its own.
+    if holds(c.events_lane, job) || holds(c.logs_lane, job) { return .Nested }
     // A cancelled task must not wait for another task's retries, nor the only thread for itself.
     let seen = l.turn.with { mut t => t.progress }
     let still_ms: u64 = 0

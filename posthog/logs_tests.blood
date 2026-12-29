@@ -638,3 +638,31 @@ test "the size limit counts what describes the program" {
         for i in 0..2u64 { assert sent(i).len() <= LOGS_BYTES_TARGET }
     }
 }
+
+/// Flushes inside each request, and notes a request that starts inside another.
+priv layer OneAtATime(client: Client, open_now: std.sync.Atomic<u64>, nested: std.sync.Atomic<u64>): http.Client needs { http.Client, Services } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if open_now.fetch_add(1, .AcqRel) > 0 { let _ = nested.fetch_add(1, .AcqRel) }
+        defer { let _ = open_now.fetch_sub(1, .AcqRel) }
+        let _ = client.flush()
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn flush_one_at_a_time(client: Client, open_now: std.sync.Atomic<u64>, nested: std.sync.Atomic<u64>) needs { Services } {
+    provide { OneAtATime(client, open_now, nested) } { let _ = client.flush() }
+}
+
+test "a flush inside a request for events does not start one for logs" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        c.capture_log(LogRecord.new("a"))
+        let (open_now, nested) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        flush_one_at_a_time(c, open_now, nested)
+        assert nested.load(.Acquire) == 0
+        assert http.ClientStubCtrl.request_count() == 2
+        assert c.shutdown().is_complete()
+    }
+}
