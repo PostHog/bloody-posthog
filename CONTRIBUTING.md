@@ -44,6 +44,16 @@ PORT=8080 blood run compliance.main
 uv run posthog-test-harness run --adapter-url http://localhost:8080 --mock-url http://127.0.0.1:8081 --sdk-type server
 ```
 
+The same adapter speaks the harness's second protocol, which runs the acceptance cases of [sdk-specs](https://github.com/PostHog/sdk-specs): identify, alias, group identify, captured exceptions, and flags that are evaluated once and read many times. With checkouts of both repositories:
+
+```sh
+scripts/test-acceptance.sh ../posthog-sdk-test-harness ../sdk-specs
+```
+
+It compares the cases that do not pass with `compliance/acceptance-expected.txt`, which says for each why. Take a case out of that file when it passes, and add one only with its reason. CI runs the commits of both repositories that `.github/workflows/ci.yml` names.
+
+Make sure that nothing else listens on the adapter's port. An adapter that an earlier run left behind answers in place of the new one.
+
 ## Release
 
 Blood installs the SDK from the tag. The GitHub release has the notes from [CHANGELOG.md](CHANGELOG.md).

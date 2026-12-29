@@ -79,7 +79,7 @@ function missing_caps(found, list,    n, parts, i, part) {
 function need(what, line) { printf "%s:\n    %s\n", what, line; bad = 1 }
 function dep(name, path, ffi,    found, line) {
   found = block(package, "Dep", "name: \"" name "\"")
-  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.8.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") " }"
+  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.9.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") " }"
   if (found == "") { need("add to `deps` in package.blood", line); return }
   if (missing_caps(found, ALL)) need("the `" name "` dependency needs", caps_line(ALL))
   if (ffi && found !~ /allow_ffi: *true/) need("the `" name "` dependency needs", "allow_ffi: true")

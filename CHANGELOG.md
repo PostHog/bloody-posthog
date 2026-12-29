@@ -4,16 +4,19 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
+- Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
+- Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
+- Added: `Test.logs` returns the log records that arrived.
+
+## 0.9.0 - 2026-12-29
+
 This version changes how a client gets its project token. See "To upgrade" below.
 
 - Changed: the project token is a setting like the others, `project_token`, and has a name: `posthog.Client.new(project_token: token)`. `posthog.Client.new(flush_at: 20)` now changes a setting and takes the token from `POSTHOG_PROJECT_TOKEN`. `supervise` and `supervise_program` take it the same way.
 - Changed: an event that a full queue refuses reaches `Reporter.lost`, with the reason `.QueueFull`. Stderr still has one line for as long as the queue stays full.
 - Changed: the skill moved from `skills/posthog` to `posthog/skill`. It is now part of the `posthog` package, so an installed package has the skill of its own version.
 - Added: `migrations/to-0.9.0.blood` rewrites `posthog.Client.new(token)`, and names the other calls to change.
-- Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
-- Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
-- Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
-- Added: `Test.logs` returns the log records that arrived.
 
 To upgrade:
 
