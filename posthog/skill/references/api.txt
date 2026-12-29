@@ -138,6 +138,9 @@ posthog/logs.blood:
   pub struct LoggerContext  // What the records of a `Logger` have in common.
   pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
   pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
+posthog/logs_stdio.blood:
+  pub layer LogsStdio(client: Client, streams: StdioLogs): std.sys.Stdio needs { std.sys.Stdio, Services }  // Wraps the `std.sys.Stdio` underneath: everything is still printed, and each line also goes to PostHog's Logs, with the stream (`stdout` or `stderr`) as the attribute `log.iostream`.
+  pub struct StdioLogs  // How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.
 posthog/os_info.blood:
   pub shareable service OsInfo default OsInfo.None  // What the operating system says about itself, which log records carry as `os.version`.
   pub layer OsInfo.Files: OsInfo needs { std.sys.Fs }  // Reads the version from the files in which macOS and Linux keep it.
@@ -616,6 +619,15 @@ pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;
     fn image() -> Option<BinaryImage>;
+}
+
+/// How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.
+@derive(Copy)
+pub struct StdioLogs {
+    /// Leave it out for a program whose output is data.
+    pub stdout: Option<LogLevel> = .Some(.Info),
+    /// Programs print more than errors here, so the level is no higher than that of `stdout`.
+    pub stderr: Option<LogLevel> = .Some(.Info),
 }
 
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
