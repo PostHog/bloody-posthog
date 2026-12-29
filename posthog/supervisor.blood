@@ -45,8 +45,7 @@ pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } f
 
 /// Runs the program in a copy and returns its status, or `None` when this process is to run it.
 priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
-    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
-    if !supported { return .None }
+    if std.os.target() is .Wasm { return .None }
     if std.sys.Env.var(SUPERVISED).is_some() {
         greet()
         return .None
@@ -65,22 +64,12 @@ priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, Supe
 /// the program, looked up on `PATH`, and its arguments. Returns the program's status, and fails
 /// only when it cannot be started.
 ///
-/// Leaves the report to a program that calls `supervise` itself. On Windows it runs the program
-/// and reports nothing.
+/// Leaves the report to a program that calls `supervise` itself.
 pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
-    let program = std.sys.argv_command(command)
-    // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.
-    let supported = std.os.target() is .MacOs || std.os.target() is .Linux
-    if !supported { return run_only(move program)? }
-    let child = start(move program, .Some(WRAPPED), .Capture)?
+    let child = start(std.sys.argv_command(command), WRAPPED, .Capture)?
     let pid = child.pid().to_u64()
     report_program(move config, pid, watch(move child, .Some(pid)))
-}
-
-priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let child = start(move program, .None, .Inherit)?
-    exit_status(child.wait() ?? .Unknown)
 }
 
 priv fn report_program(move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
@@ -108,21 +97,24 @@ priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
 priv fn start_copy() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = std.os.args()
-    start(move command, .Some(SUPERVISED), .Capture)?
+    start(move command, SUPERVISED, .Capture)?
 }
 
-/// Starts `command`, with `mark` set in its environment when it is to be watched.
-priv fn start(move command: std.sys.Command, move mark: Option<str>, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+/// Starts `command` with `mark` set in its environment.
+priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
-        if mark.is_some() && std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
+        if std.bytes.cmp(e.key, b"BLOOD_BACKTRACE") == .Equal { continue }
         env.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")
     }
-    if mark is .Some(name) { env.push("$name=1") }
+    env.push("$mark=1")
     command.env = .Some(env)
     std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Inherit, stdout: .Inherit, stderr, own_group: false, reset_sigpipe: false,
+        stdin: .Inherit, stdout: .Inherit, stderr, reset_sigpipe: false,
+        // On Windows a group ends with the process that made it. Without one, stopping this process,
+        // which sends no signal there, would leave the copy running. See `release`.
+        own_group: std.os.target() is .Windows,
     })?
 }
 
@@ -137,7 +129,7 @@ priv struct Ended {
 /// Passes the copy's stderr on, and signals to it, until it ends.
 priv fn watch(move child: std.sys.IoChild, expected: Option<u64> = .None) -> Ended needs { SupervisorServices } {
     // A terminal sends Ctrl-C to the copy as well. This process only has to outlive it.
-    let signals: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Quit, .Term, .Hup, .Usr1, .Usr2])?) } catch { std.sys.IoError { .. } => .None }
+    let signals: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open(watched_signals())?) } catch { std.sys.IoError { .. } => .None }
     let relay = Relay { expected }
     let exit: Option<std.sys.Exit> = .None
     let open = true
@@ -157,8 +149,25 @@ priv fn watch(move child: std.sys.IoChild, expected: Option<u64> = .None) -> End
     }
     finish_relay(mut relay)
     if move signals is .Some(watcher) { std.sys.Signals.close(move watcher) ?? () }
-    let ended = child.wait() ?? exit.unwrap_or(.Unknown)
-    Ended { exit: exit.unwrap_or(ended), stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting }
+    let ended = exit.unwrap_or(.Unknown)
+    release(move child)
+    Ended { exit: ended, stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting }
+}
+
+/// Lets go of a copy that has ended.
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        // Unlike `wait`, this leaves the processes that the copy started running, as elsewhere.
+        match child.detach() {
+            .Ok(_) => {},
+            .Err(std.sys.IoDetachError { child: kept, .. }) => { let _ = kept.wait() ?? .Unknown },
+        }
+    } else { let _ = child.wait() ?? .Unknown }
+}
+
+/// Windows has no more than these, and refuses to watch any when asked for others.
+priv fn watched_signals() -> Vec<std.sys.Signal> {
+    if std.os.target() is .Windows { [.Int, .Quit, .Term, .Hup] } else { [.Int, .Quit, .Term, .Hup, .Usr1, .Usr2] }
 }
 
 /// Reports the end of the program, unless it ended as programs do.
@@ -183,6 +192,8 @@ priv fn copy_image(loaded: Option<u64>) -> Option<BinaryImage> needs { StackTrac
 
 priv fn forward(watcher: std.sys.SignalWatcher, pid: u32) needs { std.sys.Signals, std.sys.Process } {
     let sent = std.sys.Signals.try_recv(watcher) ?? .None
+    // A Windows console tells every process in it, and sending a signal there ends the process.
+    if std.os.target() is .Windows { return }
     let mac = std.os.target() is .MacOs
     let number: i32 = match sent {
         .Some(.Term) => 15,

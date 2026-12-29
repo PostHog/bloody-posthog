@@ -444,14 +444,16 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
-Stack traces work on macOS and on Linux with glibc, with `posthog.native.Live`.
+Stack traces with uploaded symbols work on macOS and on Linux with glibc, with `posthog.native.Live`.
 
 ### Error tracking on Windows
 
 Only error tracking is limited on Windows:
 
 - Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` runs the block without supervising it, so traps, crashes and uncaught failures are not reported. `posthog-supervise` likewise only runs the program, with its environment as it is.
+- `supervise` and `posthog-supervise` report traps, crashes and uncaught failures, but with only the frames that have a name: the function that trapped, and in a program built with `--symbols` and run next to its PDB file, those that led to it. Uploaded symbols are not used.
+- A crash has the name of its exception, such as `EXCEPTION_ACCESS_VIOLATION`, and the status 101 that Blood gives it. A program that Windows ends without an exception handler, such as for a corrupted heap, has the status 128 plus the closest signal.
+- Windows has no signals to pass on. Ending the first copy ends the second too, and Ctrl-C reaches both.
 
 ### Default properties
 
