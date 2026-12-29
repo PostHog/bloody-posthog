@@ -125,7 +125,9 @@ jobs:
     env:
       # From source, to choose the commit of sdk-specs. The published image,
       # ghcr.io/posthog/sdk-test-harness-v2, has the cases of the commit that its release names.
-      HARNESS_COMMIT: 90627c393f29e04eb9e6d1902ccdd62395a0582f
+      # The head of PostHog/posthog-sdk-test-harness#145, which answers flag fixtures in the v4
+      # shape. Name the commit on its main branch once that is merged.
+      HARNESS_COMMIT: 51af36d082e17981a44b1e8a9033dc746e525dd1
       SPECS_COMMIT: 3cb702eb73cfef7c1ef0e0462800023901787c67
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

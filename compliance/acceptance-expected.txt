@@ -3,7 +3,7 @@
 
 # How many cases pass, with the commits of the harness and of sdk-specs that CI names. It changes
 # with those commits, and when the adapter says that the SDK can do more or less.
-passed | 267 cases
+passed | 281 cases
 
 # A Blood failure is a value. It has no stack of its own, no cause and no members. The stack that
 # is reported is that of the capture, which the SDK marks as synthetic.
@@ -15,23 +15,6 @@ unsupported_binding | acceptance/public/capture-exception.feature::Server except
 
 # The SDK sends a property that is null as null.
 unsupported_binding | acceptance/public/capture-exception.feature::Server exception capture drops null-valued custom object properties on the wire
-
-# The harness answers these cases in the older `featureFlags` shape, whatever version the request
-# asks for. The SDK asks for version 4 and reads only that, so it finds no flags in the answer.
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot reads share one evaluation and deduplicate exposure
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot projections distinguish disabled variant and missing flags
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot payload reads are silent and retain JSON semantics
-failed_assertion | server_snapshot_payload_false
-failed_assertion | server_snapshot_payload_zero
-failed_assertion | server_snapshot_payload_string
-failed_assertion | server_snapshot_payload_json_looking_string
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot independent requests retain identity and group context
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot forwards explicit evaluation context
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot request-time key scope and enumeration stay silent
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot explicit-key filters preserve the original and stay silent
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot filtered values retain decisions and share exposure dedupe
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot accessed-key filtering before value use is empty and silent
-failed_assertion | acceptance/public/evaluate-flags.feature::Server snapshot accessed-key filtering selects used flags without parent leakage
 
 # `is_enabled` has no default for a missing flag, and the SDK has no setting for imports of old events.
 unsupported_binding | acceptance/public/evaluate-flags.feature::Server snapshot supported caller defaults affect only missing enablement
