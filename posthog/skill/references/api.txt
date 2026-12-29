@@ -100,15 +100,15 @@ posthog/log.blood:
 posthog/logs.blood:
   pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs { Services }  // Queues a log record for PostHog's Logs, with the time of this call, and says what became of it.
   pub fn Client.log_counts(c: Client) -> LogsReport  // The log records of the client since it was made: `sent`, `queued` now, and `lost`, which counts every record that `Reporter.lost_logs` got, also those over the queue or the rate limit.
-  pub fn Client.logger(c: Client, move context: LogContext = LogContext {}) -> Logger from { c }  // A logger, whose records belong to the person and session of `context`.
-  pub fn FeatureFlagEvaluations.enabled_keys(f: FeatureFlagEvaluations) -> Vec<str>  // The keys of the flags that are on, for `LogContext.flags`.
+  pub fn Client.logger(c: Client, move context: LoggerContext = LoggerContext {}) -> Logger from { c }  // A logger, whose records belong to the person and session of `context`.
+  pub fn FeatureFlagEvaluations.enabled_keys(f: FeatureFlagEvaluations) -> Vec<str>  // The keys of the flags that are on, for `LoggerContext.flags`.
   pub struct LogAttributes  // Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
   pub fn LogAttributes.new() -> LogAttributes  // No attributes yet.
   pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T) -> LogAttributes  // Sets an attribute, from any `std.Json` value.
   pub fn LogAttributes.with_float(move a: LogAttributes, key: str, value: f64) -> LogAttributes  // Sets an attribute to a number, also one that is not finite.
   pub enum LogCaptured  // What `Client.capture_log` or a `Logger` did with a record.
   pub fn LogCaptured.is_queued(c: LogCaptured) -> bool  // Whether the record was queued.
-  pub struct LogContext  // Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
+  pub struct LogContext  // Whom the records inside a `LogsFor` layer are about.
   pub enum LogLevel  // How serious a log record is.
   pub struct LogRecord  // One log record, for `Client.capture_log`.
   pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
@@ -135,6 +135,7 @@ posthog/logs.blood:
   pub fn Logger.info(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Info`.
   pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Trace`.
   pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Warn`.
+  pub struct LoggerContext  // What the records of a `Logger` have in common.
   pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
   pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
 posthog/os_info.blood:
@@ -401,18 +402,12 @@ pub enum LogCaptured {
     RateLimited,
 }
 
-/// Whom the records of a `Logger`, or of a `LogsFor` layer, are about.
+/// Whom the records inside a `LogsFor` layer are about.
 pub struct LogContext {
     /// The person.
     pub distinct_id: str = "",
     /// The browser session, for the link to its replay.
     pub session_id: str = "",
-    /// The keys of the flags that are on, as `FeatureFlagEvaluations.enabled_keys` gives them. Of a
-    /// `Logger` only.
-    pub flags: Vec<str> = [],
-    /// The span to link the records to, such as the one of the request. Of a `Logger` only: the
-    /// `Logs` layer takes the trace from the spans of `std.Log`.
-    pub trace: Option<std.log.SpanContext> = .None,
 }
 
 /// How serious a log record is.
@@ -435,6 +430,18 @@ pub struct LogRecord {
 
 /// Captures log records with one call for each level. `Client.logger` makes it.
 pub struct Logger {
+}
+
+/// What the records of a `Logger` have in common.
+pub struct LoggerContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+    /// The keys of the flags that are on, as `FeatureFlagEvaluations.enabled_keys` gives them.
+    pub flags: Vec<str> = [],
+    /// The span to link the records to, such as the one of the request.
+    pub trace: Option<std.log.SpanContext> = .None,
 }
 
 /// How a `Client` sends log records, as `Config.logs`. `Config.compression` and the
