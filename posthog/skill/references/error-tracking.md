@@ -6,7 +6,7 @@ Blood has no exceptions, and nothing is captured automatically. There are three 
 |---|---|---|
 | A failure you catch | `capture_exception` | everywhere |
 | Its stack trace | the `posthog.native` package | macOS and Linux |
-| A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS and Linux |
+| A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS, Linux and Windows |
 | `std.Log.error` | the `posthog.LogExceptions` layer | everywhere |
 
 ## Stack traces and crashes need `posthog.native`
@@ -83,7 +83,8 @@ pub fn main() -> u8 {
 - The report has no person and no log steps. Put what is true for the whole program in `defaults`.
 - Out-of-memory kills (`SIGKILL`) are not reported.
 - The program's stderr is a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
-- On Windows and WebAssembly nothing is reported. Windows still runs the block. Do not call it on WebAssembly.
+- On Windows a crash is an exception such as `EXCEPTION_ACCESS_VIOLATION`, with the status 101. Ending the first copy ends the second too.
+- Do not call it on WebAssembly.
 
 To report crashes of a program you cannot change, build `posthog-supervise` from a checkout of the SDK and put it in front:
 
@@ -140,4 +141,4 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 - On Linux, `strip` only after uploading.
 - `--include-source` uploads your source code. Ask the user first.
 - Stack traces need macOS, or Linux with glibc. Alpine and other musl systems have none.
-- Windows and WebAssembly have the type and message only. Uploading their symbols does not help.
+- Caught errors on Windows and WebAssembly have the type and message only. Crash reports on Windows have the functions that the program itself can name. Uploading symbols of either does not help.

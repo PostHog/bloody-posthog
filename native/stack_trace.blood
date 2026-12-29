@@ -4,7 +4,7 @@ priv const MAX_FRAMES: u64 = 128
 
 /// What a native `main` provides instead of `posthog.Live`: the same, with stack traces for
 /// errors and what `posthog.supervise` needs to report crashes.
-pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix }
+pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix, Ucrt }
 
 /// The macOS calls behind `StackTrace`.
 @target(os: "macos")
@@ -28,6 +28,12 @@ priv shareable extern service Posix {
     fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
 }
 
+/// The call behind `Environment` on Windows, where an empty value removes the variable.
+@target(os: "windows")
+priv shareable extern service Ucrt {
+    fn put(@ptr name: [u8], @ptr value: [u8]) -> i32 = "_putenv_s";
+}
+
 /// Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
 pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc } {
     fn addresses() -> Vec<u64> {
@@ -42,10 +48,11 @@ pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc } {
     }
 }
 
-/// Removes environment variables on macOS and Linux, and does nothing elsewhere.
-pub layer Environment: posthog.Environment needs { Posix } {
+/// Removes environment variables on macOS, Linux and Windows, and does nothing elsewhere.
+pub layer Environment: posthog.Environment needs { Posix, Ucrt } {
     fn unset(name: str) {
         if std.os.target() is .MacOs || std.os.target() is .Linux { let _ = Posix.unset(std.bytes.of_str("$name\0")) }
+        else if std.os.target() is .Windows { let _ = Ucrt.put(std.bytes.of_str("$name\0"), b"\0") }
     }
 }
 

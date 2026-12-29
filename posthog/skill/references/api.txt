@@ -2,7 +2,7 @@ The public API of posthog, posthog.native and posthog.web, written by scripts/ap
 For the whole documentation of one item: blood show --docs posthog.Client.capture
 
 native/stack_trace.blood:
-  pub layer Environment: posthog.Environment needs { Posix }  // Removes environment variables on macOS and Linux, and does nothing elsewhere.
+  pub layer Environment: posthog.Environment needs { Posix, Ucrt }  // Removes environment variables on macOS, Linux and Windows, and does nothing elsewhere.
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc }  // Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
 posthog/before_send.blood:
