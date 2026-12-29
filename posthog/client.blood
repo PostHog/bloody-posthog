@@ -77,6 +77,8 @@ pub struct Client {
     /// What `Log` recorded for the next exceptions.
     priv steps: std.sync.Mutex<Steps>,
     priv logs: std.sync.Mutex<LogState>,
+    /// What `LogsStdio` keeps of lines without an end.
+    priv printed: std.sync.Mutex<Printed>,
     priv events_lane: Lane,
     priv logs_lane: Lane,
 }
@@ -132,6 +134,7 @@ pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, s
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
         steps: std.sync.Mutex.new(Steps {}),
+        printed: std.sync.Mutex.new(Printed {}),
         events_lane: Lane.new(),
         logs_lane: Lane.new(),
     }
@@ -616,6 +619,7 @@ priv fn flush_loop(c: Client, pipe: Pipe, stop_at_ns: std.sync.Atomic<u64>, stop
 pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
     let (sent, lost) = c.state.with { mut s => (s.sent, s.lost) }
     let logs_before = logs_report(c)
+    finish_printed(c)
     let deadline = deadline_in(c.config.shutdown_timeout_ms)
     let done = send_queue(c, before_logs(c, deadline), .Asked)
     let logs_left = send_logs(c, deadline, .Asked)
@@ -632,10 +636,11 @@ pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services } {
     let stopped = if done.left.is_some() { done.left.clone() } else { logs_left }
     let out = c.state.with { mut s => FlushReport { sent: s.sent - sent, lost: s.lost - lost + abandoned, queued: 0, stopped: stopped.clone(), logs } }
     report_debug(c, "shutdown: $abandoned queued event(s) given up")
-    let Client { state, reported, steps, logs: log_state, events_lane, logs_lane, .. } = move c
+    let Client { state, reported, steps, printed, logs: log_state, events_lane, logs_lane, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move reported)
     let _ = std.sync.Mutex.into_inner(move steps)
+    let _ = std.sync.Mutex.into_inner(move printed)
     let _ = std.sync.Mutex.into_inner(move log_state)
     Lane.release(move events_lane)
     Lane.release(move logs_lane)
