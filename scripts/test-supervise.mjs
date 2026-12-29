@@ -49,7 +49,7 @@ for (const [how, status, expected] of cases) {
 // Their frames are addresses, which PostHog resolves with the uploaded symbols.
 for (const [how, count] of [["caught", 1], ["caught-worker", 2]]) {
   const seen = await run(how);
-  check(`${how}: every exception has the stack of its thread`, seen.status === 0 && seen.exceptions.length === count &&
+  check(`${how}: every exception is reported with a stack`, seen.status === 0 && seen.exceptions.length === count &&
     seen.exceptions.every((e) => e.mechanism.handled && e.stacktrace?.frames.length > 1), seen);
 }
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
