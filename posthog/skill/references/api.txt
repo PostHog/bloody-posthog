@@ -121,7 +121,7 @@ posthog/logs.blood:
   pub fn LogRecord.with_trace(move r: LogRecord, span: std.log.SpanContext) -> LogRecord  // Links the record to a span, such as the one that `std.log.SpanContext.parse_traceparent` reads from a request.
   pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord  // Sets the W3C trace flags.
   pub fn LogRecord.with_trace_id(move r: LogRecord, trace_id: str) -> LogRecord  // Links the record to a trace, by its 32 hexadecimal digits.
-  pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord  // Removes an attribute, for a `BeforeSend` layer.
+  pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord  // Removes an attribute, also one that `with_distinct_id`, `with_session_id` or `with_flags` set.
   pub struct Logger  // Captures log records with one call for each level.
   pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Debug`.
   pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) needs { Services }  // Captures a record of level `Error`.
@@ -428,9 +428,10 @@ pub struct LogsConfig {
 /// `Client.logger` and the `Logs` layer.
 @derive(Copy, Eq, Show)
 pub struct LogsReport {
-    /// Records that PostHog accepted.
+    /// Records that PostHog accepted while it ran.
     pub sent: u64 = 0,
-    /// Records lost for good. `Reporter.warn` got the reason.
+    /// Records lost for good while it ran. `Reporter.warn` got the reason, as it does for those
+    /// that a full queue or the rate limit dropped before, which are not counted here.
     pub lost: u64 = 0,
     /// Records still queued. After `shutdown` there are none.
     pub queued: u64 = 0,

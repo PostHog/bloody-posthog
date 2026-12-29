@@ -234,6 +234,15 @@ test "BeforeSend can replace the person and remove the session" {
     }
 }
 
+test "an attribute is removed whoever set it" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        c.capture_log(LogRecord.new("a").with("order", "o-7").with_session_id("secret").with_distinct_id("secret").without("sessionId").without("posthogDistinctId").without("order"))
+        let _ = c.shutdown()
+        assert at(0, "$RECORDS/0/attributes") == "[]"
+    }
+}
+
 test "a disabled client sends no records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(Config { disabled: true, ..config() })

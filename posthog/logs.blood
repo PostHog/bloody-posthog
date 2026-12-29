@@ -134,9 +134,10 @@ pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord {
     r
 }
 
-/// Removes an attribute, for a `BeforeSend` layer.
+/// Removes an attribute, also one that `with_distinct_id`, `with_session_id` or `with_flags` set.
 pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord {
     let _ = take_entry(mut r.attributes, key)
+    let _ = take_entry(mut r.context, key)
     r
 }
 

@@ -98,7 +98,7 @@ layer Redact: posthog.BeforeSend {
 
 ## Sending
 
-- Logs have their own queue and requests. `flush` and `shutdown` send them after the events, and `report.logs` has `sent`, `lost` and `queued`. The other counts of the report, `pending()`, `Test.lost()` and `Reporter.lost` are about events only.
+- Logs have their own queue and requests. `flush` and `shutdown` send them after the events, and `report.logs` has `sent`, `lost` and `queued`. Like the counts of events, they are of that call: what a full queue or the rate limit dropped earlier was a warning then. The other counts of the report, `pending()`, `Test.lost()` and `Reporter.lost` are about events only.
 - During an outage records stay queued. Automatic flushes try again after 30 seconds, `flush` always tries.
 - Losses are one line on stderr, or `Reporter.warn`:
 

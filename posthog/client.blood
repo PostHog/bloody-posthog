@@ -322,9 +322,10 @@ pub struct FlushReport {
 /// `Client.logger` and the `Logs` layer.
 @derive(Copy, Eq, Show)
 pub struct LogsReport {
-    /// Records that PostHog accepted.
+    /// Records that PostHog accepted while it ran.
     pub sent: u64 = 0,
-    /// Records lost for good. `Reporter.warn` got the reason.
+    /// Records lost for good while it ran. `Reporter.warn` got the reason, as it does for those
+    /// that a full queue or the rate limit dropped before, which are not counted here.
     pub lost: u64 = 0,
     /// Records still queued. After `shutdown` there are none.
     pub queued: u64 = 0,
