@@ -2,7 +2,7 @@
 
 ## macOS and Linux
 
-Everything works. Stack traces and crash reports need the `posthog.native` package: see [error-tracking.md](error-tracking.md#stack-traces-and-crashes-need-posthognative). Stack traces on Linux also need glibc and a build with `--symbols`: see [error-tracking.md](error-tracking.md#readable-stack-traces).
+Everything works. Stack traces and crash reports need the `posthog.native` package: see [error-tracking.md](error-tracking.md#stack-traces-and-crashes-need-posthognative). Stack traces on Linux also need a build with `--symbols`: see [error-tracking.md](error-tracking.md#readable-stack-traces).
 
 A desktop app or command-line tool on a person's own device is a client, not a server:
 

@@ -4,7 +4,7 @@ namespace supervised
 @derive(Copy, Show)
 enum PayError { Declined }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { PayError } {
+fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, posthog.Services } fails { PayError } {
     std.sys.Stdio.eprintln("started ${std.sys.Env.var("MARK") ?? "-"} ${std.sys.Env.var("POSTHOG_SUPERVISED") ?? "-"}")
     let empty: Vec<u8> = []
     match std.sys.Env.arg(0) ?? "" {
@@ -19,8 +19,22 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Pay
             start("kill -ABRT $$PPID; sleep 5")
             0
         },
+        "caught" => {
+            report([posthog.Event.exception(PayError.Declined)])
+            0
+        },
+        "caught-worker" => {
+            report(std.tasks.run_workers(2) { _i => posthog.Event.exception(PayError.Declined) })
+            0
+        },
         _ => 7,
     }
+}
+
+fn report(events: Vec<posthog.Event>) needs { std.sys.Env, posthog.Services } {
+    let client = posthog.Client.new(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None)
+    for e in events { let _ = client.capture(e.clone()) }
+    let _ = client.shutdown()
 }
 
 fn start(script: str) needs { std.sys.Process } {
@@ -35,7 +49,7 @@ pub fn main() -> u8 fails { PayError } {
     provide { posthog.native.Live } {
         if std.sys.Env.var("EARLY") is .Some(text) { std.sys.Stdio.write_err_bytes(text) ?? () }
         // The mock server has no TLS.
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide { std.tasks.PoolTasks, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             posthog.supervise(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }
         }
     }

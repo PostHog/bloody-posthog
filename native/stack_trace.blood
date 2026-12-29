@@ -17,7 +17,7 @@ priv shareable extern service Dyld {
 /// The Linux calls behind `StackTrace`.
 @target(os: "linux")
 priv shareable extern service Glibc {
-    fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "backtrace";
+    fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "posthog_backtrace";
     fn auxiliary(kind: u64) -> u64 = "getauxval";
     fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
 }
@@ -28,7 +28,7 @@ priv shareable extern service Posix {
     fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
 }
 
-/// Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
+/// Reads the call stack on macOS and Linux, and has no frames elsewhere.
 pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc } {
     fn addresses() -> Vec<u64> {
         if std.os.target() is .MacOs { macos_addresses() }

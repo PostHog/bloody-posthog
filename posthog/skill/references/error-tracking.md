@@ -138,5 +138,5 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 - Without `--symbols`, caught errors on Linux have no stack trace at all.
 - On Linux, `strip` only after uploading.
 - `--include-source` uploads your source code. Ask the user first.
-- Stack traces need macOS, or Linux with glibc. Alpine and other musl systems have none.
+- Stack traces work on macOS and Linux. For Alpine and other musl systems, build with `--target x86_64-unknown-linux-musl` or `--target aarch64-unknown-linux-musl`.
 - Windows and WebAssembly have the type and message only. Uploading their symbols does not help.
