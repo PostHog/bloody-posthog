@@ -763,6 +763,26 @@ test "the spans of the log below are used, and it ends them" {
     }
 }
 
+priv fn span_is_active(client: Client) -> bool needs { std.Log, Services } {
+    provide { Logs(client) } {
+        let span = std.Log.span("checkout")
+        let active = span.is_active()
+        span.end()
+        active
+    }
+}
+
+test "a disabled client starts no traces" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let on = Client.new(config())
+        assert span_is_active(on)
+        let _ = on.shutdown()
+        let off = Client.new(Config { disabled: true, ..config() })
+        assert !span_is_active(off)
+        let _ = off.shutdown()
+    }
+}
+
 priv fn span_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
     provide { Logs(client) } {
         std.tasks.par_for([i for i in 0..100u64], { i =>
@@ -888,6 +908,9 @@ test "the version of macOS is read from its property list" {
 test "macOS and Linux tell their version" {
     provide { std.sys.Host, OsInfo.Files } {
         let version = OsInfo.version()
-        if std.os.target() is .Windows { assert version.is_none() } else { assert (version ?? "").contains(".") }
+        match std.os.target() {
+            .MacOs | .Linux => assert (version ?? "").contains("."),
+            .Windows | .Wasm => assert version.is_none(),
+        }
     }
 }

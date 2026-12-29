@@ -307,6 +307,7 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
                 .Some(move open)
             },
             .None => {
+                if !client.enabled { return .None }
                 // The log underneath keeps no spans, so this one gets its ids here.
                 let ctx = new_span(outer) ?? return .None
                 let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
