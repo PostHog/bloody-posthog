@@ -17,7 +17,8 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 |---|---|
 | Events, people, groups, batching, `BeforeSend` | [product-analytics.md](references/product-analytics.md) |
 | Flags, variants, payloads, experiments | [feature-flags.md](references/feature-flags.md) |
-| Caught errors, crashes, logs, stack traces | [error-tracking.md](references/error-tracking.md) |
+| PostHog Logs, `std.Log` | [logs.md](references/logs.md) |
+| Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
 | Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
 | A whole program with tests | [example-native.md](references/example-native.md) |
 | A whole WebAssembly module and its loader | [example-web.md](references/example-web.md) |
@@ -29,6 +30,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 |---|---|---|---|---|
 | Events | yes | yes | yes | yes |
 | Feature flags | yes | yes | yes | yes |
+| Logs | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
 | Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | no, runs the block unsupervised | no |
@@ -97,7 +99,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 5. **A trap or a kill loses the queue**, which is only in memory.
 6. **Pass the distinct id every time.** The client remembers no person. Never use one shared id, such as `"server"`, for different people.
 7. **Failures do not surface as Blood failures.** `capture` returns what became of the event (`.Queued`, `.Disabled`, `.Dropped`, `.Refused { reason }`), flags read as missing with the cause in `flags.error()`, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
-8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer.
+8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer: `before_send` for events, `before_send_log` for logs.
 
 ## Compiler errors to expect
 
@@ -136,6 +138,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
 | `compression` | `.Gzip` | or `.None` |
+| `logs` | none | `posthog.LogsConfig`: see [logs.md](references/logs.md) |
 | `disable_geoip` | `true` | `false` in a browser or an app on the person's device |
 | `defaults` | none | `posthog.Defaults` for every event |
 | `disabled` | `false` | sends nothing. In tests, provide `posthog.Test` instead |
@@ -194,6 +197,7 @@ test "a person with the flag gets the new checkout" {
 | `Test.set_flag_payload(key, payload)` | any `std.Json` value. Bind a list first: `let xs: Vec<u64> = [1, 2]` |
 | `Test.respond_with(status)` | every later request ends with it: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent`: `name`, `distinct_id`, `uuid`, `timestamp`, `properties`, `options`, and `property(key)` |
+| `Test.logs()` | the log records that arrived, as `posthog.TestLog`: `body`, `level`, `attributes`, `resource`, `trace_id`, `span_id`, and `attribute(key)` |
 | `Test.flag_requests()` | how often flags were evaluated |
 | `Test.lost()`, `Test.warnings()` | what would be on stderr |
 
@@ -231,6 +235,7 @@ A line without `debug:` is a problem, and ends with what to change:
 | `missing_event_name`, `missing_distinct_id`, `missing_group` | a blank name or id |
 | `unserializable_property` | a property is not valid JSON or is nested deeper than 120 levels. The whole event is dropped |
 | `the event queue is full` | an outage, or events come faster than they are sent |
+| `log record(s) lost`, `the log queue is full`, `log records in 10000 ms` | see [logs.md](references/logs.md#sending) |
 | `shutdown_timeout`, `shutdown_outage` | PostHog could not be reached before the program ended |
 | `the feature flags request failed` | flags read as missing: see [feature-flags.md](references/feature-flags.md) |
 

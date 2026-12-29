@@ -1295,11 +1295,11 @@ test "a background flush that passes on a wake sends nothing without its own dea
         c.config.flush_at = 1
         // Another scope is stopping, and this scope's worker gets its wake with a queue that is due.
         c.state.with { mut s => s.stopping = 1 }
-        let _ = c.wake.try_send(())
+        let _ = c.events_lane.wake.try_send(())
         let stop_at_ns = std.sync.Atomic.new(NOT_STOPPING)
         let stopped = std.sync.Semaphore.new(0)
         scope {
-            let worker = fork { flush_loop(c, stop_at_ns, stopped) }
+            let worker = fork { flush_loop(c, .Events, stop_at_ns, stopped) }
             stop_later(stop_at_ns)
             std.tasks.Task.join_ok(move worker)
         }
@@ -1340,7 +1340,7 @@ test "an HTTP client that captures while it sends does not stop the SDK" {
 }
 
 priv fn flush_automatically_with_capturing_clock(client: Client) needs { Services } {
-    provide { CapturingClock(client) } { flush_automatically(client) }
+    provide { CapturingClock(client) } { flush_automatically(client, .Events) }
 }
 
 @timeout(ms: 10_000)

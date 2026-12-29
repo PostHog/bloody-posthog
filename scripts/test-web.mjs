@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
-const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "redirects", "too large", "flags", "flags down", "log"];
+const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
 const requests = [];
@@ -168,6 +168,8 @@ check("requests carry the token and SDK version", attempts[0]?.headers.authoriza
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
+const logged = sentTo("/logs/i/v1/logs?token=phc_test");
+check("a log record is sent once", logged.length === 1 && logged[0].body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue === "started");
 check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One One,Two");
 // A browser hides redirects from a page, and follows them for a worker whatever the SDK wants.
 check("redirects within the origin are followed", sentTo(`/arrived${CAPTURE}`).length === (host === "page" ? 0 : 1));

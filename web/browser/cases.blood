@@ -22,6 +22,7 @@ pub fn run_case(name: [u8], host: [u8]) -> bool {
             "flags" => flags(base),
             "flags down" => flags_down(base),
             "log" => provide { std.Log.Null } { log_feedback(base) },
+            "logs" => logs(base),
             _ => false,
         }
     }
@@ -155,4 +156,12 @@ fn log_loudly(client: posthog.Client) needs { posthog.Services, std.Log, std.tas
             client.with_background_flush() { std.Log.error("first") }
         }
     }
+}
+
+/// Logs go out with the last flush, since nothing is sent in the background here.
+fn logs(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Tasks } {
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/logs")
+    client.with_background_flush() { client.logger(distinct_id: "user-1").info("started", [.Uint("items", 3)]) }
+    let report = client.shutdown()
+    report.is_complete() && report.logs.queued == 0 && report.logs.sent == 0
 }

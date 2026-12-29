@@ -6,6 +6,10 @@ namespace posthog
 /// Runs on the task that captured, with no SDK lock held.
 pub shareable service BeforeSend default BeforeSend.None {
     fn before_send(move event: Event) -> Option<Event>;
+    /// Sees each log record before it is queued: the place to remove secrets from its text and
+    /// attributes. Return the record, changed or not, or `None` to drop it. A layer without this
+    /// operation sends every record as it is.
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
 }
 
 /// Sends every event as it is.

@@ -73,7 +73,7 @@ priv fn capture_once(c: Client, key: str, move event: Event, shape: Shape) needs
     c.reported.with { mut r => settle(mut r, key, accepted) }
     // A read must not wait for the network, so without a background flush the events stay
     // queued for the next `capture`, `evaluate_flags`, `flush` or `shutdown`.
-    let _ = wake_background(c)
+    let _ = wake_background(c, .Events)
 }
 
 /// A key no other combination of parts can produce.
