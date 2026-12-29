@@ -25,6 +25,34 @@ function run(how, command = [process.argv[2]], extra = {}) {
   }));
 }
 
+const windows = process.platform === "win32";
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Stops the supervisor while the program runs, and returns whether the program ended as well. */
+async function stop(command) {
+  events.length = 0;
+  const env = { ...process.env, POSTHOG_HOST: `http://127.0.0.1:${server.address().port}` };
+  delete env.EARLY;
+  const child = spawn(command[0], [...command.slice(1), "wait"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  const pid = await new Promise((resolve, reject) => {
+    child.once("exit", () => reject(new Error(`ended early: ${stderr}`)));
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      const found = /^pid (\d+)\n/m.exec(stderr);
+      if (found) resolve(Number(found[1]));
+    });
+  });
+  child.removeAllListeners("exit");
+  child.kill();
+  for (let i = 0; i < 50; i++) {
+    await wait(100);
+    try { process.kill(pid, 0); } catch { return { ended: true, reports: events.length }; }
+  }
+  // It ends on its own.
+  return { ended: false, reports: events.length };
+}
+
 let failed = false;
 function check(name, passed, seen) {
   if (!passed) failed = true;
@@ -36,6 +64,7 @@ const cases = [
   ["trap", 101, ["bounds_check", "trap"]],
   ["failure", 1, ["supervised.PayError", "failure"]],
   ["abort", 134, ["SIGABRT", "signal"]],
+  ...(windows ? [["exception", 101, ["EXCEPTION_ACCESS_VIOLATION", "exception"]]] : []),
 ];
 for (const [how, status, expected] of cases) {
   const seen = await run(how);
@@ -46,16 +75,22 @@ for (const [how, status, expected] of cases) {
     ? seen.exceptions.length === 1 && exception.type === expected[0] && exception.mechanism.type === expected[1] && !exception.mechanism.handled
     : seen.exceptions.length === 0, seen);
 }
-// Their frames are addresses, which PostHog resolves with the uploaded symbols.
+// Their frames are addresses, which PostHog resolves with the uploaded symbols. Windows has none.
 for (const [how, count] of [["caught", 1], ["caught-worker", 2]]) {
   const seen = await run(how);
-  check(`${how}: every exception is reported with a stack`, seen.status === 0 && seen.exceptions.length === count &&
-    seen.exceptions.every((e) => e.mechanism.handled && e.stacktrace?.frames.length > 1), seen);
+  check(`${how}: every exception is reported${windows ? "" : " with a stack"}`, seen.status === 0 && seen.exceptions.length === count &&
+    seen.exceptions.every((e) => e.mechanism.handled && (windows ? !e.stacktrace : e.stacktrace?.frames.length > 1)), seen);
 }
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
 check("trap after early output: the stack is still reported", early.exceptions[0]?.stacktrace?.frames.length > 1 && !early.stderr.includes("posthog-supervised"), early);
+const quiet = await run("trap", [process.argv[2]], { [windows ? "Blood_Backtrace" : "BLOOD_BACKTRACE"]: "0" });
+check("trap with backtraces turned off: the backtrace is still printed", quiet.status === 101 && quiet.stderr.includes("backtrace:"), quiet);
 const noisy = await run("noisy");
 check("noisy: a process left behind does not hold up the report", noisy.status === 101 && noisy.exceptions.length === 1 && noisy.seconds < 25, noisy);
+
+// A signal is passed on. Windows has none, and ends both.
+const stopped = await stop([process.argv[2]]);
+check("stopped: the program does not outlive its supervisor, and nothing is reported", stopped.ended && stopped.reports === 0, stopped);
 
 // Two supervisors, of which only the program's own may report. The other refuses the mock server's
 // plain HTTP, and says so when it tries.

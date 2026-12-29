@@ -19,6 +19,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Flags, variants, payloads, experiments | [feature-flags.md](references/feature-flags.md) |
 | PostHog Logs, `std.Log` | [logs.md](references/logs.md) |
 | Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
+| Link services: `traceparent`, session and person headers | [tracing-headers.md](references/tracing-headers.md) |
 | Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
 | A whole program with tests | [example-native.md](references/example-native.md) |
 | A whole WebAssembly module and its loader | [example-web.md](references/example-web.md) |
@@ -33,7 +34,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Logs | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
-| Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | no, runs the block unsupervised | no |
+| Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | with `posthog.native` | no |
 | Sending in the background | yes | yes | yes | no, sends when the queue is full and at the end |
 | Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |
 | In tests, provide | `posthog.Test` | `posthog.Test` | `posthog.Test` | `posthog.Test` |
