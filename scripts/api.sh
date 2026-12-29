@@ -9,11 +9,17 @@ cd "$root"
 out=posthog/skill/references/api.txt
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
+
+# Prints the signatures without the namespace of the package, which the file above them tells.
+signatures() {
+  blood map --sig "$@" | sed -E 's/^(  pub [a-z ]*)posthog\.((native|web)\.)?/\1/'
+}
+
 {
   echo "The public API of posthog, posthog.native and posthog.web, written by scripts/api.sh."
   echo "For the whole documentation of one item: blood show --docs posthog.Client.capture"
   echo
-  blood map --sig --docs posthog/*.blood native/*.blood web/*.blood |
+  signatures --docs posthog/*.blood native/*.blood web/*.blood |
     awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; file = $0; next }
          skip || / impl / || !/^  pub / { next }
          file != "" { print file; file = "" } { print }'
@@ -22,7 +28,7 @@ trap 'rm -f "$new"' EXIT
   for dir in posthog native web; do
     case $dir in posthog) namespace=posthog ;; *) namespace=posthog.$dir ;; esac
     # Only what the block above lists, so that nothing private is shown.
-    for name in $(blood map --sig $dir/*.blood | awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; next }
+    for name in $(signatures $dir/*.blood | awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; next }
         !skip && /^  pub (shareable )?(extern )?(struct|enum|service) / { for (i = 2; i <= NF; i++) if ($i ~ /^(struct|enum|service)$/) print $(i + 1) }' | LC_ALL=C sort); do
       # Without the private fields and their documentation.
       body=$(blood show "$namespace.$name" | sed -e 's/^ *[0-9]* | //' -e '/^namespace /d' |
