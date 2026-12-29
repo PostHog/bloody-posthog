@@ -262,7 +262,7 @@ client.capture_log(
 | Method | Sets |
 | --- | --- |
 | `with(key, value)`, `with_fields(fields)` | attributes, from any `std.Json` value or from the fields of `std.Log` |
-| `with_float(key, value)` | a number that may be NaN or infinite, which arrives as text. JSON has no such numbers, so `with` marks them as `[Unserializable]` |
+| `with_float(key, value)` | a number that may be NaN or infinite, which arrives as text |
 | `with_level(level)` | the level, which is `.Info` without it |
 | `with_distinct_id(id)`, `with_session_id(id)` | the person and the session, as `posthogDistinctId` and `sessionId` |
 | `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
@@ -312,6 +312,8 @@ fn handle(user_id: str) needs { std.Log } {
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more records are dropped until the window ends. `0` is no limit |
 
 **Not captured:** text that a program prints straight to stdout or stderr, for example with `std.sys.Stdio.eprintln`, and the spans of `std.Log`. To send such text, log it with `std.Log` inside the layer, or with a logger.
+
+**NaN and infinite numbers:** Blood's JSON turns them into `null`, so `with` sends `[Unserializable]` in their place. Inside a list or a struct they are left out. Use `with_float`, or the `.Float` field of a logger or `std.Log`, to send them as the text `NaN`, `Infinity` or `-Infinity`.
 
 Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
