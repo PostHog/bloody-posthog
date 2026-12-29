@@ -507,7 +507,7 @@ layer Adapter: http.App needs { posthog.Services, std.sys.Env, std.sys.Stdio, Le
                     "encoding_gzip", "flags_response_v4", "feature_flag_payloads",
                     // Not `logs_before_send_throws`, because a layer cannot fail, nor `logs_flush_interval`:
                     // the timer needs `run` or `with_background_flush`, whose scope a request cannot outlive.
-                    "logs_v1", "logs_before_send", "logs_queue_limit", "logs_kept_after_retries",
+                    "logs_v1", "logs_before_send", "logs_call_context", "logs_queue_limit", "logs_kept_after_retries",
                     "logs_monotonic_timestamps",
                 ],
             }),
