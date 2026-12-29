@@ -550,7 +550,7 @@ pub shareable service TestControl {
     fn put_flag_payload(key: str, move payload: std.json.Value);
     fn answer_with(status: u16);
     fn received() -> Vec<TestEvent>;
-    fn received_logs() -> Vec<TestLog>;
+    fn received_logs() -> Vec<TestLog> { [] }
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
     fn reported_warnings() -> Vec<str>;
