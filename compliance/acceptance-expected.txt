@@ -1,6 +1,10 @@
 # The acceptance cases of sdk-specs that this SDK does not pass, as scripts/test-acceptance.sh
 # compares them. A line is the status of a case and its name. Take a line out when its case passes.
 
+# How many cases pass, with the commits of the harness and of sdk-specs that CI names. It changes
+# with those commits, and when the adapter says that the SDK can do more or less.
+passed | 263 cases
+
 # A Blood failure is a value. It has no stack of its own, no cause and no members, and it is not a
 # raw JSON value. The stack that is reported is that of the capture, which the SDK marks as synthetic.
 failed_assertion | acceptance/public/capture-exception.feature::Server exception capture delivers a native handled exception with caller properties

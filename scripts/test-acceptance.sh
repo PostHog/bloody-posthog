@@ -23,10 +23,13 @@ sleep 1
 kill -0 "$adapter" || { echo "the adapter did not start on port $port:" >&2; cat "$work/adapter.log" >&2; exit 1; }
 
 # The harness exits with 1 while any case does not pass, which the comparison below decides.
+status=0
 (cd "$harness" && uv run posthog-test-harness-v2 run --specs "$specs" --acceptance-suite \
   --adapter-url "http://127.0.0.1:$port" --profile posthog-blood --timeout-ms 60000 \
-  --report "$work/report.json") > "$work/run.log" 2>&1 || true
-[ -f "$work/report.json" ] || { echo "the harness wrote no report:" >&2; cat "$work/run.log" >&2; exit 1; }
+  --report "$work/report.json") > "$work/run.log" 2>&1 || status=$?
+if [ "$status" -gt 1 ] || [ ! -f "$work/report.json" ]; then
+  echo "the harness ended with status $status:" >&2; cat "$work/run.log" >&2; exit 1
+fi
 
 python3 - "$work/report.json" > "$work/actual" <<'PYTHON'
 import json, sys
@@ -36,12 +39,12 @@ for r in results:
     status = r["result"]["status"]
     if status not in ("passed", "not_selected"):
         print(f"{status} | {r['case_id']}")
-print(f"{passed} cases passed", file=sys.stderr)
-if passed == 0:
-    sys.exit("no case passed")
+# With the count, a case that is no longer selected shows as well as one that fails.
+print(f"passed | {passed} cases")
 PYTHON
 grep -v '^#' "$root/compliance/acceptance-expected.txt" | grep -v '^$' | LC_ALL=C sort > "$work/expected"
 LC_ALL=C sort "$work/actual" -o "$work/actual"
 diff -u "$work/expected" "$work/actual" ||
   { echo "the cases that do not pass are not those of compliance/acceptance-expected.txt (- expected, + now)" >&2; exit 1; }
+grep '^passed' "$work/actual"
 echo "the acceptance cases are as expected"

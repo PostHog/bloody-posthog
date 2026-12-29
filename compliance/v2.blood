@@ -68,8 +68,10 @@ fn unsupported(message: str) -> std.json.Value {
     )])
 }
 
+fn is_failure(outcome: std.json.Value) -> bool { text(outcome, "kind") == .Some("harness") }
+
 fn completed(move outcome: std.json.Value) -> std.json.Value {
-    if text(outcome, "kind") == .Some("harness") { return outcome }
+    if is_failure(outcome) { return outcome }
     object_of(["kind", "outcome"], [.Str { value: "sdk" }, move outcome])
 }
 
@@ -292,7 +294,8 @@ fn read_one(c: posthog.Client, args: std.json.Value, payload: bool) -> std.json.
 fn evaluate_and_read(c: posthog.Client, args: std.json.Value) -> std.json.Value needs { posthog.Services } {
     let options = member(args, "options") ?? std.json.object().finish()
     let flags = c.evaluate_flags(flag_context(text(args, "distinct_id") ?? "", options))
-    value_of(read_all(flags, member(args, "reads") ?? .Null))
+    let read = read_all(flags, member(args, "reads") ?? .Null)
+    if is_failure(read) { read } else { value_of(move read) }
 }
 
 /// Reads a snapshot as the case says, in its order, and gives each result.
@@ -310,9 +313,17 @@ fn read_all(flags: posthog.FeatureFlagEvaluations, reads: std.json.Value) -> std
                 "keys" => names_of(flags.keys()),
                 "only" => {
                     let keys: Vec<str> = if member(read, "keys") is .Some(.List { items: wanted }) { [wanted[i].as_str() ?? "" for i in 0..wanted.len()] } else { [] }
-                    read_all(flags.only(keys), nested)
+                    let inner = read_all(flags.only(keys), nested)
+                    // What a read inside could not do is not a result of this one. A payload is
+                    // never looked at this way, because it may be any JSON.
+                    if is_failure(inner) { return inner }
+                    inner
                 },
-                "only_accessed" => read_all(flags.only_accessed(), nested),
+                "only_accessed" => {
+                    let inner = read_all(flags.only_accessed(), nested)
+                    if is_failure(inner) { return inner }
+                    inner
+                },
                 other => return unsupported("the SDK's snapshot has no `$other`"),
             }
             results.push(value_of(move result))
