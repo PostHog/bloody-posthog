@@ -6,6 +6,9 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 - Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. A `SIGKILL` for another reason is still not reported, unless another process of the same control group ran out of memory just before. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
 - Changed: `posthog.SupervisorServices` includes `std.sys.Fs`. A `main` that provides `posthog.native.Live` does not change. A function that names the services of `supervise` one by one, or a test that provides them so, needs `std.sys.Fs` too.
+- Changed: the SDK is built and tested with Blood 0.0.26. Its source did not need a change.
+- Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
+- Fixed: at shutdown, a client counts the whole time that it waited for its background flush. Where timers run late, as on Windows, it could wait a little longer than `shutdown_timeout_ms`.
 
 ## 0.12.0 - 2026-12-29
 
