@@ -2,6 +2,11 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Changed: the SDK is built and tested with Blood 0.0.26. Its source did not need a change.
+- Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
+
 ## 0.12.0 - 2026-12-29
 
 - Changed: `client.logger` takes a `posthog.LoggerContext`, which has the `flags` and `trace` that `LogContext` had in 0.11.0. `LogContext` is for `posthog.LogsFor` and has the person and the session only. A call with named settings, such as `client.logger(distinct_id: id)`, does not change. Replace `LogContext { .. }` with `LoggerContext { .. }` where it is passed to `client.logger`.
