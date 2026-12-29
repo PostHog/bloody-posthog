@@ -6,11 +6,20 @@ priv const MAX_FRAMES: u64 = 128
 /// errors and what `posthog.supervise` needs to report crashes.
 pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix, Ucrt }
 
+/// Like `posthog.Test`, with the running program's real stack traces where supported.
+/// Read captured errors with `posthog.Test.events_named("$$exception")`; nothing is sent.
+pub bundle Test = {
+    posthog.TestControl.Memory, posthog.BeforeSend.None, posthog.OsInfo.None, StackTrace, Dyld, Glibc,
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
+}
+
 /// The macOS calls behind `StackTrace`.
 @target(os: "macos")
 priv shareable extern service Dyld {
     fn backtrace(@ptr mut out: [u64], size: i32) -> i32 = "backtrace";
     fn image_header(index: u32) -> u64 = "_dyld_get_image_header";
+    fn process_path(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_pidpath";
+    fn process_info(pid: i32, flavor: i32, address: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo";
     fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
 }
 
@@ -35,7 +44,7 @@ priv shareable extern service Ucrt {
 }
 
 /// Reads the call stack on macOS and Linux, and has no frames elsewhere.
-pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc } {
+pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs } {
     fn addresses() -> Vec<u64> {
         if std.os.target() is .MacOs { macos_addresses() }
         else if std.os.target() is .Linux { linux_addresses() }
@@ -44,6 +53,11 @@ pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc } {
     fn image() -> Option<posthog.BinaryImage> {
         if std.os.target() is .MacOs { macos_image() }
         else if std.os.target() is .Linux { linux_image() }
+        else { .None }
+    }
+    fn program_image(pid: u32) -> Option<posthog.BinaryImage> {
+        if std.os.target() is .MacOs { macos_program_image(pid) }
+        else if std.os.target() is .Linux { linux_program_image(pid) }
         else { .None }
     }
 }
@@ -164,6 +178,7 @@ priv fn loaded_range(segments: Vec<Segment>) -> Option<(u64, u64)> {
     let range: Option<(u64, u64)> = .None
     for s in segments {
         if s.kind == PT_LOAD {
+            if s.size > std.u64.MAX - s.address { return .None }
             range = match range {
                 .Some((first, end)) => .Some((std.num.min(first, s.address), std.num.max(end, s.address + s.size))),
                 .None => .Some((s.address, s.address + s.size)),

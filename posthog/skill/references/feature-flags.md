@@ -43,7 +43,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 
 - **One evaluation per flag.** `client.evaluate_flags(ctx).is_enabled("a")` followed by the same for `"b"` makes two requests. Keep `flags` and read both. PostHog bills by request.
 - **One evaluation kept for everybody.** `flags` belongs to one person. Evaluate for each request or job, and never store it globally.
-- **Evaluating outside `run` or `with_background_flush` and reading inside.** Blood refuses it (`block_expand`). Evaluate in the block, or in a function the block calls.
+- **Moving a borrowed client into `run`.** Evaluate inside `run` because the flags borrow the client. A snapshot taken before `client.with_background_flush` can be read inside it: that call only borrows the client.
 - **Expecting stored properties to update.** `FlagContext.with_person_property` and `with_group_property` only affect this evaluation. To store them, capture `identify` or `group_identify`. That takes a moment to reach flags, so also pass the value here when it just changed.
 - **Forgetting groups.** Flags that target groups need `with_group(type, key)` on the context. `with_group_property(type, key, value)` takes the group type first, unlike the method on `Event`.
 - **Matching a variant with `is_enabled`.** It is `true` for every variant, `control` included. Use `get_flag`.

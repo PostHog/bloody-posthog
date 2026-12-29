@@ -89,6 +89,26 @@ for (const [how, count] of [["caught", 1], ["caught-worker", 2]]) {
   check(`${how}: every exception is reported${windows ? "" : " with a stack"}`, seen.status === 0 && seen.exceptions.length === count &&
     seen.exceptions.every((e) => e.mechanism.handled && (windows ? !e.stacktrace : e.stacktrace?.frames.length > 1)), seen);
 }
+for (const how of ["trap", "failure", "abort"]) {
+  const seen = await run(how, [process.argv[2]], { WITH_CONTEXT: "yes" });
+  const steps = events[0]?.properties.$exception_steps;
+  if (windows) {
+    check(`${how}: crash context unavailable, report anonymous`, events.length === 1 &&
+      events[0].options?.process_person_profile === false && !steps, events);
+  } else {
+    check(`${how}: only the explicit user and their steps accompany the crash`,
+      events.length === 1 && events[0].distinct_id === "crash-user" &&
+      steps?.length === 2 && steps[0].$message === "opened cart" && steps[1].$message === "paying ☃" &&
+      steps.every(step => Number.isFinite(Date.parse(step.$timestamp))) && !JSON.stringify(events).includes("previous-"), events);
+  }
+  check(`${how}: context stays off stderr`, !/crash-user|previous-|opened cart|paying/.test(seen.stderr), seen);
+}
+await run("trap", [process.argv[2]], { WITH_CONTEXT: "clear" });
+check("logout clears the person and steps", events.length === 1 && events[0].options?.process_person_profile === false &&
+  !("$exception_steps" in events[0].properties), events);
+await run("ordinary", [process.argv[2]], { WITH_CONTEXT: "yes" });
+check("ordinary exit discards crash context", events.length === 0, events);
+
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
 check("trap after early output: the stack is still reported", early.exceptions[0]?.stacktrace?.frames.length > 1 && !early.stderr.includes("posthog-supervised"), early);
 const quiet = await run("trap", [process.argv[2]], { [windows ? "Blood_Backtrace" : "BLOOD_BACKTRACE"]: "0" });

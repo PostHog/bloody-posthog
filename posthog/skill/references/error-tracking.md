@@ -81,12 +81,19 @@ pub fn main() -> u8 {
 - **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same token and `host`: here both read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. With a token in code, pass it to both: `posthog.supervise(project_token: token, host: host)`.
 - `main` returns `u8`, and the block's last value is the status. A trap gives 101, a crash 128 plus the signal.
 - Events still queued in the program at the crash are lost. With `run` those are the last few seconds.
-- The report has no person and no log steps. Put what is true for the whole program in `defaults`.
+- By default the report has no person or steps. Put what is true for the whole program in `defaults`.
 - On Linux with control groups v2, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. Other `SIGKILL`s are not reported, unless another process of the same control group ran out of memory in about the ten seconds before.
 - **Kubernetes kills the whole container by default, the first copy too, so nothing is reported.** The kubelet setting `singleProcessOOMKill: true` changes that. systemd's `OOMPolicy=kill` does the same as Kubernetes, but is not its default.
 - The program's stderr is a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
 - On Windows a crash is an exception such as `EXCEPTION_ACCESS_VIOLATION`, with the status 101. Ending the first copy ends the second too.
 - Do not call it on WebAssembly.
+
+For a **single-user process** on macOS or Linux only, `posthog.supervise_with_context() { crash => ... }` gives the block a `posthog.CrashContext`:
+
+- `crash.set_user("user-1")` starts over with that distinct id and no steps. `crash.clear()` on logout forgets both; so does a blank id or one over 1024 UTF-8 bytes.
+- `crash.add_step("Opened cart")` records a timestamped message, with or without a user. Blank or oversized messages are ignored. The newest 32 KiB go into `$exception_steps`.
+- Never use it to identify a request: the context is process-wide. No client events or logs are copied. Use only safe text and opaque ids. The supervisor's `BeforeSend` can still redact the report.
+- Each update writes synchronously to a private file in `/tmp` unlinked before use. If setup fails, crashes are still reported without context. Helpers using the context need `std.sys.Fs`, and `add_step` also needs `std.sys.Clock`.
 
 To report crashes of a program you cannot change, build `posthog-supervise` from a checkout of the SDK and put it in front:
 
@@ -95,19 +102,21 @@ blood build posthog_supervise.main --release -o posthog-supervise
 POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-supervise ./app --port 8080
 ```
 
-It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. It does not use uploaded symbols.
+It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. Run the executable directly, not through a shell script. On macOS and Linux, [upload symbols](#readable-stack-traces) for that exact executable, not the wrapper. If the wrapper cannot identify the executable and its load address (for example, the process exits too soon or `/proc` is restricted), only the names and locations the program printed are available.
 
 ## Exceptions from `std.Log`
+
+`posthog.LogExceptions(client)` captures errors but no longer collects steps on a server (the default). For steps, use `posthog.ExceptionSteps(client)` **instead, once per request**, not around the server loop:
 
 ```blood
 pub fn main() {
     provide { posthog.Live, std.Log.Null } {
-        posthog.run(posthog.Client.new()) { client => run_app(client) }
+        posthog.run(posthog.Client.new()) { client => handle_request(client) }
     }
 }
 
-fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.LogExceptions(client) } {
+fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.ExceptionSteps(client) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
@@ -116,13 +125,14 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
-- `std.Log.error` captures an exception. `info` and `warn` become steps on the client's next exceptions. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
-- Provide `posthog.LogExceptions(client)` in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
+- Both layers capture `std.Log.error` as an exception. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
+- Provide either layer in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
 - These exceptions have **no person**. For one, use `capture_exception`.
 - Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.
 - Keep the message constant and put what varies in fields, or every message becomes an issue of its own.
-- Steps belong to the client, not to a request: on a server, steps of other requests show up too. They stay for later exceptions, and the newest 32 KiB are kept.
-- **Log text and fields are sent to PostHog.** Remove sensitive ones in a `BeforeSend` layer: `event.without("$$exception_steps").without("order")`.
+- `ExceptionSteps` shares the newest 32 KiB of `info` and `warn` records with the request's forked tasks. Logged errors, `capture_exception` and `capture(Event.exception(..))` get the steps so far unless the event supplies its own. Each request starts empty.
+- In a single-user app (`runtime: .Some(.Client)`), use `LogExceptions`: steps last for the lifetime of the client.
+- **Log text and fields are sent to PostHog.** Remove sensitive ones in a `BeforeSend` layer provided outside `ExceptionSteps`: `event.without("$$exception_steps").without("order")`.
 
 ## Readable stack traces
 
@@ -138,7 +148,7 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 ```
 
 - Release the exact binary that this command built. Building again, even from the same source, needs another upload.
-- All of it needs `posthog.native.Live`.
+- In your own code, provide `posthog.native.Live`. A program run by `posthog-supervise` does not need the SDK.
 - Without `--symbols`, caught errors on Linux have no stack trace at all.
 - On Linux, `strip` only after uploading.
 - `--include-source` uploads your source code. Ask the user first.

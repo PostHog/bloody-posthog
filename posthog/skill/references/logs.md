@@ -39,7 +39,9 @@ client.capture_log(
 ```
 
 - The level is `.Info` without `with_level`. A blank text is not sent.
-- `with` takes any `std.Json` value, and leaves the attribute out for `null`. For a float that may be NaN or infinite use `with_float`, which sends those as the text `NaN` or `Infinity`, as `with_fields` and the logger do. `with` sends `[Unserializable]` for them, and leaves them out inside a list or struct.
+- `with` takes any `std.Json` value, and leaves the attribute out for `null`.
+- For a float that may be NaN or infinite, use `with_float` on a record or `LogAttributes`, or a `.Float` field with `with_fields` or the logger. Finite values stay numbers; the others arrive as `NaN`, `Infinity` or `-Infinity` strings.
+- In a list, map or struct, use `posthog.log_float(x)` before JSON encoding, for example `.with("values", [posthog.log_float(x) for x in samples])`. It returns a `std.json.Value` and takes an `f64` (for an `f32`, use `x.to_f64()`). Without conversion, `with` sends `[Unserializable]` for a non-finite float passed directly and leaves it out inside a container.
 - `with_trace(span)` takes a `std.log.SpanContext`, for example the `trace` that `posthog.TracingContext.read` found in a request: [tracing-headers.md](tracing-headers.md). `with_trace_id` and `with_span_id` take 32 and 16 hexadecimal digits: PostHog clears ids of another length.
 - Attributes set with `with` win over what `with_distinct_id`, `with_session_id` and `with_flags` set.
 
@@ -66,8 +68,22 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - Text printed straight to stdout or stderr is not captured by this layer: see [below](#stdout-and-stderr).
 - Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
-- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
+- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. `std.Log.with_span` alone covers the current task only.
+- To include forked tasks, open the span with `std.Log.span` and provide `posthog.LogSpan` around the forks, inside `posthog.Logs`. A span opened inside takes precedence until it ends. An explicit context wins over either.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
+
+```blood
+fn checkout_tasks() needs { std.Log, std.tasks.Tasks } {
+    let span = std.Log.span("checkout")
+    defer span.end()
+    provide { posthog.LogSpan(span.context()) } {
+        scope {
+            let task = fork { std.Log.info("cart loaded") }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+```
 
 ## Stdout and stderr
 

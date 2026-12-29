@@ -882,6 +882,27 @@ test "numbers that are not finite arrive as what they are, or marked" {
     }
 }
 
+@derive(std.Json)
+priv struct Readings { samples: Vec<std.json.Value>, missing: Option<f64> }
+
+test "log_float preserves non-finite numbers inside record and resource attributes" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let values = [0.5f64, std.f64.NAN, std.f64.INFINITY, std.f32.NEG_INFINITY.to_f64()]
+        let readings = Readings { samples: [log_float(x) for x in values], missing: .None }
+        let resource_attributes = LogAttributes.new().with("readings", readings)
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let record = LogRecord.new("a").with("readings", readings).with("ratio", log_float(std.f64.NAN))
+        assert record.attribute("ratio") == .Some(.Str { value: "NaN" })
+        c.capture_log(move record)
+        let _ = c.shutdown()
+        let samples = r#"{"arrayValue":{"values":[{"doubleValue":0.5},{"stringValue":"NaN"},{"stringValue":"Infinity"},{"stringValue":"-Infinity"}]}}"#
+        for path in ["$RECORDS/0/attributes", "resourceLogs/0/resource/attributes"] {
+            assert attribute_at(0, path, "readings") == "{\"kvlistValue\":{\"values\":[{\"key\":\"samples\",\"value\":$samples}]}}"
+        }
+        assert attribute_at(0, "$RECORDS/0/attributes", "ratio") == r#"{"stringValue":"NaN"}"#
+    }
+}
+
 priv layer FixedOs: OsInfo { fn version() -> Option<str> { .Some("27.3.1") } }
 
 test "records carry the version of the operating system, unless the program sets its own" {
@@ -1020,4 +1041,84 @@ priv layer AskedOs: OsInfo, Logged {
 priv layer DropLogs: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { .Some(event) }
     fn before_send_log(move _log: LogRecord) -> Option<LogRecord> { .None }
+}
+
+priv fn fork_in_span(client: Client, explicit: std.log.SpanContext) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Logs(client) } {
+        let parent = std.Log.span("request")
+        std.Log.info("parent")
+        provide { LogSpan(parent.context()) } {
+            scope {
+                let worker = fork {
+                    std.Log.info("inherited")
+                    std.Log.with_span("checkout") {
+                        std.Log.info("child")
+                        std.Log.log(.Info, "", "explicit", [], .Some(explicit))
+                        std.Log.with_span("payment") { std.Log.info("nested") }
+                        std.Log.info("child again")
+                    }
+                    let remote = std.Log.span_at(.Info, "", .Some(explicit), "remote")
+                    std.Log.info("remote")
+                    remote.end()
+                    std.Log.info("inherited again")
+                }
+                std.tasks.Task.join_ok(move worker)
+            }
+        }
+        parent.end()
+        std.Log.info("after")
+    }
+}
+
+test "LogSpan propagates to a fork, yields to nested and explicit contexts, and restores the parent" {
+    provide { Test, std.Log.Null } {
+        let explicit = a_span()?
+        let c = Client.new(config())
+        fork_in_span(c, explicit)
+        assert c.shutdown().logs.sent == 9
+        let logs = Test.logs()
+        assert logs[0].trace_id.len() == 32 && logs[0].span_id.len() == 16
+        for i in [1u64, 2, 4, 5, 7] {
+            assert logs[i].trace_id == logs[0].trace_id && logs[i].trace_flags == .Some(1)
+        }
+        assert logs[1].span_id == logs[0].span_id && logs[7].span_id == logs[0].span_id
+        assert logs[2].span_id != logs[0].span_id && logs[2].span_id == logs[5].span_id
+        assert logs[4].span_id != logs[2].span_id && logs[4].span_id != logs[0].span_id
+        assert logs[3].trace_id == explicit.trace_id.to_hex() && logs[3].span_id == explicit.span_id.to_hex()
+        assert logs[6].trace_id == explicit.trace_id.to_hex() && logs[6].span_id != explicit.span_id.to_hex()
+        assert logs[8].trace_id == "" && logs[8].span_id == "" && logs[8].trace_flags.is_none()
+    }
+}
+
+priv fn inherited_spans(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Logs(client) } {
+        std.tasks.par_for([i for i in 0..20u64], { i =>
+            let parent = std.Log.span("request")
+            provide { LogSpan(parent.context()) } {
+                scope {
+                    let worker = fork { std.Log.info("child $i") }
+                    std.Log.info("parent $i")
+                    std.tasks.Task.join_ok(move worker)
+                }
+            }
+            parent.end()
+        })
+    }
+}
+
+test "forks under parallel LogSpan layers inherit only their own request's span" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(config())
+        inherited_spans(c)
+        assert c.shutdown().logs.sent == 40
+        let records = Test.logs()
+        let traces = Set.new<str>()
+        for i in 0..20u64 {
+            let parent = records.filter({ r => r.body == "parent $i" })
+            let child = records.filter({ r => r.body == "child $i" })
+            assert parent.len() == 1 && child.len() == 1
+            assert parent[0].trace_id == child[0].trace_id && parent[0].span_id == child[0].span_id
+            assert !child[0].trace_id.is_empty() && traces.insert(child[0].trace_id.clone())
+        }
+    }
 }

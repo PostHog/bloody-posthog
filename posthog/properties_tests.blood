@@ -448,7 +448,7 @@ test "an exception carries the newest steps that fit, whole and in order" {
             messages.push(if t.pick(6) == 0 { " " } else { "$i${any_text(mut t)}$filler" })
         }
         provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
-            let c = Client.new(config())
+            let c = Client.new(Config { runtime: .Some(.Client), ..config() })
             log_all(c, messages)
             let _ = c.capture_exception("boom", "user-1")
             let _ = c.shutdown()

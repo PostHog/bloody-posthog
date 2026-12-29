@@ -22,6 +22,19 @@ test "a test reads the events that were sent, and nothing before" {
     }
 }
 
+test "a snapshot taken before a background flush can be read inside it" {
+    provide { Test } {
+        Test.set_flag("beta", true)
+        let client = Client.new(project_token: "phc_test")
+        let flags = client.evaluate_flags(FlagContext.new("user-1"))
+        Test.set_flag("beta", false)
+        let enabled = client.with_background_flush() { flags.is_enabled("beta") }
+        assert enabled && Test.flag_requests() == 1
+        assert Test.event_names() == ["$$feature_flag_called"]
+        assert client.shutdown().is_complete()
+    }
+}
+
 test "a test gives flags their values and payloads" {
     provide { Test } {
         Test.set_flag("new-checkout", true)

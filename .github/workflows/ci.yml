@@ -77,6 +77,7 @@ jobs:
       - name: Build
         run: |
           blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/cases.wasm"
+          blood build webcases --release --emit cdylib --target wasm32-wasip1 -o "$RUNNER_TEMP/cases-wasi.wasm"
           blood build webapp --release --emit cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/app.wasm"
       - name: Install the runtimes
         run: npm install --prefix "$RUNNER_TEMP/runtimes" --no-audit --no-fund node@24.24.0 bun@1.4.4 deno@2.9.10 workerd@1.20261223.1
@@ -91,7 +92,10 @@ jobs:
       - name: Test in other runtimes
         run: |
           bin="$RUNNER_TEMP/runtimes/node_modules/.bin"
+          "$bin/node" scripts/test-web-crash.mjs "$RUNNER_TEMP/cases.wasm"
+          "$bin/node" scripts/test-web-instance.mjs "$RUNNER_TEMP/cases.wasm"
           node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" cli "$bin/node"
+          node scripts/test-web.mjs "$RUNNER_TEMP/cases-wasi.wasm" wasi "$bin/node"
           node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" cli "$bin/bun"
           node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" cli "$bin/deno" run -A
           node scripts/test-web.mjs "$RUNNER_TEMP/cases.wasm" workerd "$bin/workerd"

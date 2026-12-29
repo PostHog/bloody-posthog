@@ -1,6 +1,6 @@
 # posthog.web
 
-Runs the `posthog` package as WebAssembly, in browsers and in JavaScript runtimes such as Node. `posthog.js` and `posthog-async.js` in this folder load the module.
+Runs the `posthog` package as WebAssembly, in browsers and in JavaScript runtimes such as Node. For JSPI, copy `posthog-instance.js`, `posthog-crash.js`, `posthog-async.js` and `posthog.js` together. `posthogInstance(module)` gives each concurrent request its own memory. A browser Web Worker without JSPI can use `posthog.js` alone. For a WASI Preview 1 library (`wasm32-wasip1`), use `posthog-wasi.js`, `posthog-async.js` and `posthog.js` in Node 24 or later. Both targets need JavaScript for HTTP.
 
 This is version 0.12.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.12.0#readme>.
 

@@ -1,20 +1,14 @@
-// Runs the cases through `posthog-async.js`, in a page or any other runtime.
-import { posthogAsync } from "./posthog-async.js";
+// Runs the cases through the JSPI host, in a page or any other runtime.
+import { posthogInstance } from "./posthog-instance.js";
 
 export async function runCases(module, names, host) {
-  let app;
-  const posthog = posthogAsync(() => app.memory);
-  app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
-  app.__wasm_call_ctors?.();
-  const runCase = posthog.wrap(app.run_case);
-  const pass = (value) => {
-    const bytes = new TextEncoder().encode(value);
-    const pointer = app.blood_alloc(bytes.length, 16) >>> 0;
-    new Uint8Array(app.memory.buffer, pointer, bytes.length).set(bytes);
-    return [pointer, bytes.length];
-  };
-  const run = (name) => runCase(...pass(name), ...pass(host));
+  const app = await posthogInstance(module);
+  const run = (name) => app.call("run_case", name, host);
+  return runAsyncCases(names, run);
+}
 
+/** Exercises the same cases and overlapping calls on both JSPI targets. */
+export async function runAsyncCases(names, run) {
   const results = {};
   for (const name of names) {
     try {

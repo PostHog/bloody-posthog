@@ -1,0 +1,24 @@
+namespace webcases
+
+@export("posthog_web_tick")
+pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
+
+@export("posthog_web_shutdown")
+pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
+
+@export("ph_connect")
+pub fn connect() -> u64 {
+    provide { posthog.web.Live } {
+        posthog.web.keep(posthog.Client.new(project_token: "phc_test", host: "https://example.test"))
+    }
+}
+
+@export("ph_capture")
+pub fn capture(handle: u64) -> bool {
+    provide { posthog.web.Live } {
+        std.hot.try_with_box<posthog.Client, bool>(handle, { client =>
+            client.logger(distinct_id: "one").info("started")
+            client.capture(posthog.Event.new("one", "test")).is_queued()
+        }) ?? false
+    }
+}

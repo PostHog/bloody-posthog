@@ -20,7 +20,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | PostHog Logs, `std.Log` | [logs.md](references/logs.md) |
 | Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
 | Link services: `traceparent`, session and person headers | [tracing-headers.md](references/tracing-headers.md) |
-| Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
+| Windows, browsers, Node, WASI Preview 1, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
 | A whole program with tests | [example-native.md](references/example-native.md) |
 | A whole WebAssembly module and its loader | [example-web.md](references/example-web.md) |
 | Every public signature, field and variant | [api.txt](references/api.txt) |
@@ -34,12 +34,12 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Logs | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
-| Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | with `posthog.native` | no |
-| Sending in the background | yes | yes | yes | no, sends when the queue is full and at the end |
+| Crash reports | with `posthog.native` | with `posthog.native` | with `posthog.native` | escaping traps via host `captureCrash` |
+| Sending in the background | yes | yes | yes | with `app.background` on a JSPI instance |
 | Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |
-| In tests, provide | `posthog.Test` | `posthog.Test` | `posthog.Test` | `posthog.Test` |
+| In tests, provide | `posthog.Test` or `posthog.native.Test` | `posthog.Test` or `posthog.native.Test` | `posthog.Test` | `posthog.Test` |
 
-WASI is not supported: Blood gives it no network.
+WASI Preview 1 needs Node 24+ with JSPI and [`posthog-wasi.js`](references/platforms.md#wasi-preview-1-on-node). A standalone WASI runtime cannot supply the SDK's JavaScript imports.
 
 **Not in the SDK on any platform:** local flag evaluation, flag bootstrapping, flag overrides outside tests, autocapture, pageviews, sessions, session replay, surveys, AI capture, a stored or generated anonymous id, and a queue on disk. Do not invent an API for these. Tell the user.
 
@@ -68,7 +68,7 @@ Then run [`scripts/check-install.sh`](scripts/check-install.sh) with the folder 
 - In a workspace, `grants` go in `workspace.blood`.
 - Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`.
 - The `caps` need the user's approval. Do not trim them: HTTPS needs them.
-- Stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
+- Native stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
 - WebAssembly needs a second package: [platforms.md](references/platforms.md).
 
 ## Start here
@@ -115,7 +115,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
 | `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
 | `linear_not_consumed` on `client` | pass it to `posthog.run`, or `defer client.shutdown()` |
-| `block_expand` with flags in `run` or `with_background_flush` | evaluate the flags inside the block, or in a function it calls |
+| `live_view` when moving a client into `run` with flags that borrow it | evaluate inside `run`. `with_background_flush` can use flags evaluated earlier |
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
@@ -134,7 +134,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `max_batch_size` | 100 | |
 | `max_queue_size` | 10000 | new events are dropped beyond it |
 | `request_capture_max_retries` | 3 | at most 10 |
-| `request_capture_timeout_ms` | 15000 | for each attempt |
+| `request_capture_timeout_ms` | 15000 | for each attempt, `0` for no request timeout |
 | `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
@@ -145,6 +145,8 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `disabled` | `false` | sends nothing. In tests, provide `posthog.Test` instead |
 | `debug` | `false` | writes every request and its answer to stderr |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, such as a desktop app. Without it, PostHog treats the program as a server and leaves out flags limited to clients |
+
+Avoid flushing the same client from a task that your HTTP client waits for. A second `flush` stops waiting if a send makes no progress for the request timeout plus a second (about 16 seconds when the timeout is `0`). It reports `stopped: .Some(.ShutdownCancelled)` without cancelling the request.
 
 Environment variables, on native platforms only:
 
@@ -206,7 +208,7 @@ test "a person with the flag gets the new checkout" {
 - The SDK's own events arrive too: `$feature_flag_called` for each flag read, `$exception` for a captured error.
 - Compare a property with a `std.json.Value`: `.Some(.Str { value: "pro" })`, `.Some(.Bool { value: true })`, `.Some(std.json.Value.from_u64(5))`.
 - Provide your own `BeforeSend` layer inside, as with `Live`: `provide { posthog.Test } { provide { Redact } { .. } }`.
-- It does not check the token, apply PostHog's limits, or decide a flag from its rules, and errors have no stack trace. `disabled: true` is only for turning the SDK off: `capture` then returns `.Disabled`.
+- It does not check the token, apply PostHog's limits, or decide a flag from its rules, and errors have no stack trace by default. For real native frames in memory, provide `posthog.native.Test` in a binary with a debug ID (on Linux build it with `--symbols`). `disabled: true` is only for turning the SDK off: `capture` then returns `.Disabled`.
 - Never use a real token in tests.
 
 [example-native.md](references/example-native.md) has more tests.

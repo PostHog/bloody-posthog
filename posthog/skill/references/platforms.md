@@ -34,39 +34,55 @@ Dep {
 
 Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [example-web.md](example-web.md) has the whole module.
 
-Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`:
+Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`. Copy the loader from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.12.0/web) at the tag of the package. A loader of another version may miss imports.
+
+### Freestanding WebAssembly
 
 ```sh
 blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
 ```
 
-The target has to be `wasm32-unknown-unknown`. WASI builds have no network.
-
-### Pick a loader
-
-Copy it from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.12.0/web) at the tag of the package. A loader of another version may miss imports.
-
 | Runs in | Loader | Needs |
 |---|---|---|
-| Browser page, Node 24+, Bun, Deno, Cloudflare Workers | `posthog-async.js` with `posthog.js` beside it | JSPI: check that `WebAssembly.Suspending` is a function |
+| Browser page, Node 24+, Bun, Deno, Cloudflare Workers | `posthog-instance.js`, `posthog-crash.js`, `posthog-async.js` and `posthog.js` | JSPI: check that `WebAssembly.Suspending` is a function |
 | A browser's Web Worker | `posthog.js` alone | nothing, so it also works in browsers without JSPI |
 
 `posthog.js` alone throws outside a Web Worker. For a website that must support every browser, use the Web Worker.
 
-With `posthog-async.js`:
+With JSPI, compile once and use `const app = await posthogInstance(module)` from `posthog-instance.js`. Create a separate instance per concurrent request. Calls on one instance take turns: even the allocator cannot enter while an export waits for the network. After a trap, discard the instance.
 
-- Wrap **every** export that uses the SDK with `posthog.wrap`, and `await` it. An unwrapped export throws a `SuspendError` at the first request.
-- Use one `posthogAsync` for each instance of the module.
-- Calls on one instance run one at a time. On a server, create an instance for each request, or one slow request holds up the rest.
-- Text arguments are a pointer and a length. Allocate them with `blood_alloc` and release them with `blood_free` once the call has ended: see `withTexts` in [example-web.md](example-web.md#loadjs).
+- `await app.call("checkout", token, host, user, amount)` copies strings and `Uint8Array`s as `[u8]` and frees them afterwards. Pass scalars directly. Match the export's signature; never accept arbitrary export names or pointers from a user.
+- If you use `posthogAsync` directly instead, wrap every SDK export with the same `posthog.wrap` and `await` it. The wrapper does not serialize your own `blood_alloc` and `blood_free` calls.
+
+### WASI Preview 1 on Node
+
+Build a library, not a WASI command with `_start`:
+
+```sh
+blood build app --release --emit cdylib --target wasm32-wasip1 -o app.wasm
+```
+
+- Use Node 24+ with JSPI. `node:wasi` is experimental. A standalone WASI runtime is not enough: `posthog.web.Live` still uses JavaScript's `fetch` for HTTP.
+- Blood exports no `blood_alloc` on this target. Use scalar arguments, for example `pub fn checkout_by_id(user: u32)`, with `checkout_by_id` in `@export` and `ffi.symbols`. Build the distinct id (`"user-$user"`) and set the project token inside Blood.
+- Put `posthog-wasi.js`, `posthog-async.js` and `posthog.js` together. Wrap each export by name on the same instance and await it. Calls run one at a time.
+
+```js
+import { readFile } from "node:fs/promises";
+import { posthogWasi } from "./posthog-wasi.js";
+
+const module = await WebAssembly.compile(await readFile("app.wasm"));
+const app = await posthogWasi(module);
+const checkout = app.wrap("checkout_by_id");
+await checkout(42);
+```
 
 ### What is different
 
-- **Nothing is sent in the background.** `run` and `with_background_flush` send when the queue is full and when their block ends, never on a timer. Use `run`, or call `flush` or `shutdown`, in every export that captures: what is queued when the page closes is lost.
+- `run` and `with_background_flush` have no timer. For periodic sends with `posthogInstance`, export `posthog.web.tick` and `posthog.web.shutdown` via wrappers named `posthog_web_tick` and `posthog_web_shutdown` in your program and `ffi.symbols`. Return `posthog.web.keep(move client)` from another export and use `const timer = app.background(handle, 5000)`. Borrow it with `std.hot.try_with_box<posthog.Client, bool>` in later exports on that instance. Call `await timer.shutdown()` to drain and release it before the page closes.
 - **There are no environment variables.** Pass the token and host as arguments to `Client.new`: without a token it sends nothing, and `POSTHOG_DEBUG` and `POSTHOG_RELEASE_ID` have no effect. Use `debug: true` instead. The runtime, client or server, is detected.
 - In a browser set `disable_geoip: false`, since requests come from the person's own address. On Node and other servers leave the default.
 - The project token is visible to visitors, which is fine for `phc_...` and never for `phx_...`.
-- Caught errors have a type and message, but no stack trace. There is no `supervise`: a trap reaches JavaScript as a `WebAssembly.RuntimeError`, which this SDK does not report.
+- Caught errors have a type and message, but no stack trace. For an escaping trap use `posthogInstance(module, { captureCrash: (name, props) => analytics.capture(name, props) })` with a separate host client. It reports a fatal `$exception` and rethrows the trap. Discard the instance.
 - The warnings go to `console.warn` instead of stderr.
 - In a page, any redirect of the host fails. Point `host` at the final address.
 - The SDK does not share an id, session or flags with `posthog-js` on the same page. Pass `posthog.get_distinct_id()` from JavaScript to connect them. If the page already has `posthog-js`, prefer it for autocapture, replay and surveys.

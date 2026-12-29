@@ -1,0 +1,112 @@
+namespace posthog.native
+
+/// Blood puts the Mach-O commands and ELF build id near the start. Never read a whole program
+/// (which can include debug symbols) or allocate a buffer sized by its headers.
+priv const HEADER_LIMIT: u64 = 64 * 1024
+
+/// The first mapping must be the executable's __TEXT. PROC_PIDREGIONPATHINFO returns a
+/// proc_regionwithpathinfo: region (offset, address, size), vnode (device, inode), then path.
+priv fn macos_program_image(pid: u32) -> Option<posthog.BinaryImage> needs { Dyld, std.sys.Fs } {
+    if pid == 0 || pid > std.i32.MAX.to_u32() { return .None }
+    let mapping = Vec.filled<u8>(1272, 0)
+    if Dyld.process_info(pid.to_i32(), 8, 0, mut mapping.view_of_mut(), 1272) != 1272 { return .None }
+    if std.bytes.load_u32_le(mapping, 0) != 5 { return .None } // read and execute
+    let path = Vec.filled<u8>(4096, 0)
+    let count = Dyld.process_path(pid.to_i32(), mut path.view_of_mut(), 4096)
+    if count <= 0 || count >= 1024 { return .None }
+    let length = count.to_u64()
+    if std.bytes.cmp(mapping.view_of()[248..248 + length + 1], path.view_of()[..length + 1]) != .Equal { return .None }
+    let name = std.text.from_utf8_slice(path.view_of()[..length]) ?? return .None
+    let fd = std.sys.Fs.open(name, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let file = std.sys.Fs.stat_fd(fd) ?? return .None
+    if file.kind != .File || file.inode == 0 || file.inode != std.bytes.load_u64_le(mapping, 104)
+        || file.dev != std.bytes.load_u32_le(mapping, 96).to_u64() { return .None }
+    // The mapping's file offset also selects the right slice in a universal binary.
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, std.bytes.load_u64_le(mapping, 16), HEADER_LIMIT, mut bytes) ?? return .None
+    mapped_mach_o(bytes, std.bytes.load_u64_le(mapping, 80), std.bytes.load_u64_le(mapping, 88))
+}
+
+priv fn mapped_mach_o(bytes: [u8], base: u64, size: u64) -> Option<posthog.BinaryImage> {
+    if bytes.len() < 32 || std.bytes.load_u32_le(bytes, 0) != 0xfeedfacf || std.bytes.load_u32_le(bytes, 12) != 2 { return .None }
+    let cpu = std.bytes.load_u32_le(bytes, 4)
+    if cpu != 0x0100000c && cpu != 0x01000007 { return .None }
+    let end = 32 + std.bytes.load_u32_le(bytes, 20).to_u64()
+    if end > bytes.len() || base == 0 || size == 0 || size > std.i64.MAX.to_u64() || base > std.u64.MAX - size { return .None }
+    let image = read_mach_o(bytes[..32], bytes[32..end], base) ?? return .None
+    if image.size != size { return .None }
+    .Some(image)
+}
+
+/// The kernel's executable link follows PATH and symlinks for us. Check it still names the
+/// same file after reading the child's auxiliary vector, in case the program called exec.
+priv fn linux_program_image(pid: u32) -> Option<posthog.BinaryImage> needs { std.sys.Fs } {
+    let path = "/proc/$pid/exe"
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let aux = std.sys.Fs.open("/proc/$pid/auxv", .ReadNonBlock) ?? return .None
+    defer std.sys.Fs.close(move aux) ?? ()
+    let vector = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(aux, 0, 4096, mut vector) ?? return .None
+    let current = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.Fs.close(move current) ?? ()
+    let file = std.sys.Fs.stat_fd(fd) ?? return .None
+    let id = file.file_id() ?? return .None
+    let check = std.sys.Fs.stat_fd(current) ?? return .None
+    if file.kind != .File || check.file_id() != .Some(id) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, HEADER_LIMIT, mut bytes) ?? return .None
+    // Linux can wake posix_spawn before it fills in the vector. If all we got was AT_NULL,
+    // try once more now that we have read the executable, without delaying a fast exit.
+    if vector.len() == 16 && std.bytes.load_u64_le(vector, 0) == 0 {
+        vector.clear()
+        let _ = std.sys.Fs.read_at(aux, 0, 4096, mut vector) ?? return .None
+    }
+    mapped_elf(bytes, vector)
+}
+
+/// ELF64 little-endian. AT_PHDR is a runtime address; the corresponding segment gives the
+/// link address. Notes in the file are at p_offset, not necessarily at p_vaddr.
+priv fn mapped_elf(bytes: [u8], vector: [u8]) -> Option<posthog.BinaryImage> {
+    if bytes.len() < 64 || std.bytes.cmp(bytes[..6], b"\x7fELF\x02\x01") != .Equal { return .None }
+    let kind = std.bytes.load_u16_le(bytes, 16)
+    if kind != 2 && kind != 3 { return .None } // ET_EXEC or ET_DYN (PIE)
+    let arch = match std.bytes.load_u16_le(bytes, 18) {
+        0xb7 => "arm64",
+        0x3e => "x86_64",
+        _ => return .None,
+    }
+    let start = std.bytes.load_u64_le(bytes, 32)
+    let count = std.bytes.load_u16_le(bytes, 56).to_u64()
+    if std.bytes.load_u16_le(bytes, 54).to_u64() != PROGRAM_HEADER_BYTES || start > bytes.len()
+        || count > (bytes.len() - start) / PROGRAM_HEADER_BYTES { return .None }
+    let headers_at: u64 = 0
+    let number: u64 = 0
+    for i in 0..vector.len() / 16 {
+        let kind = std.bytes.load_u64_le(vector, i * 16)
+        if kind == 0 { break }
+        if kind == AT_PHDR { headers_at = std.bytes.load_u64_le(vector, i * 16 + 8) }
+        if kind == AT_PHNUM { number = std.bytes.load_u64_le(vector, i * 16 + 8) }
+    }
+    if headers_at == 0 || number != count { return .None }
+    let segments = read_segments(bytes[start..start + count * PROGRAM_HEADER_BYTES])
+    let bias = load_bias(segments, headers_at) ?? return .None
+    let (first, end) = loaded_range(segments) ?? return .None
+    if end <= first || end - first > std.i64.MAX.to_u64() || bias > std.u64.MAX - end { return .None }
+    if bias + first == 0 || headers_at < bias + first || headers_at >= bias + end { return .None }
+    for i in 0..count {
+        if segments[i].kind != PT_NOTE { continue }
+        let at = start + i * PROGRAM_HEADER_BYTES
+        let offset = std.bytes.load_u64_le(bytes, at + 8)
+        let size = std.bytes.load_u64_le(bytes, at + 32)
+        if offset > bytes.len() || size > bytes.len() - offset { continue }
+        let id = read_build_id(bytes[offset..offset + size])
+        if !id.is_empty() {
+            return .Some(posthog.BinaryImage {
+                format: "elf", debug_id: elf_debug_id(id), load_address: bias + first, link_address: first, size: end - first, arch,
+            })
+        }
+    }
+    .None
+}

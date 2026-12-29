@@ -20,6 +20,15 @@ test "a Mach-O names its debug symbols" {
     assert read_mach_o(header, no_uuid, 0x2000).is_none()
     assert read_mach_o(header, commands.view_of()[..80], 0x2000).is_none()
     assert read_mach_o(header, [], 0x2000).is_none()
+
+    header.put_u32_le(0, 0xfeedfacf)
+    header.put_u32_le(12, 2)
+    header.put_u32_le(20, commands.len().to_u32())
+    let file = header.clone()
+    file.append_copy(commands)
+    assert mapped_mach_o(file, 0x100030000, 0x4000) == read_mach_o(header, commands, 0x100030000)
+    assert mapped_mach_o(file, 0x100030000, 0x5000).is_none()
+    assert mapped_mach_o(file.view_of()[..file.len() - 1], 0x100030000, 0x4000).is_none()
 }
 
 priv fn push_segment(mut out: Vec<u8>, kind: u32, address: u64, size: u64) {
@@ -55,10 +64,36 @@ test "an ELF names its debug symbols" {
     assert elf_debug_id(build_id) == "52764075-e45b-ee3a-b0ce-f3a40db3b74c"
     assert read_build_id(notes.view_of()[..notes.len() - 4]).is_empty()
     assert read_build_id([]).is_empty()
+
+    let file = Vec.filled<u8>(64, 0)
+    file.put_u32_le(0, 0x464c457f)
+    file.put_u16_le(4, 0x0102)
+    file.put_u16_le(16, 3)
+    file.put_u16_le(18, 0x3e)
+    file.put_u64_le(32, 64)
+    file.put_u16_le(54, 56)
+    file.put_u16_le(56, 4)
+    file.append_copy(headers)
+    let note = 64 + 3 * PROGRAM_HEADER_BYTES
+    file.put_u64_le(note + 8, 64 + 4 * PROGRAM_HEADER_BYTES)
+    file.put_u64_le(note + 32, notes.len())
+    file.append_copy(notes)
+    let aux: Vec<u8> = []
+    for value in [AT_PHDR, 0xaaaa0040, AT_PHNUM, 4, 0, 0] { aux.push_u64_le(value) }
+    assert mapped_elf(file, aux) == .Some(posthog.BinaryImage {
+        format: "elf", debug_id: "52764075-e45b-ee3a-b0ce-f3a40db3b74c", load_address: 0xaaaa0000, link_address: 0, size: 0x304b0, arch: "x86_64",
+    })
+    assert mapped_elf(file, []).is_none()
+    assert mapped_elf(file.view_of()[..file.len() - 4], aux).is_none()
+    file.put_u64_le(note + 8, std.u64.MAX)
+    assert mapped_elf(file, aux).is_none()
+    file.put_u64_le(32, std.u64.MAX)
+    assert mapped_elf(file, aux).is_none()
 }
 
 test "the running program has a stack and an image" {
-    provide { StackTrace, Dyld, Glibc } {
+    provide { StackTrace, Dyld, Glibc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert posthog.StackTrace.program_image(std.sys.Process.pid()) == posthog.StackTrace.image()
         // A Linux test binary has no unwind tables and no build id.
         if std.os.target() is .Linux { assert !posthog.StackTrace.addresses().is_empty() }
         else if std.os.target() is .MacOs {
@@ -73,13 +108,15 @@ test "the running program has a stack and an image" {
 }
 
 test "a caught error is captured with the native stack trace layer" {
-    provide { posthog.Test } {
-        provide { StackTrace, Dyld, Glibc } {
-            let client = posthog.Client.new(project_token: "phc_test")
-            assert client.capture_exception("boom", "user-1").is_queued()
-            assert client.shutdown().is_complete()
-            let events = posthog.Test.events_named("$$exception")
-            assert events.len() == 1 && events[0].distinct_id == "user-1"
+    provide { Test } {
+        let client = posthog.Client.new(project_token: "phc_test")
+        assert client.capture_exception("boom", "user-1").is_queued()
+        assert client.shutdown().is_complete()
+        let events = posthog.Test.events_named("$$exception")
+        assert events.len() == 1 && events[0].distinct_id == "user-1"
+        if posthog.StackTrace.image().is_some() {
+            assert events[0].property("$$debug_images").is_some()
+            assert std.json.encode(events[0].property("$$exception_list")).contains("\"frames\":[{")
         }
     }
 }
@@ -89,6 +126,8 @@ test "any bytes are read as binary headers without a trap" {
         let bytes = t.bytes(200)
         let header = Vec.filled<u8>(32, 0)
         let _ = read_mach_o(header, bytes, 0x1000)
+        let _ = mapped_mach_o(bytes, t.draw<u64>(), t.draw<u64>())
+        let _ = mapped_elf(bytes, bytes)
         let segments = read_segments(bytes)
         let _ = load_bias(segments, t.draw<u64>())
         let _ = loaded_range(segments)
