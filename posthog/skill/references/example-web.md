@@ -28,6 +28,7 @@ Package {
         Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
         Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
     ]
 }
 ```

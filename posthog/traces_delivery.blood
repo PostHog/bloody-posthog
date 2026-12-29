@@ -1,0 +1,214 @@
+/// The queue of spans, and how it is sent.
+namespace posthog
+
+priv const TRACES_PATH: str = "/i/v1/traces"
+
+priv struct TraceState {
+    queue: std.VecDeque<otel.SpanData>,
+    in_flight: u64 = 0,
+    /// The spans that have not ended, by their id.
+    live: Map<u64, LiveSpan> = Map.new(),
+    /// The most spans in the next request, which a 413 lowers for a while.
+    batch_limit: u64,
+    /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
+    retry_at_ns: u64 = 0,
+    full_warned: bool = false,
+    live_warned: bool = false,
+    service_warned: bool = false,
+    /// Since the client was made.
+    sent: u64 = 0,
+    lost: u64 = 0,
+}
+
+priv fn spans_report(c: Client) -> SpansReport {
+    c.traces.with { mut s => SpansReport { sent: s.sent, lost: s.lost, queued: s.queue.len() + s.in_flight } }
+}
+
+priv fn spans_since(c: Client, before: SpansReport) -> SpansReport {
+    let now = spans_report(c)
+    SpansReport { sent: now.sent - before.sent, lost: now.lost - before.lost, queued: now.queued }
+}
+
+/// The settings with what they leave out taken from those of logs, and a default for each 0, with
+/// which nothing could be sent.
+priv fn complete_traces(move t: TracesConfig, logs: LogsConfig) -> TracesConfig {
+    let defaults = TracesConfig {}
+    if blank(t.service_name) { t.service_name = logs.service_name.clone() }
+    if blank(t.service_version) { t.service_version = logs.service_version.clone() }
+    if blank(t.environment) { t.environment = logs.environment.clone() }
+    for e in logs.resource_attributes.entries { fill_entry(mut t.resource_attributes.entries, e.key, e.value.clone()) }
+    if t.flush_interval_ms == 0 { t.flush_interval_ms = defaults.flush_interval_ms }
+    if t.max_export_batch_size == 0 { t.max_export_batch_size = defaults.max_export_batch_size }
+    if t.max_queue_size == 0 { t.max_queue_size = defaults.max_queue_size }
+    if t.max_live_spans == 0 { t.max_live_spans = defaults.max_live_spans }
+    if t.max_span_age_ms == 0 { t.max_span_age_ms = defaults.max_span_age_ms }
+    if t.max_attributes_per_span == 0 { t.max_attributes_per_span = defaults.max_attributes_per_span }
+    if t.max_events_per_span == 0 { t.max_events_per_span = defaults.max_events_per_span }
+    if t.max_attribute_value_length == 0 { t.max_attribute_value_length = defaults.max_attribute_value_length }
+    t
+}
+
+/// What describes the program, in the same words as for logs.
+priv fn trace_resource(config: TracesConfig, os_version: Option<str>) -> otel.Resource {
+    let same = LogsConfig {
+        service_name: config.service_name.clone(),
+        service_version: config.service_version.clone(),
+        environment: config.environment.clone(),
+        resource_attributes: LogAttributes { entries: copy_entries(config.resource_attributes.entries) },
+    }
+    let attributes: Vec<otel.Attribute> = []
+    for e in resource_of(same, os_version) {
+        if attr_of(e.value) is .Some(value) { let _ = otel.upsert_attribute(mut attributes, e.key, value, std.u32.MAX, limit_of(config.max_attribute_value_length)) }
+    }
+    otel.Resource.new(move attributes)
+}
+
+/// Takes the next request's spans off the queue, at most `max`.
+priv fn take_spans(c: Client, max: u64) -> Vec<otel.SpanData> {
+    c.traces.with { mut s =>
+        let batch: Vec<otel.SpanData> = []
+        while batch.len() < std.num.min(max, s.batch_limit) {
+            if s.queue.pop_front() is .Some(span) { batch.push(move span) } else { break }
+        }
+        s.in_flight = batch.len()
+        batch
+    }
+}
+
+/// Puts the spans of a request that failed back ahead of the others. Their room was kept.
+priv fn return_spans(c: Client, move batch: Vec<otel.SpanData>) {
+    c.traces.with { mut s =>
+        s.in_flight = 0
+        while batch.try_pop() is .Some(span) { s.queue.push_front(move span) }
+    }
+}
+
+/// What a send has to say, for when no lock is held and the turn is over.
+priv struct SpanNotes { said: Vec<str> = [], losses: Vec<SpanLoss> = [] }
+
+/// Sends the spans that are queued now, and returns why it left some of them.
+priv fn send_spans(c: Client, deadline: Deadline, trigger: Trigger) -> Option<LossReason> needs { Services } {
+    let .Some(config) = tracing(c) else { return .None }
+    match take_turn(c, c.traces_lane) {
+        .Granted => (),
+        .Nested => return .None,
+        .GaveUp => return .Some(.ShutdownCancelled),
+    }
+    let ready = trigger is .Asked || is_outage_over(c, .Traces)
+    let notes = SpanNotes {}
+    let left: Option<LossReason> = if ready { drain_spans(c, config, deadline, mut notes) } else { .None }
+    end_turn(c.traces_lane)
+    call_out(c) {
+        for line in notes.said { Reporter.debug(line) }
+        for loss in notes.losses { Reporter.lost_spans(loss) }
+    }
+    left
+}
+
+priv fn drain_spans(c: Client, config: TracesConfig, deadline: Deadline, mut notes: SpanNotes) -> Option<LossReason> needs { Services } {
+    let left = c.traces.with { mut s => s.queue.len() }
+    if left == 0 { return .None }
+    let resource = trace_resource(config, os_version(c))
+    let attempts = std.num.min(c.config.request_capture_max_retries, MAX_RETRIES_LIMIT) + 1
+    let url = "${shown(c.host)}$TRACES_PATH"
+    // A flush during an outage that already cost a batch must not cost the next one too.
+    let is_waiting = !is_outage_over(c, .Traces)
+    // A batch keeps its size while it is retried, so that later spans do not pay for its failures.
+    let size = left
+    loop (attempt: u64 = 1) {
+        if left == 0 { return .None }
+        if std.tasks.scope_cancelled() { return .Some(.ShutdownCancelled) }
+        if left_ms(deadline) == 0 { return .Some(.ShutdownTimeout) }
+        let batch = take_spans(c, std.num.min(left, size))
+        if batch.is_empty() { return .None }
+        let count = batch.len()
+        size = count
+        let plain = otel.encode_spans_proto(resource, batch)
+        let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { move plain }
+        let retry_after: Option<u64> = .None
+        let (reason, retryable) = match send(c, .Traces, body, "", attempt, deadline) {
+            .Cancelled => {
+                return_spans(c, move batch)
+                return .Some(.ShutdownCancelled)
+            },
+            .Unreachable { reason, retryable } => (reason.clone(), retryable),
+            .Response { response } => {
+                let status = response.status
+                if status >= 200 && status < 300 {
+                    if c.debug { notes.said.push("POST $url: $status for $count span(s), attempt $attempt") }
+                    settle_spans(c, config, count)
+                    left -= count
+                    size = left
+                    continue(1)
+                }
+                if status == 413 && count > 1 {
+                    if c.debug { notes.said.push("POST $url: 413 for $count span(s); sending ${count / 2} at a time") }
+                    return_spans(c, move batch)
+                    c.traces.with { mut s => s.batch_limit = count / 2 }
+                    continue(attempt)
+                }
+                retry_after = log_retry_after(response, std.sys.Clock.wall())
+                (LossReason.Http { status }, is_retryable_log_status(status))
+            },
+        }
+        if c.debug { notes.said.push("POST $url: ${reason.code()} for $count span(s), attempt $attempt") }
+        if !retryable {
+            lose_spans(c, count, reason, mut notes)
+            left -= count
+            size = left
+            continue(1)
+        }
+        // The failure may come from the cancellation.
+        if std.tasks.scope_cancelled() {
+            return_spans(c, move batch)
+            return .Some(.ShutdownCancelled)
+        }
+        let wait = backoff_ms(attempt, 750 + (std.rand.below(501) ?? 250), retry_after)
+        let last = attempt >= attempts
+        if last || left_ms(deadline) <= wait {
+            if last && !is_waiting { lose_spans(c, count, reason, mut notes) } else { return_spans(c, move batch) }
+            hold_spans(c)
+            return .Some(if last { LossReason.ShutdownOutage } else { LossReason.ShutdownTimeout })
+        }
+        return_spans(c, move batch)
+        if pause(c.traces_lane, wait) { return .Some(.ShutdownCancelled) }
+        continue(attempt + 1)
+    }
+}
+
+priv fn settle_spans(c: Client, config: TracesConfig, count: u64) {
+    c.traces.with { mut s =>
+        s.in_flight = 0
+        s.sent += count
+        s.retry_at_ns = 0
+        s.full_warned = false
+        s.live_warned = false
+        if s.batch_limit < config.max_export_batch_size { s.batch_limit += 1 }
+    }
+}
+
+priv fn lose_spans(c: Client, count: u64, reason: LossReason, mut notes: SpanNotes) {
+    c.traces.with { mut s =>
+        s.in_flight = 0
+        s.lost += count
+        s.full_warned = false
+    }
+    notes.losses.push(SpanLoss { count, reason: reason.clone() })
+}
+
+/// Keeps automatic flushes from sending for as long as the longest wait, like `hold_logs`.
+priv fn hold_spans(c: Client) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.traces.with { mut s => if now >= s.retry_at_ns { s.retry_at_ns = now + BACKOFF_CEILING_MS * 1_000_000 } }
+}
+
+/// Gives up what `shutdown` could not send.
+priv fn abandon_spans(c: Client, reason: LossReason) needs { Reporter } {
+    let count = c.traces.with { mut s =>
+        let count = s.queue.len()
+        s.queue.clear()
+        s.lost += count
+        count
+    }
+    if count > 0 { call_out(c) { Reporter.lost_spans(SpanLoss { count, reason: reason.clone() }) } }
+}

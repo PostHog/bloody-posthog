@@ -196,6 +196,7 @@ priv layer RedactLogs: BeforeSend {
         if log.attribute("posthogDistinctId") == .Some(.Str { value: "secret" }) { log = log.without("posthogDistinctId") }
         .Some(log.without("email").with("seen", true))
     }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "BeforeSend changes and drops records, which then do not count for the rate limit" {
@@ -218,6 +219,7 @@ test "BeforeSend changes and drops records, which then do not count for the rate
 priv layer Anonymous: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { .Some(event) }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log.with_distinct_id("anonymous").with_session_id("")) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "BeforeSend can replace the person and remove the session" {
@@ -1020,4 +1022,5 @@ priv layer AskedOs: OsInfo, Logged {
 priv layer DropLogs: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { .Some(event) }
     fn before_send_log(move _log: LogRecord) -> Option<LogRecord> { .None }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }

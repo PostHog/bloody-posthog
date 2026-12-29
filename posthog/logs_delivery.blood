@@ -48,11 +48,17 @@ priv fn logs_since(c: Client, before: LogsReport) -> LogsReport {
     LogsReport { sent: now.sent - before.sent, lost: now.lost - before.lost, queued: now.queued }
 }
 
-/// The time that `shutdown` gives to events: all of it, or three quarters when logs wait too. An
-/// endpoint that takes long to fail would otherwise leave them none.
-priv fn before_logs(c: Client, all: Deadline) -> Deadline {
-    let waiting = logs_report(c).queued > 0
-    if waiting && all.timeout_ms != std.u64.MAX { Deadline { timeout_ms: all.timeout_ms - all.timeout_ms / 4, ..all } } else { all }
+/// The time that `shutdown` gives to `pipe`: all of it, or less when others wait behind it. An
+/// endpoint that takes long to fail would otherwise leave them none. Events leave a quarter, and
+/// logs half of that for spans.
+priv fn share_of(c: Client, pipe: Pipe, all: Deadline) -> Deadline {
+    let spans = spans_report(c).queued > 0
+    let kept: u64 = match pipe {
+        .Events => if spans || logs_report(c).queued > 0 { all.timeout_ms / 4 } else { 0 },
+        .Logs => if spans { all.timeout_ms / 8 } else { 0 },
+        .Traces => 0,
+    }
+    if all.timeout_ms == std.u64.MAX { all } else { Deadline { timeout_ms: all.timeout_ms - kept, ..all } }
 }
 
 /// The version of the operating system, which is read once.

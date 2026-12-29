@@ -48,7 +48,7 @@ pub struct Config {
     pub request_flags_max_retries: u64 = 1,
     /// For each attempt, which `Client.evaluate_flags` waits for.
     pub request_flags_timeout_ms: u64 = 3_000,
-    /// Of requests with events or log records, not of flags requests.
+    /// Of requests with events, log records or spans, not of flags requests.
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
@@ -58,6 +58,9 @@ pub struct Config {
     pub disabled: bool = false,
     /// Log records: what they say about the program, and how they are sent.
     pub logs: LogsConfig = LogsConfig {},
+    /// Distributed tracing, which is off without it. `.Some(posthog.TracesConfig {})` turns it on
+    /// for the `Traces` layer and `Client.capture_span`.
+    pub traces: Option<TracesConfig> = .None,
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
@@ -96,6 +99,41 @@ pub struct LogsConfig {
     pub rate_limit: u64 = 10_000,
     /// 0 is no limit.
     pub rate_window_ms: u64 = 10_000,
+}
+
+/// How a `Client` sends spans, as `Config.traces`. `Config.compression` and the `request_capture_*`
+/// settings apply to them too. A number that is 0 becomes the default.
+///
+///     posthog.Client.new(
+///         logs: posthog.LogsConfig { service_name: "checkout" },
+///         traces: .Some(posthog.TracesConfig {}),
+///     )
+pub struct TracesConfig {
+    /// The program's name, by which PostHog groups spans. Left out, it is that of
+    /// `Config.logs`, which may come from `OTEL_SERVICE_NAME`.
+    pub service_name: str = "",
+    /// The program's version. Left out, it is that of `Config.logs`.
+    pub service_version: str = "",
+    /// Where it runs, such as `production`. Left out, it is that of `Config.logs`.
+    pub environment: str = "",
+    /// What else describes the program. Those of `Config.logs` are added to it.
+    pub resource_attributes: LogAttributes = LogAttributes.new(),
+    /// How often `Client.with_background_flush` sends spans.
+    pub flush_interval_ms: u64 = 5_000,
+    /// Spans held in memory, including those being sent. New spans are dropped beyond it.
+    pub max_queue_size: u64 = 2_048,
+    /// The most spans in one request, and the queued spans that trigger a flush.
+    pub max_export_batch_size: u64 = 512,
+    /// Spans of the `Traces` layer that are open at the same time. More are not sent.
+    pub max_live_spans: u64 = 10_000,
+    /// The age from which an open span makes room for a new one, once `max_live_spans` are open.
+    pub max_span_age_ms: u64 = 3_600_000,
+    /// The first ones are kept.
+    pub max_attributes_per_span: u64 = 128,
+    /// The first ones are kept.
+    pub max_events_per_span: u64 = 128,
+    /// The most bytes of a text. The rest of it is cut off.
+    pub max_attribute_value_length: u64 = 8_192,
 }
 
 /// `ours`, or the environment variable `name` when `ours` is blank.

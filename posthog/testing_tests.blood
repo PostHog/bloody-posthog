@@ -130,6 +130,7 @@ test "capture says what became of an event" {
 priv layer DropsAll: BeforeSend {
     fn before_send(move _event: Event) -> Option<Event> { .None }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "run flushes in the background and shuts down, also when its block fails" {

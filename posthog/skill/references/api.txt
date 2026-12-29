@@ -7,12 +7,12 @@ native/stack_trace.blood:
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc }  // Reads the call stack on macOS and on Linux with glibc, and has no frames elsewhere.
 posthog/before_send.blood:
   pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
-  pub layer BeforeSend.None: BeforeSend  // Sends every event and log record as it is.
+  pub layer BeforeSend.None: BeforeSend  // Sends every event, log record and span as it is.
 posthog/client.blood:
   pub enum Captured  // What `Client.capture` did with an event.
   pub fn Captured.is_queued(c: Captured) -> bool  // Whether the event was queued.
   pub fn Captured.uuid(c: Captured) -> Option<str>  // The uuid of a queued event.
-  pub struct Client  // Queues events and logs, and sends them in batches.
+  pub struct Client  // Queues events, logs and spans, and sends them in batches.
   pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
   pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
   pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // Takes the settings of `Config` by name.
@@ -20,10 +20,11 @@ posthog/client.blood:
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
   pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
   pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
-  pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events and logs: nothing was lost and nothing is left.
+  pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events, logs and spans: nothing was lost and nothing is left.
   pub bundle Live  // Everything a `main` needs to use a `Client`.
   pub struct LogsReport  // What a `flush` or a `shutdown` did with the log records of `Client.capture_log`, `Client.logger` and the `Logs` layer.
   pub bundle Services  // What a function that captures or flushes needs.
+  pub struct SpansReport  // What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of `Client.capture_span`.
   pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` with `client`, flushing in the background, and shuts the client down when `body` ends, also by failing.
 posthog/config.blood:
   pub enum Compression  // How the body of a capture request is compressed.
@@ -33,6 +34,7 @@ posthog/config.blood:
   pub const LIB_VERSION: str  // The version of the SDK, sent as `$lib_version`.
   pub struct LogsConfig  // How a `Client` sends log records, as `Config.logs`.
   pub enum Runtime  // Where the program runs.
+  pub struct TracesConfig  // How a `Client` sends spans, as `Config.traces`.
 posthog/defaults.blood:
   pub struct Defaults  // Properties and options for every event of a client.
   pub fn Defaults.new() -> Defaults  // No defaults yet.
@@ -154,6 +156,8 @@ posthog/reporter.blood:
   pub struct LostEvent  // One event that will not be delivered.
   pub shareable service Reporter default Reporter.Stderr  // Where the SDK reports what it could not deliver.
   pub layer Reporter.Stderr: Reporter needs { std.sys.Stdio }  // Writes one line to stderr for each call, starting with `posthog:`.
+  pub struct SpanLoss  // Spans that were lost together, without their content.
+  pub fn SpanLoss.summary(loss: SpanLoss) -> str  // One line that says how many spans were lost and why, and what to change when the reason has one fix.
 posthog/stack_trace.blood:
   pub struct BinaryImage  // The running program's own binary, as its debug symbols identify it.
   pub shareable service StackTrace default StackTrace.None  // Reads the call stack, for the stack traces of errors.
@@ -172,9 +176,11 @@ posthog/testing.blood:
   pub fn Test.logs() -> Vec<TestLog> needs { TestControl }  // The log records PostHog received, in the order they arrived.
   pub fn Test.lost() -> Vec<LostEvent> needs { TestControl }  // The events the SDK reported as lost, each with its reason.
   pub fn Test.lost_logs() -> Vec<LogLoss> needs { TestControl }  // The log records the SDK reported as lost, as one count for each reason, in the order the reasons first came up: also those that a full queue or the rate limit dropped.
+  pub fn Test.lost_spans() -> Vec<SpanLoss> needs { TestControl }  // The spans the SDK reported as lost, as one count for each reason, like `Test.lost_logs`.
   pub fn Test.respond_with(status: u16) needs { TestControl }  // Makes every later request end with `status`, to test what a program does while PostHog is down or refuses it: 503 for an outage, 401 for a wrong token.
   pub fn Test.set_flag<T: std.Json>(key: str, value: T) needs { TestControl }  // Gives the flag `key` a value for every person: `true`, `false`, or the key of a variant.
   pub fn Test.set_flag_payload<T: std.Json>(key: str, payload: T) needs { TestControl }  // Gives the flag `key` a payload, from any `std.Json` value.
+  pub fn Test.spans() -> Vec<TestSpan> needs { TestControl }  // The spans PostHog received, in the order they arrived: a span ends, and arrives, before the one around it.
   pub fn Test.warnings() -> Vec<str> needs { TestControl }  // The warnings the SDK reported, which `Live` writes to stderr.
   pub shareable service TestControl  // Gives `Test` its answers and reads what it received.
   pub layer TestControl.Memory: http.Client, Reporter, TestControl  // The PostHog in memory behind `Test`.
@@ -182,6 +188,30 @@ posthog/testing.blood:
   pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value>  // A property's value: `event.property("plan") == .Some(.Str { value: "pro" })`.
   pub struct TestLog  // One log record as PostHog received it.
   pub fn TestLog.attribute(l: TestLog, key: str) -> Option<std.json.Value>  // An attribute's value: `log.attribute("order") == .Some(.Str { value: "o-7" })`.
+  pub struct TestSpan  // One span as PostHog received it.
+  pub fn TestSpan.attribute(s: TestSpan, key: str) -> Option<std.json.Value>  // An attribute's value: `span.attribute("order") == .Some(.Str { value: "o-7" })`.
+  pub struct TestSpanEvent  // Something that happened during a `TestSpan`.
+posthog/traces.blood:
+  pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services }  // Queues a span of Blood's `otel` package and says what became of it, for what `std.Log` spans cannot carry: events, links, a status message, or times of your own.
+  pub fn Client.span_counts(c: Client) -> SpansReport  // The spans of the client since it was made: `sent`, `queued` now, and `lost`, which counts every span that `Reporter.lost_spans` got.
+  pub enum SpanCaptured  // What `Client.capture_span` did with a span.
+  pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool  // Whether the span was queued.
+  pub struct SpanRecord  // One span that has ended, as `BeforeSend.before_send_span` sees it.
+  pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
+  pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64  // How long the span took, in nanoseconds.
+  pub fn SpanRecord.kind(s: SpanRecord) -> str  // `internal`, `server`, `client`, `producer`, `consumer` or `unspecified`.
+  pub fn SpanRecord.name(s: SpanRecord) -> str  // The name.
+  pub fn SpanRecord.parent_span_id(s: SpanRecord) -> Option<str>  // The span around it, as 16 hexadecimal digits, or `None` for the first span of a trace.
+  pub fn SpanRecord.span_id(s: SpanRecord) -> str  // The span, as 16 hexadecimal digits.
+  pub fn SpanRecord.status(s: SpanRecord) -> str  // `unset`, `ok` or `error`.
+  pub fn SpanRecord.status_message(s: SpanRecord) -> str  // What went wrong, for a span of the `otel` package that says so.
+  pub fn SpanRecord.trace_id(s: SpanRecord) -> str  // The trace, as 32 hexadecimal digits.
+  pub fn SpanRecord.with<T: std.Json>(move s: SpanRecord, key: str, value: T) -> SpanRecord  // Sets an attribute, from any `std.Json` value.
+  pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord  // Replaces the name.
+  pub fn SpanRecord.with_status_message(move s: SpanRecord, message: str) -> SpanRecord  // Replaces what went wrong, for a span with the status `error`.
+  pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord  // Removes an attribute, also from the events and links of the span, such as `exception.stacktrace`.
+  pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord  // Removes the events of the span.
+  pub layer Traces(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes: those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
@@ -204,6 +234,10 @@ pub shareable service BeforeSend default BeforeSend.None {
     /// attributes. Return the record, changed or not, or `None` to drop it. Every layer has to say
     /// what it does with logs, so that one which redacts events does not send their text as it is.
     fn before_send_log(move log: LogRecord) -> Option<LogRecord>;
+    /// Sees each span before it is queued, once it has ended: the place to remove secrets from its
+    /// name and attributes. Return the span, changed or not, or `None` to drop it. Every layer has
+    /// to say what it does with spans, as with logs.
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord>;
 }
 
 /// The running program's own binary, as its debug symbols identify it.
@@ -232,8 +266,8 @@ pub enum Captured {
     Refused { reason: LossReason },
 }
 
-/// Queues events and logs, and sends them in batches. Share it by reference between tasks. The compiler
-/// refuses a program that forgets `shutdown`.
+/// Queues events, logs and spans, and sends them in batches. Share it by reference between tasks.
+/// The compiler refuses a program that forgets `shutdown`.
 pub struct Client {
 }
 
@@ -268,7 +302,7 @@ pub struct Config {
     pub request_flags_max_retries: u64 = 1,
     /// For each attempt, which `Client.evaluate_flags` waits for.
     pub request_flags_timeout_ms: u64 = 3_000,
-    /// Of requests with events or log records, not of flags requests.
+    /// Of requests with events, log records or spans, not of flags requests.
     pub compression: Compression = .Gzip,
     /// Events come from your server, so its location is not looked up unless this is `false`.
     pub disable_geoip: bool = true,
@@ -278,6 +312,9 @@ pub struct Config {
     pub disabled: bool = false,
     /// Log records: what they say about the program, and how they are sent.
     pub logs: LogsConfig = LogsConfig {},
+    /// Distributed tracing, which is off without it. `.Some(posthog.TracesConfig {})` turns it on
+    /// for the `Traces` layer and `Client.capture_span`.
+    pub traces: Option<TracesConfig> = .None,
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
@@ -379,6 +416,8 @@ pub struct FlushReport {
     pub stopped: Option<LossReason>,
     /// The same counts for log records, which are not part of those above.
     pub logs: LogsReport = LogsReport {},
+    /// The same counts for spans, which are not part of those above.
+    pub spans: SpansReport = SpansReport {},
 }
 
 /// Attributes for every log record of a client, as `LogsConfig.resource_attributes`.
@@ -528,6 +567,8 @@ pub enum LossReason {
     QueueFull,
     /// More log records than `LogsConfig.rate_limit` allows.
     RateLimited,
+    /// `TracesConfig.max_live_spans` spans were open at the same time.
+    TooManyOpenSpans,
     /// PostHog answered with this status.
     Http { status: u16 },
     ConnectionFailed,
@@ -589,6 +630,12 @@ pub shareable service Reporter default Reporter.Stderr {
     fn lost_logs(loss: LogLoss) {
         if !(loss.reason is .QueueFull) && !(loss.reason is .RateLimited) { Reporter.warn(loss.summary()) }
     }
+    /// Spans that will not be delivered, also each one that a full queue refuses or for which too
+    /// many were open. A layer without this operation gets `warn` with the summary. `warn` also
+    /// says those two once, so they get no summary.
+    fn lost_spans(loss: SpanLoss) {
+        if !(loss.reason is .QueueFull) && !(loss.reason is .TooManyOpenSpans) { Reporter.warn(loss.summary()) }
+    }
     /// Everything else that went wrong: a failed flags request, a token that disables the
     /// client, and once for as long as it lasts, a full queue.
     fn warn(message: str);
@@ -602,6 +649,43 @@ pub enum Runtime {
     Server,
     /// On the device of the person it tracks, such as a desktop app or a browser.
     Client,
+}
+
+/// What `Client.capture_span` did with a span.
+@derive(Copy, Eq, Show)
+pub enum SpanCaptured {
+    /// Queued. It is not delivered yet: `Client.flush` reports that.
+    Queued,
+    /// The client sends no spans: `Config.traces` is not set, `Config.disabled` is, or it has no
+    /// usable project token.
+    Disabled,
+    /// `BeforeSend.before_send_span` returned `None` for the span.
+    Dropped,
+    /// The queue holds `TracesConfig.max_queue_size` spans. `Reporter.lost_spans` got it too.
+    QueueFull,
+}
+
+/// Spans that were lost together, without their content.
+@derive(Eq, Show)
+pub struct SpanLoss {
+    pub count: u64,
+    pub reason: LossReason,
+}
+
+/// One span that has ended, as `BeforeSend.before_send_span` sees it. Its ids can be read and not
+/// changed, because other spans name them as their parent.
+pub struct SpanRecord { priv data: otel.SpanData }
+
+/// What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of
+/// `Client.capture_span`.
+@derive(Copy, Eq, Show)
+pub struct SpansReport {
+    /// Spans that PostHog accepted while it ran.
+    pub sent: u64 = 0,
+    /// Spans lost for good while it ran. `Reporter.lost_spans` got the reason.
+    pub lost: u64 = 0,
+    /// Spans still queued. After `shutdown` there are none.
+    pub queued: u64 = 0,
 }
 
 /// Reads the call stack, for the stack traces of errors. `Live` has none: the `posthog.native`
@@ -619,9 +703,11 @@ pub shareable service TestControl {
     fn answer_with(status: u16);
     fn received() -> Vec<TestEvent>;
     fn received_logs() -> Vec<TestLog> { [] }
+    fn received_spans() -> Vec<TestSpan> { [] }
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
     fn reported_lost_logs() -> Vec<LogLoss> { [] }
+    fn reported_lost_spans() -> Vec<SpanLoss> { [] }
     fn reported_warnings() -> Vec<str>;
 }
 
@@ -656,6 +742,73 @@ pub struct TestLog {
     pub trace_flags: Option<u32>,
     /// When the record was captured.
     pub timestamp: std.time.Timestamp,
+}
+
+/// One span as PostHog received it.
+@derive(Eq, Show)
+pub struct TestSpan {
+    pub name: str,
+    /// `internal`, `server`, `client`, `producer` or `consumer`.
+    pub kind: str,
+    /// `unset`, `ok` or `error`.
+    pub status: str,
+    pub status_message: str,
+    pub trace_id: str,
+    pub span_id: str,
+    /// Empty for the first span of a trace.
+    pub parent_span_id: str,
+    pub start: std.time.Timestamp,
+    pub end: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+    /// Only a span of the `otel` package has any.
+    pub events: Vec<TestSpanEvent>,
+    /// A JSON object of what describes the program, such as `service.name`.
+    pub resource: std.json.Value,
+}
+
+/// Something that happened during a `TestSpan`.
+@derive(Eq, Show)
+pub struct TestSpanEvent {
+    pub name: str,
+    pub timestamp: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+}
+
+/// How a `Client` sends spans, as `Config.traces`. `Config.compression` and the `request_capture_*`
+/// settings apply to them too. A number that is 0 becomes the default.
+///
+///     posthog.Client.new(
+///         logs: posthog.LogsConfig { service_name: "checkout" },
+///         traces: .Some(posthog.TracesConfig {}),
+///     )
+pub struct TracesConfig {
+    /// The program's name, by which PostHog groups spans. Left out, it is that of
+    /// `Config.logs`, which may come from `OTEL_SERVICE_NAME`.
+    pub service_name: str = "",
+    /// The program's version. Left out, it is that of `Config.logs`.
+    pub service_version: str = "",
+    /// Where it runs, such as `production`. Left out, it is that of `Config.logs`.
+    pub environment: str = "",
+    /// What else describes the program. Those of `Config.logs` are added to it.
+    pub resource_attributes: LogAttributes = LogAttributes.new(),
+    /// How often `Client.with_background_flush` sends spans.
+    pub flush_interval_ms: u64 = 5_000,
+    /// Spans held in memory, including those being sent. New spans are dropped beyond it.
+    pub max_queue_size: u64 = 2_048,
+    /// The most spans in one request, and the queued spans that trigger a flush.
+    pub max_export_batch_size: u64 = 512,
+    /// Spans of the `Traces` layer that are open at the same time. More are not sent.
+    pub max_live_spans: u64 = 10_000,
+    /// The age from which an open span makes room for a new one, once `max_live_spans` are open.
+    pub max_span_age_ms: u64 = 3_600_000,
+    /// The first ones are kept.
+    pub max_attributes_per_span: u64 = 128,
+    /// The first ones are kept.
+    pub max_events_per_span: u64 = 128,
+    /// The most bytes of a text. The rest of it is cut off.
+    pub max_attribute_value_length: u64 = 8_192,
 }
 
 /// The functions `posthog.js` gives the WebAssembly module.

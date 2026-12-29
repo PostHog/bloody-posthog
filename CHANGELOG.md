@@ -4,8 +4,19 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
-- Changed: the SDK is built and tested with Blood 0.0.26. Its source did not need a change.
+- Added: distributed tracing. With `traces: .Some(posthog.TracesConfig {})` in the config, the `posthog.Traces` layer sends the spans of `std.Log` to PostHog, with their parents, status and fields, and `client.capture_span` sends spans of Blood's `otel` package. Log records of `posthog.Logs` have the ids of the span around them, and `posthog.LogsFor` links spans to a person and a session.
+- Added: `FlushReport.spans`, `client.span_counts()`, `Test.spans`, `Test.lost_spans` and the `lost_spans` operation of `Reporter`, which a layer can leave out.
+- Changed: the SDK depends on Blood's `otel` package, and needs one more grant. See "To upgrade" below.
+- Changed: every `BeforeSend` layer has to have `before_send_span`, so that one which redacts events and logs does not send the names and attributes of spans as they are.
+- Changed: `LossReason` has a new case, `.TooManyOpenSpans`. A `match` without `_` needs an arm for it.
+- Changed: `is_complete` of a flush report is `false` when a span was lost.
+- Changed: the SDK is built and tested with Blood 0.0.26, and no longer works with 0.0.25, whose `otel` package is different.
 - Fixed: `migrations/to-0.7.0.blood` runs with Blood 0.0.26, which refused its patterns. It still runs with 0.0.25.
+
+To upgrade:
+
+- Add `Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }` to `grants`, unless the program depends on `otel` itself, and run `blood pkg lock`. `posthog/skill/scripts/check-install.sh` prints the line when it is missing.
+- Add `fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }` to each `BeforeSend` layer, or remove from the span what the layer removes from events. `blood rewrite migrations/to-0.13.0.blood` lists them.
 
 ## 0.12.0 - 2026-12-29
 

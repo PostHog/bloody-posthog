@@ -1,0 +1,484 @@
+/// Spans, checked as the requests that a mocked HTTP server received, or as `Test` read them.
+namespace posthog
+
+priv fn traces_config() -> Config {
+    Config { request_capture_max_retries: 0, logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig {}), ..config() }
+}
+
+priv fn trace_requests() -> Vec<http.ClientRequest> needs { http.ClientStubCtrl } {
+    [r.clone() for r in http.ClientStubCtrl.requests() if r.url.contains("/i/v1/traces")]
+}
+
+/// The spans of each request, in the order they were sent.
+priv fn spans_of(r: http.ClientRequest) -> Vec<otel.SpanData> fails { otel.Error } {
+    let .Bytes { data } = r.body else { return [] }
+    let request = otel.decode_export_trace_request(data)?
+    if request.resource_spans.len() != 1 || request.resource_spans[0].scope_spans.len() != 1 { return [] }
+    request.resource_spans[0].scope_spans[0].spans.clone()
+}
+
+priv fn span_names(r: http.ClientRequest) -> str fails { otel.Error } { std.text.join([s.name.clone() for s in spans_of(r)?], ",") }
+
+/// Always the same ids. It is sampled, so `finish` returns it.
+priv fn otel_span(name: str) -> otel.SpanData {
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+    let span = tracer.start_root(name, 1_000)
+    let context = span.context.clone()
+    span.finish(2_000).unwrap_or(otel.SpanData { context })
+}
+
+priv fn capture_spans(c: Client, from: u64, to: u64) needs { Services } { for i in from..to { c.capture_span(otel_span("$i")) } }
+
+@derive(Copy, Show)
+priv enum Declined { Card }
+
+priv fn pay() needs { std.Log, Services } fails { Declined } {
+    std.Log.with_span("pay") {
+        std.sys.Clock.sleep(std.time.millis(20))
+        fail Declined.Card
+    }?
+}
+
+priv fn checkout_spans(client: Client) needs { std.Log, Services } {
+    provide { Traces(client), Logs(client) } {
+        provide { LogsFor(distinct_id: "user-1", session_id: "s-1") } {
+            std.Log.with_span("POST /orders", [.Str("otel.kind", "Server"), .Uint("items", 3)]) {
+                std.sys.Clock.sleep(std.time.millis(5))
+                std.Log.info("inside")
+                let paid = try { pay()?; true } catch { Declined.Card => false }
+                if !paid { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+        }
+        let last = std.Log.span("last")
+        last.end_with(.Ok, [.Float("ratio", 0.5), .Float("none", std.f64.NAN), .Uint("big", std.u64.MAX), .Bool("yes", true)])
+    }
+}
+
+test "the spans of std.Log arrive with their parents, times, status and person" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop", environment: "test" }, traces: .Some(TracesConfig { service_version: "2" }))
+        checkout_spans(c)
+        assert Test.spans().is_empty()
+        let report = c.shutdown()
+        assert report.is_complete() && report.spans == SpansReport { sent: 3, lost: 0, queued: 0 }
+        let spans = Test.spans()
+        assert [s.name.clone() for s in spans] == ["pay", "POST /orders", "last"]
+        let (pay, order, last) = (spans[0].clone(), spans[1].clone(), spans[2].clone())
+        assert pay.trace_id == order.trace_id && pay.parent_span_id == order.span_id && order.parent_span_id == ""
+        assert last.trace_id != order.trace_id && last.parent_span_id == ""
+        assert order.kind == "server" && pay.kind == "internal" && order.attribute("otel.kind") == .None
+        assert pay.status == "error" && order.status == "unset" && last.status == "ok"
+        assert pay.end.ns - pay.start.ns == 20_000_000 && order.end.ns - order.start.ns == 26_000_000
+        assert pay.start.ns - order.start.ns == 5_000_000
+        assert order.attribute("items") == .Some(std.json.Value.from_u64(3))
+        for s in [pay.clone(), order.clone()] {
+            assert s.attribute("posthogDistinctId") == .Some(text_value("user-1")) && s.attribute("sessionId") == .Some(text_value("s-1"))
+        }
+        assert last.attribute("posthogDistinctId") == .None
+        assert last.attribute("none") == .Some(text_value("NaN")) && last.attribute("big") == .Some(text_value("18446744073709551615"))
+        assert last.attribute("yes") == .Some(bool_value(true))
+        assert last.resource.get("service.name")? == text_value("shop") && last.resource.get("service.version")? == text_value("2")
+        assert last.resource.get("deployment.environment")? == text_value("test") && last.resource.get("telemetry.sdk.name")? == text_value(LIB_NAME)
+        let logs = Test.logs()
+        assert logs.len() == 1 && logs[0].trace_id == order.trace_id && logs[0].span_id == order.span_id
+    }
+}
+
+test "a request is OTLP protobuf for the traces endpoint, with the token in a header" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { host: "https://eu.i.posthog.com/", ..traces_config() })
+        assert c.capture_span(otel_span("a")) == .Queued
+        assert c.span_counts() == SpansReport { sent: 0, lost: 0, queued: 1 }
+        assert c.flush().spans.sent == 1
+        let _ = c.shutdown()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && requests[0].url == "https://eu.i.posthog.com/i/v1/traces"
+        assert header(0, "Authorization") == "Bearer phc_test" && header(0, "Content-Type") == "application/x-protobuf"
+        assert header(0, "Content-Encoding") == ""
+        let spans = spans_of(requests[0])?
+        assert spans.len() == 1 && spans[0].scope.name == LIB_NAME && spans[0].scope.version == LIB_VERSION
+        assert spans[0].start_time_unix_nano == 1_000 && spans[0].end_time_unix_nano == 2_000 && spans[0].kind == .Internal
+    }
+}
+
+priv fn one_span(client: Client) -> bool needs { std.Log, Services } {
+    provide { Traces(client) } {
+        let span = std.Log.span("a")
+        let active = span.is_active()
+        span.end()
+        active
+    }
+}
+
+test "nothing is recorded without traces in the config, or by a disabled client" {
+    provide { Test, std.Log.Null } {
+        for settings in [Config { project_token: "phc_test" }, Config { project_token: "phc_test", disabled: true, traces: .Some(TracesConfig {}) }] {
+            let c = Client.new(settings.clone())
+            assert !one_span(c)
+            assert c.capture_span(otel_span("a")) == .Disabled
+            assert c.shutdown().spans == SpansReport {}
+        }
+        assert Test.spans().is_empty()
+    }
+}
+
+priv fn continue_trace(client: Client, caller: std.log.SpanContext) -> str needs { std.Log, Services } {
+    provide { Traces(client) } {
+        let span = std.Log.span_at(.Info, "", .Some(caller), "handle")
+        let header = if span.context() is .Some(ctx) { ctx.to_traceparent() } else { "" }
+        std.Log.span("inner").end()
+        span.end()
+        header
+    }
+}
+
+test "a span continues the trace of a request, also one that was not sampled" {
+    provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+        let caller = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00") ?? fail NotFound {}
+        let c = Client.new(traces_config())
+        let header = continue_trace(c, caller)
+        let _ = c.shutdown()
+        assert header.starts_with("00-0af7651916cd43dd8448eb211c80319c-") && header.ends_with("-00") && !header.contains("b7ad6b7169203331")
+        let spans = spans_of(trace_requests()[0])?
+        let (inner, handle) = (spans[0].clone(), spans[1].clone())
+        assert handle.name == "handle" && handle.parent_span_id == .Some(caller.span_id) && handle.parent_is_remote
+        assert handle.otlp_flags() == 0x300
+        assert inner.parent_span_id == .Some(handle.context.span.span_id) && !inner.parent_is_remote && inner.otlp_flags() == 0x100
+        assert inner.context.span.trace_id == caller.trace_id
+    }
+}
+
+/// A clock whose wall time goes back an hour with every reading.
+priv layer Backwards: std.sys.Clock needs { std.sys.Clock } {
+    let time: std.sync.Atomic<i64> = std.sync.Atomic.new(1_700_000_000_000_000_000i64)
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: time.fetch_sub(3_600_000_000_000, .Relaxed) } }
+    ..
+}
+
+priv fn nested(client: Client) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        std.Log.with_span("outer") {
+            std.sys.Clock.sleep(std.time.millis(1))
+            std.Log.with_span("inner") { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+    }
+}
+
+test "a wall clock that goes back leaves a span inside its parent" {
+    provide { Test, std.Log.Null } {
+        provide { Backwards } {
+            let c = Client.new(Config { project_token: "phc_test", ..traces_config() })
+            nested(c)
+            let _ = c.shutdown()
+        }
+        let spans = Test.spans()
+        let (inner, outer) = (spans[0].clone(), spans[1].clone())
+        assert inner.start.ns >= outer.start.ns && inner.end.ns <= outer.end.ns && inner.end.ns - inner.start.ns >= 1_000_000
+    }
+}
+
+priv fn trace_and_log(client: Client) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        std.Log.with_span("checkout") { std.Log.info("a"); std.Log.with_span("pay") {} }
+    }
+}
+
+test "the ids of a log below that keeps spans are used, and it ends them" {
+    provide { Fakes, SpanLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(traces_config())
+        trace_and_log(c)
+        let _ = c.shutdown()
+        let spans = spans_of(trace_requests()[0])?
+        assert spans.len() == 2 && spans[1].name == "checkout"
+        assert spans[1].context.span.span_id.to_hex() == "0000000000000008" && spans[0].context.span.span_id.to_hex() == "0000000000000003"
+        let ends = Logged.lines().filter { l => l.starts_with("end ") }
+        assert ends == ["end 0000000000000003", "end 0000000000000008"]
+    }
+}
+
+priv fn debug_span_between(client: Client) needs { std.Log, Services } {
+    provide { Traces(client), Logs(client) } {
+        std.Log.with_span("outer") {
+            let middle = std.Log.span_at(.Debug, "", .None, "middle")
+            std.Log.with_span("inner") {}
+            middle.end()
+        }
+    }
+}
+
+test "no span names a parent that PostHog does not get" {
+    provide { Test, std.Log.Null } {
+        for (level, names) in [(LogLevel.Info, ["inner", "outer"].to_vec()), (.Debug, ["inner", "middle", "outer"].to_vec())] {
+            let before = Test.spans().len()
+            let c = Client.new(project_token: "phc_test", logs: LogsConfig { layer_min_level: level }, traces: .Some(TracesConfig {}))
+            debug_span_between(c)
+            let _ = c.shutdown()
+            let spans = Test.spans().slice(before, Test.spans().len())
+            assert [s.name.clone() for s in spans] == names
+            let ids = [s.span_id.clone() for s in spans]
+            for s in spans { assert s.parent_span_id.is_empty() || ids.contains(s.parent_span_id) }
+        }
+    }
+}
+
+priv layer ScrubSpans: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> {
+        if span.name() == "health" { return .None }
+        assert span.kind() == "client" && span.status() == "error" && span.status_message() == "no user@example.com"
+        assert span.attribute("retries") == .Some(std.json.Value.from_u64(2)) && span.duration_ns() == 1_000
+        let list: Vec<u64> = [1, 2]
+        .Some(span.with_name("GET /users/:id").without("email").with("list", list).with("gone", std.json.Value.Null).with_status_message("no user"))
+    }
+}
+
+test "BeforeSend can drop and change a span, and cannot change its ids" {
+    provide { Test } {
+        provide { ScrubSpans } {
+            let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+            assert c.capture_span(otel_span("health")) == .Dropped
+            let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+            let span = tracer.start_span("GET /users/7", .Client, .None, 1_000)
+            span.set_int("retries", 2)
+            span.set_str("email", "user@example.com")
+            span.set_str("gone", "x")
+            span.set_status(.Error("no user@example.com"))
+            span.add_event("exception", 1_500, [otel.Attribute.str("email", "user@example.com"), otel.Attribute.str("exception.type", "NotFound")])
+            let ids = span.context.span
+            if span.finish(2_000) is .Some(done) { assert c.capture_span(done).is_queued() }
+            assert c.shutdown().spans.sent == 1
+            let s = Test.spans()[0]
+            assert s.name == "GET /users/:id" && s.kind == "client" && s.status_message == "no user"
+            assert s.attribute("email") == .None && s.attribute("gone") == .None && s.attribute("list") == .Some(text_value("[1,2]"))
+            assert s.events.len() == 1 && std.json.encode(s.events[0].attributes) == r#"{"exception.type":"NotFound"}"#
+            assert s.events[0].timestamp.ns == 1_500
+            assert s.trace_id == ids.trace_id.to_hex() && s.span_id == ids.span_id.to_hex()
+        }
+    }
+}
+
+test "a span fits the limits, and keeps its person" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let limits = TracesConfig { max_attributes_per_span: 2, max_events_per_span: 1, max_attribute_value_length: 4 }
+        let c = Client.new(Config { traces: .Some(limits), ..traces_config() })
+        let span = otel_span(" ")
+        for key in ["a", "b", "c", DISTINCT_ID] { span.attributes.push(otel.Attribute.str(key, "12345é")) }
+        span.attributes.push(otel.Attribute.str("", "nameless"))
+        for name in ["one", "two", "three"] { span.events.push(otel.Event { name: name.clone(), time_unix_nano: std.u64.MAX }) }
+        for i in 0..130u64 { span.events[0].attributes.push(otel.Attribute.str("$i", "x")) }
+        span.start_time_unix_nano = std.u64.MAX
+        c.capture_span(span)
+        let backwards = otel_span("backwards")
+        backwards.end_time_unix_nano = 5
+        c.capture_span(backwards)
+        let _ = c.shutdown()
+        let spans = spans_of(trace_requests()[0])?
+        let s = spans[0]
+        assert s.name == "unknown" && [a.key.clone() for a in s.attributes] == ["a", "b", DISTINCT_ID] && s.dropped_attributes_count == 1
+        assert s.attributes[0].value == .Str("1234")
+        assert s.events.len() == 1 && s.dropped_events_count == 2 && s.events[0].attributes.len() == 128 && s.events[0].dropped_attributes_count == 2
+        // The test clock stands at 0.
+        assert s.start_time_unix_nano == 0 && s.end_time_unix_nano == 2_000 && s.events[0].time_unix_nano == 0
+        assert spans[1].start_time_unix_nano == 1_000 && spans[1].end_time_unix_nano == 1_000
+    }
+}
+
+test "a full queue refuses new spans and says so once" {
+    provide { Test } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_queue_size: 2 }))
+        capture_spans(c, 0, 2)
+        assert c.capture_span(otel_span("2")) == .QueueFull && c.capture_span(otel_span("3")) == .QueueFull
+        assert Test.lost_spans() == [SpanLoss { count: 2, reason: .QueueFull }] && Test.warnings().len() == 1
+        let report = c.flush()
+        assert report.spans == SpansReport { sent: 2, lost: 0, queued: 0 }
+        assert c.span_counts() == SpansReport { sent: 2, lost: 2, queued: 0 }
+        let _ = c.shutdown()
+        assert Test.spans().len() == 2 && Test.spans()[0].name == "0"
+    }
+}
+
+test "the span that fills a batch sends it" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { traces: .Some(TracesConfig { max_export_batch_size: 3 }), ..traces_config() })
+        capture_spans(c, 0, 2)
+        assert trace_requests().is_empty()
+        capture_spans(c, 2, 3)
+        let requests = trace_requests()
+        let _ = c.shutdown()
+        assert requests.len() == 1 && span_names(requests[0])? == "0,1,2"
+    }
+}
+
+priv fn open_spans(client: Client) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        let one = std.Log.span("one")
+        let two = std.Log.span("two")
+        assert one.is_active() && !two.is_active()
+        std.sys.Clock.sleep(std.time.millis(50))
+        let three = std.Log.span("three")
+        assert three.is_active()
+        three.end()
+        two.end()
+        one.end()
+    }
+}
+
+test "at the bound of open spans an old one makes room, and else the new one is refused" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig { max_live_spans: 1, max_span_age_ms: 50 }))
+        open_spans(c)
+        assert c.shutdown().spans == SpansReport { sent: 1, lost: 0, queued: 0 }
+        assert Test.spans()[0].name == "three"
+        assert Test.lost_spans() == [SpanLoss { count: 2, reason: .TooManyOpenSpans }]
+        assert Test.warnings().filter({ w => w.contains("max_live_spans") }).len() == 1
+    }
+}
+
+test "a 413 halves the batch, and a single span that is too large is lost" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(413, ""), ok("{}"), reply(413, ""), reply(413, "")]) } {
+        let c = Client.new(traces_config())
+        capture_spans(c, 0, 4)
+        assert c.flush().spans == SpansReport { sent: 3, lost: 1, queued: 0 }
+        let _ = c.shutdown()
+        assert [span_names(r)? for r in trace_requests()] == ["0,1,2,3", "0,1", "2,3", "2", "3"]
+        assert Recorded.warnings() == ["1 span(s) lost (http_413) for /i/v1/traces: the span is too large"]
+    }
+}
+
+test "a refused batch is lost, and the next one is sent" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(400, ""), ok("{}")]) } {
+        let c = Client.new(Config { traces: .Some(TracesConfig { max_export_batch_size: 100 }), ..traces_config() })
+        c.capture_span(otel_span("a"))
+        assert c.flush().spans == SpansReport { sent: 0, lost: 1, queued: 0 }
+        c.capture_span(otel_span("b"))
+        assert c.flush().is_complete()
+        let _ = c.shutdown()
+        assert Recorded.warnings() == ["1 span(s) lost (http_400) for /i/v1/traces"]
+    }
+}
+
+test "a batch is retried with the same spans, and costs only itself when it never works" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), reply(500, ""), reply(503, ""), ok("{}")]) } {
+        let c = Client.new(Config { request_capture_max_retries: 1, traces: .Some(TracesConfig { max_queue_size: 4 }), ..traces_config() })
+        capture_spans(c, 0, 2)
+        let report = c.flush()
+        assert report.spans == SpansReport { sent: 0, lost: 2, queued: 0 } && report.stopped == .Some(.ShutdownOutage)
+        capture_spans(c, 2, 4)
+        // An automatic flush waits for the outage to pass, and one that is asked for costs nothing.
+        flush_automatically(c, .Traces)
+        assert trace_requests().len() == 2
+        assert c.flush().spans == SpansReport { sent: 2, lost: 0, queued: 0 }
+        let _ = c.shutdown()
+        assert [span_names(r)? for r in trace_requests()] == ["0,1", "0,1", "2,3", "2,3"]
+    }
+}
+
+test "a flush during an outage does not cost another batch" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), reply(503, ""), ok("{}")]) } {
+        let c = Client.new(traces_config())
+        capture_spans(c, 0, 1)
+        assert c.flush().spans.lost == 1
+        capture_spans(c, 1, 2)
+        assert c.flush().spans == SpansReport { sent: 0, lost: 0, queued: 1 }
+        std.sys.Clock.sleep(std.time.millis(30_000))
+        flush_automatically(c, .Traces)
+        assert c.span_counts() == SpansReport { sent: 1, lost: 1, queued: 0 }
+        let _ = c.shutdown()
+    }
+}
+
+test "shutdown reports the spans it could not send" {
+    for (retries, stopped, reason) in [(1u64, LossReason.ShutdownOutage, LossReason.Http { status: 503 }), (10, .ShutdownTimeout, .ShutdownTimeout)] {
+        provide { Test } {
+            Test.respond_with(503)
+            let c = Client.new(project_token: "phc_test", shutdown_timeout_ms: 1_000, request_capture_max_retries: retries, traces: .Some(TracesConfig {}))
+            capture_spans(c, 0, 2)
+            let report = c.shutdown()
+            assert report.spans == SpansReport { sent: 0, lost: 2, queued: 0 } && report.stopped == .Some(stopped.clone()) && !report.is_complete()
+            assert Test.lost_spans() == [SpanLoss { count: 2, reason: reason.clone() }]
+        }
+    }
+}
+
+test "an endpoint that fails for events and logs leaves time for spans" {
+    provide { Fakes, http.Client.Stub(.empty()), OnlyTraces } {
+        let c = Client.new(Config { shutdown_timeout_ms: 1_000, request_capture_max_retries: 10, ..traces_config() })
+        let _ = c.capture(named("a"))
+        c.capture_log(LogRecord.new("a"))
+        c.capture_span(otel_span("a"))
+        assert c.shutdown().spans.sent == 1
+    }
+}
+
+/// Fails every request but those with spans.
+priv layer OnlyTraces: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(.Some(if req.url.ends_with(TRACES_PATH) { ok("{}") } else { reply(503, "") }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// An HTTP client that opens a span for each request.
+priv layer SpanEachRequest: http.Client needs { http.Client, std.Log } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.Log.with_span("request") { http.Client.open(req)? }?
+    }
+    ..
+}
+
+priv fn flush_with_traced_http(client: Client) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        provide { SpanEachRequest } {
+            std.Log.with_span("work") {}
+            let _ = client.flush()
+        }
+    }
+}
+
+test "sending does not record spans of its own" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+        flush_with_traced_http(c)
+        assert c.shutdown().spans == SpansReport {}
+        assert Test.spans().len() == 1 && Test.spans()[0].name == "work"
+    }
+}
+
+priv fn spans_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
+    provide { Traces(client) } {
+        std.Log.with_span("parent") {
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..4u64 { tasks.push_linear(fork { for _ in 0..50u64 { std.Log.with_span("task") { std.Log.with_span("step") {} } } }) }
+                tasks.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+            }
+        }
+    }
+}
+
+test "tasks keep their spans apart, and the background flush sends all of them" {
+    provide { Test, std.Log.Null } {
+        run(Client.new(project_token: "phc_test", traces: .Some(TracesConfig { max_export_batch_size: 16 }))) { c => spans_in_tasks(c) }
+        let spans = Test.spans()
+        assert spans.len() == 401 && Test.lost_spans().is_empty()
+        let tasks: Map<str, str> = Map.new()
+        for s in spans { if s.name == "task" { let _ = tasks.insert(s.span_id.clone(), s.trace_id.clone()) } }
+        assert tasks.len() == 200
+        for s in spans {
+            if s.name == "step" { assert tasks.lookup(s.parent_span_id) == .Some(s.trace_id.clone()) } else { assert s.parent_span_id.is_empty() }
+        }
+    }
+}
+
+test "a number of 0 in the config is its default, and what is left out comes from logs" {
+    let logs = LogsConfig { service_name: "shop", environment: "test", resource_attributes: LogAttributes.new().with("region", "eu").with("team", "a") }
+    let own = TracesConfig { environment: "prod", max_queue_size: 0, max_attribute_value_length: 0, resource_attributes: LogAttributes.new().with("team", "b") }
+    let t = complete_traces(own, logs)
+    assert t.service_name == "shop" && t.environment == "prod" && t.max_queue_size == 2_048 && t.max_attribute_value_length == 8_192
+    let resource = trace_resource(t, .Some("1.2"))
+    let found = std.text.join([a.key.clone() for a in resource.attributes], ",")
+    assert found.contains("service.name") && found.contains("os.version") && found.contains("region")
+    assert resource.attributes.contains(otel.Attribute.str("team", "b"))
+}

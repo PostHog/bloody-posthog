@@ -65,15 +65,21 @@ cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1
 "$skill/scripts/check-install.sh" .
 # The script names what a manifest is missing.
-sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' package.blood > "$work/broken.blood"
+sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' -e '/"otel"/d' package.blood > "$work/broken.blood"
 mkdir "$work/broken" && mv "$work/broken.blood" "$work/broken/package.blood"
 # In a workspace, the grants may start at another member's own `http` dependency.
 "$skill/scripts/check-install.sh" "$root/example/web"
 if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
-  echo "check-install.sh accepted a manifest without .Stdio and the tls.io grant" >&2; exit 1
+  echo "check-install.sh accepted a manifest without .Stdio and the tls.io and otel grants" >&2; exit 1
 fi
 grep -qF 'caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]' "$work/missing"
 grep -qF 'Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }' "$work/missing"
+grep -qF 'Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }' "$work/missing"
+# A program that depends on `otel` itself needs no grant for it.
+mkdir "$work/own-otel"
+sed -e '/"otel"/d' -e 's/^    deps: \[/&\n        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }/' package.blood |
+  awk '{ gsub(/\\n/, "\n"); print }' > "$work/own-otel/package.blood"
+"$skill/scripts/check-install.sh" "$work/own-otel"
 # Grants that start at `http` are no use to a package that does not depend on it.
 mkdir "$work/unreachable"
 sed -e '/via: \["posthog", "http"\]/d' -e 's/via: \["posthog", "http", /via: ["http", /' package.blood > "$work/unreachable/package.blood"
