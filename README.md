@@ -414,7 +414,7 @@ pub fn main() -> u8 {
 
 #### Out of memory
 
-Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events` of the control group, rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in the ten seconds before a `kill -9`, the report is wrong. There is no report:
+Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events` of the control group, rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in about the ten seconds before a `kill -9`, the report is wrong. There is no report:
 
 - When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. The kubelet setting `singleProcessOOMKill: true` turns it off. With systemd it is `OOMPolicy=kill`, which is not the default.
 - With control groups v1, and on macOS, where nothing says why the program was killed.

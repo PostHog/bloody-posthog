@@ -175,6 +175,8 @@ priv fn watch(move child: std.sys.IoChild, signals: Option<std.sys.SignalWatcher
             std.sys.IoError { .. } => .Some(.Unknown),
         }
     }
+    // Before the reads below, which may take long enough for the kill of another process.
+    let oom_killed = exit == .Some(.Signal { number: 9 }) && oom_kills_rose(kills)
     // Bounded, because a process that the copy started may write forever.
     relay.idle = 0
     for _ in 0..MAX_LAST_READS {
@@ -183,9 +185,7 @@ priv fn watch(move child: std.sys.IoChild, signals: Option<std.sys.SignalWatcher
     }
     finish_relay(mut relay)
     let ended = child.wait() ?? exit.unwrap_or(.Unknown)
-    let exit = exit.unwrap_or(ended)
-    let oom_killed = exit == .Signal { number: 9 } && oom_kills_rose(kills)
-    Ended { exit, stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting, oom_killed }
+    Ended { exit: exit.unwrap_or(ended), stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting, oom_killed }
 }
 
 /// Reports the end of the program, unless it ended as programs do.
