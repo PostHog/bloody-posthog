@@ -22,7 +22,7 @@ Dep {
 }
 ```
 
-The `grants` stay the same. Run `blood pkg lock`, and provide `posthog.native.Live` **instead of** `posthog.Live` in `main`. Nothing else changes. [examples/native](../examples/native) is a whole program with it.
+The `grants` stay the same. Run `blood pkg lock`, and provide `posthog.native.Live` **instead of** `posthog.Live` in `main`. Nothing else changes. [example-native.md](example-native.md) is a whole program with it.
 
 ## Caught errors
 
@@ -76,7 +76,7 @@ pub fn main() -> u8 {
 `supervise` starts a second copy of the program that runs the block. The first copy waits and reports how it ended.
 
 - **Call it first in `main`.** Everything before it runs in both copies: opening a port, taking a lock or running a migration there happens twice.
-- **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same token and `host`: here both read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. With a token in code, pass it to both: `posthog.supervise(token, host: host)`.
+- **Create your client inside the block.** `supervise` only makes one for the crash report, so give it the same token and `host`: here both read `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. With a token in code, pass it to both: `posthog.supervise(project_token: token, host: host)`.
 - `main` returns `u8`, and the block's last value is the status. A trap gives 101, a crash 128 plus the signal.
 - Events still queued in the program at the crash are lost. With `run` those are the last few seconds.
 - The report has no person and no log steps. Put what is true for the whole program in `defaults`.

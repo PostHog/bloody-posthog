@@ -6,7 +6,7 @@ namespace posthog
 ///     test "a checkout is captured" {
 ///         provide { posthog.Test } {
 ///             posthog.Test.set_flag("new-checkout", true)
-///             let client = posthog.Client.new("phc_test")
+///             let client = posthog.Client.new(project_token: "phc_test")
 ///             assert checkout(client, "user-1")
 ///             assert client.shutdown().is_complete()
 ///             assert posthog.Test.event_names() == ["$$feature_flag_called", "Checked Out"]

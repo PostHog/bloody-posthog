@@ -174,7 +174,7 @@ fn init(session: view std.sync.Mutex<Session>, body: [u8]) -> http.Response need
         let defaults = posthog.Config {}
         s.captured = 0
         s.accepted = 0
-        close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(req.api_key, posthog.Config {
+        close_client(std.mem.replace(mut s.client, .Some(posthog.Client.new(posthog.Config { project_token: req.api_key,
             host: req.host.clone(),
             flush_at: req.flush_at ?? defaults.flush_at,
             flush_interval_ms: req.flush_interval_ms ?? defaults.flush_interval_ms,

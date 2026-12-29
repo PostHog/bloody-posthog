@@ -23,8 +23,10 @@ pub enum Runtime {
 
 /// The settings of a `Client`. Every field has a default, so name only what you change:
 ///
-///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
+///     posthog.Client.new(project_token: token, host: "https://eu.i.posthog.com", flush_at: 20)
 pub struct Config {
+    /// The project's `phc_...` token. Left out, it is `POSTHOG_PROJECT_TOKEN` from the environment.
+    pub project_token: str = "",
     /// Where PostHog is. EU projects use `https://eu.i.posthog.com`. Left out, it is
     /// `POSTHOG_HOST` from the environment, and `https://us.i.posthog.com` without that.
     pub host: str = "",
@@ -66,7 +68,7 @@ pub struct Config {
 /// How a `Client` sends log records, as `Config.logs`. `Config.compression` and the
 /// `request_capture_*` settings apply to them too.
 ///
-///     posthog.Client.new(token, logs: posthog.LogsConfig { service_name: "checkout", environment: "production" })
+///     posthog.Client.new(project_token: token, logs: posthog.LogsConfig { service_name: "checkout", environment: "production" })
 pub struct LogsConfig {
     /// The program's name, by which PostHog groups logs. Left out, it is `unknown_service`.
     pub service_name: str = "",

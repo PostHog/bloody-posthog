@@ -75,7 +75,7 @@ test "the running program has a stack and an image" {
 test "a caught error is captured with the native stack trace layer" {
     provide { posthog.Test } {
         provide { StackTrace, Dyld, Glibc } {
-            let client = posthog.Client.new("phc_test")
+            let client = posthog.Client.new(project_token: "phc_test")
             assert client.capture_exception("boom", "user-1").is_queued()
             assert client.shutdown().is_complete()
             let events = posthog.Test.events_named("$$exception")

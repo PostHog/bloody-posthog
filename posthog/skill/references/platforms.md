@@ -8,7 +8,7 @@ A desktop app or command-line tool on a person's own device is a client, not a s
 
 - Set `disable_geoip: false` for the person's location.
 - The project token is public, so it may be in the binary. Never put a personal API key (`phx_...`) there.
-- Set `runtime: .Some(.Client)`, for client flags: `posthog.Client.new(token, disable_geoip: false, runtime: .Some(.Client))`. `POSTHOG_RUNTIME=client` in the environment does the same for a client without the field.
+- Set `runtime: .Some(.Client)`, for client flags: `posthog.Client.new(project_token: token, disable_geoip: false, runtime: .Some(.Client))`. `POSTHOG_RUNTIME=client` in the environment does the same for a client without the field.
 
 ## Windows
 
@@ -32,7 +32,7 @@ Dep {
 
 `allow_ffi` is for its calls into JavaScript. Do not add `posthog.native`.
 
-Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [examples/web](../examples/web) has the whole module.
+Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [example-web.md](example-web.md) has the whole module.
 
 Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`:
 
@@ -58,7 +58,7 @@ With `posthog-async.js`:
 - Wrap **every** export that uses the SDK with `posthog.wrap`, and `await` it. An unwrapped export throws a `SuspendError` at the first request.
 - Use one `posthogAsync` for each instance of the module.
 - Calls on one instance run one at a time. On a server, create an instance for each request, or one slow request holds up the rest.
-- Text arguments are a pointer and a length. Allocate them with `blood_alloc` and release them with `blood_free` once the call has ended: see `withTexts` in [examples/web/load.js](../examples/web/load.js).
+- Text arguments are a pointer and a length. Allocate them with `blood_alloc` and release them with `blood_free` once the call has ended: see `withTexts` in [example-web.md](example-web.md#loadjs).
 
 ### What is different
 

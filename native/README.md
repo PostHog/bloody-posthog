@@ -8,12 +8,12 @@ A `main` provides `posthog.native.Live` instead of `posthog.Live`.
 
 ## For coding agents
 
-A skill teaches a coding agent to use this version of the SDK, with examples and a list of every public signature. Copy it to where the agent reads skills, such as `.claude/skills/posthog`:
+A skill teaches a coding agent to use this version of the SDK, with examples and a list of every public signature. It is the `skill` folder of the `posthog` package, which is installed next to this one. Copy it to where the agent reads skills, such as `.claude/skills/posthog`:
 
 ```sh
 sdk=$(mktemp -d) &&
   git clone --depth 1 --branch v0.8.0 https://github.com/PostHog/bloody-posthog.git "$sdk" &&
-  cp -R "$sdk/skills/posthog" .claude/skills/posthog
+  cp -R "$sdk/posthog/skill" .claude/skills/posthog
 ```
 
 Without it, `blood map --sig --docs 'posthog.native.*'` lists what the package has.

@@ -81,22 +81,24 @@ pub struct Client {
     priv logs_lane: Lane,
 }
 
-/// `project_token` is the project's `phc_...` token. Never fails: without a token, or with a
+/// Takes the settings of `Config` by name. Never fails: without a project token, or with a
 /// personal API key (`phx_...`), the client sends nothing, and says so through `Reporter.warn`.
 ///
-/// What the code leaves out comes from the environment: the token from `POSTHOG_PROJECT_TOKEN`,
-/// `Config.host` from `POSTHOG_HOST`, `Config.runtime` from `POSTHOG_RUNTIME`. `POSTHOG_DEBUG=1`
-/// turns `Config.debug` on, and `POSTHOG_RELEASE_ID` is sent as `$release_id`.
+/// What the code leaves out comes from the environment: `Config.project_token` from
+/// `POSTHOG_PROJECT_TOKEN`, `Config.host` from `POSTHOG_HOST`, `Config.runtime` from
+/// `POSTHOG_RUNTIME`. `POSTHOG_DEBUG=1` turns `Config.debug` on, and `POSTHOG_RELEASE_ID` is sent
+/// as `$release_id`.
 ///
 ///     posthog.Client.new()
-///     posthog.Client.new(token, host: "https://eu.i.posthog.com", flush_at: 20)
-pub fn Client.new(project_token: str = "", move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env } {
-    let token = or_env(project_token, "POSTHOG_PROJECT_TOKEN")
+///     posthog.Client.new(flush_at: 20)
+///     posthog.Client.new(project_token: token, host: "https://eu.i.posthog.com")
+pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env } {
+    let token = or_env(config.project_token, "POSTHOG_PROJECT_TOKEN")
     config.max_batch_size = std.num.max(config.max_batch_size, 1)
     config.logs.max_batch_size = std.num.max(config.logs.max_batch_size, 1)
     let enabled = !config.disabled
     if enabled && token.is_empty() {
-        Reporter.warn("no project token; the client is disabled: pass the project's `phc_...` token, or set POSTHOG_PROJECT_TOKEN")
+        Reporter.warn("no project token; the client is disabled: pass the project's `phc_...` token as `project_token`, or set POSTHOG_PROJECT_TOKEN")
         enabled = false
     } else if enabled && token.starts_with("phx_") {
         Reporter.warn("this is a personal API key, not a project token; the client is disabled: use the `phc_...` token from the project's settings")
@@ -211,8 +213,7 @@ pub enum Captured {
     Disabled,
     /// `BeforeSend` returned `None` for the event.
     Dropped,
-    /// The event cannot be sent as it is, which `Reporter.lost` got too, or the queue is full,
-    /// which `Reporter.warn` gets once for as long as it lasts.
+    /// The event cannot be sent as it is, or the queue is full. `Reporter.lost` got it too.
     Refused { reason: LossReason },
 }
 
@@ -296,7 +297,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Captured needs { S
         }
     }
     if warn { report_warning(c, "the event queue is full; dropping new events: ${LossReason.QueueFull.hint() ?? ""}") }
-    if !accepted { return .Refused { reason: .QueueFull } }
+    if !accepted { return refuse(c, name, .QueueFull) }
     // Quoted as JSON, so that a name with a line break stays one line.
     if c.debug { report_debug(c, "queued ${std.json.encode(name)} as $uuid") }
     .Queued { uuid }

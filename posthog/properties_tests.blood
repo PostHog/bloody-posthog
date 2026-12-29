@@ -51,7 +51,7 @@ test "any event reaches the wire as valid JSON with its text intact" {
         let key = "k${any_text(mut t)}"
         let value = any_value(mut t, 3)
         provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-            let c = Client.new("phc_test", config())
+            let c = Client.new(config())
             defer c.shutdown()
             let _ = c.capture(Event.new(id, name).with(key, value).with_person_property(key, value).with_group("team", id))
             let _ = c.flush()
@@ -173,7 +173,7 @@ test "whatever the server answers, each event ends delivered or reported lost, o
             again.push(move resent)
         }
         provide { Fakes, http.Client.Stub(.empty()), Script(move replies) } {
-            let c = Client.new("phc_test", Config { compression: .None, max_batch_size: size, request_capture_max_retries: retries })
+            let c = Client.new(Config { project_token: "phc_test", compression: .None, max_batch_size: size, request_capture_max_retries: retries })
             defer c.shutdown()
             for i in 0..count { let _ = c.capture(named("E$i").with_uuid(uuids[i])) }
             // An outage ends a flush early, and leaves the later batches for the next.
@@ -202,17 +202,19 @@ test "the queue never holds more than its limit, and loses nothing it accepted" 
         let flush_at = 1 + t.pick(8)
         let steps = [t.pick(4) for _ in 0..t.pick(30)]
         provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-            let c = Client.new("phc_test", Config { compression: .None, max_queue_size: limit, flush_at })
+            let c = Client.new(Config { project_token: "phc_test", compression: .None, max_queue_size: limit, flush_at })
             defer c.shutdown()
             let accepted: u64 = 0
+            let refused: u64 = 0
             for step in steps {
-                if step == 0 { c.flush() } else if c.capture(named("E")).is_queued() { accepted += 1 }
+                if step == 0 { c.flush() } else if c.capture(named("E")).is_queued() { accepted += 1 } else { refused += 1 }
                 if c.pending() > limit { return false }
             }
             let _ = c.flush()
             let arrived: u64 = 0
             for i in 0..http.ClientStubCtrl.request_count() { arrived += names(i).split(",").len() }
-            arrived == accepted && Recorded.losses().is_empty()
+            // Every loss is an event that the full queue refused.
+            arrived == accepted && Recorded.losses() == ["Local 0 E:queue_full" for _ in 0..refused]
         }
     }
 }
@@ -388,7 +390,7 @@ test "through any outage each event ends delivered or reported lost, and shutdow
             shutdown_timeout_ms: timeout_ms, ..config()
         }
         provide { Fakes, http.Client.Stub(.empty()), Weather(turns) } {
-            let c = Client.new("phc_test", settings)
+            let c = Client.new(settings)
             let accepted: Vec<str> = []
             let within = true
             for i in 0..steps.len() {
@@ -414,7 +416,7 @@ test "captures leave an outage the time that the server asked for" {
         let waits = [t.pick(12_000) for _ in 0..40]
         let turns = [Turn { ms: 0, status: 503, retry_after: asked } for _ in 0..80]
         provide { Fakes, http.Client.Stub(.empty()), Weather(turns) } {
-            let c = Client.new("phc_test", Config { flush_at: 1, request_capture_max_retries: 0, ..config() })
+            let c = Client.new(Config { flush_at: 1, request_capture_max_retries: 0, ..config() })
             let sent_at: Vec<u64> = []
             let kept = true
             for wait in waits {
@@ -446,7 +448,7 @@ test "an exception carries the newest steps that fit, whole and in order" {
             messages.push(if t.pick(6) == 0 { " " } else { "$i${any_text(mut t)}$filler" })
         }
         provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
-            let c = Client.new("phc_test", config())
+            let c = Client.new(config())
             log_all(c, messages)
             let _ = c.capture_exception("boom", "user-1")
             let _ = c.shutdown()
@@ -486,7 +488,7 @@ test "events captured by many tasks in nested background flushes all arrive once
         let flush_at = 1 + t.pick(5)
         let count = 1 + t.pick(12)
         provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
-            let c = Client.new("phc_test", Config { flush_at, ..config() })
+            let c = Client.new(Config { flush_at, ..config() })
             defer c.shutdown()
             c.with_background_flush() {
                 scope {

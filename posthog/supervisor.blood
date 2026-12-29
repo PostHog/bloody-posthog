@@ -37,14 +37,14 @@ pub shareable service Environment {
 /// and 128 plus the signal for a crash. `body` creates a client of its own. Where the program
 /// cannot be supervised, `body` runs in this process.
 @inline
-pub fn supervise(project_token: str = "", move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
+pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8
     needs { Services, SupervisorServices } fails E {
-    if run_supervised(project_token, move config) is .Some(status) { return status }
+    if run_supervised(move config) is .Some(status) { return status }
     body()?
 }
 
 /// Runs the program in a copy and returns its status, or `None` when this process is to run it.
-priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
+priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
     let supported = std.os.target() is .MacOs || std.os.target() is .Linux
     if !supported { return .None }
     if std.sys.Env.var(SUPERVISED).is_some() {
@@ -57,7 +57,7 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
     // Tells the wrapper to leave the report to this process.
     if wrapped { std.sys.Stdio.eprintln("$HELLO${address_text(std.sys.Process.pid().to_u64())}") }
     let Ended { exit, stderr, greeting } = watch(move child)
-    report_exit(project_token, move config, exit, stderr, greeting)
+    report_exit(move config, exit, stderr, greeting)
     .Some(exit_status(exit))
 }
 
@@ -67,7 +67,7 @@ priv fn run_supervised(project_token: str, move config: Config) -> Option<u8> ne
 ///
 /// Leaves the report to a program that calls `supervise` itself. On Windows it runs the program
 /// and reports nothing.
-pub fn supervise_program(command: Vec<str>, project_token: str = "", move config: Config = Config {}) -> u8
+pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let program = std.sys.argv_command(command)
     // Not a function of its own, or the compiler keeps the code below, and `unsetenv`, on Windows.
@@ -75,7 +75,7 @@ pub fn supervise_program(command: Vec<str>, project_token: str = "", move config
     if !supported { return run_only(move program)? }
     let child = start(move program, .Some(WRAPPED), .Capture)?
     let pid = child.pid().to_u64()
-    report_program(project_token, move config, pid, watch(move child, .Some(pid)))
+    report_program(move config, pid, watch(move child, .Some(pid)))
 }
 
 priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
@@ -83,10 +83,10 @@ priv fn run_only(move program: std.sys.Command) -> u8 needs { std.sys.Process, s
     exit_status(child.wait() ?? .Unknown)
 }
 
-priv fn report_program(project_token: str, move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
+priv fn report_program(move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
     let Ended { exit, stderr, greeting } = move ended
     // Another binary: its addresses mean nothing in this process's image.
-    if greeting != .Some(pid) { report_exit(project_token, move config, exit, stderr, .None) }
+    if greeting != .Some(pid) { report_exit(move config, exit, stderr, .None) }
     exit_status(exit)
 }
 
@@ -162,11 +162,11 @@ priv fn watch(move child: std.sys.IoChild, expected: Option<u64> = .None) -> End
 }
 
 /// Reports the end of the program, unless it ended as programs do.
-priv fn report_exit(project_token: str, move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>) needs { Services, std.sys.Env } {
+priv fn report_exit(move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>) needs { Services, std.sys.Env } {
     let .Some(crash) = read_crash_report(stderr, exit) else { return }
     let CrashReport { kind, value, mechanism, source, frames } = move crash
     let image = copy_image(load_address)
-    let client = Client.new(project_token, move config)
+    let client = Client.new(move config)
     let _ = client.capture(from_exception(Exception {
         kind, value, level: .Fatal, mechanism, source: .Some(source), handled: false,
         frames: own_frames(frames, image), image,

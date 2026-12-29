@@ -46,7 +46,7 @@ client.capture_log(
 pub fn main() {
     provide { posthog.Live, std.Log.Null } {
         let logs = posthog.LogsConfig { service_name: "checkout", environment: "production" }
-        posthog.run(posthog.Client.new("", logs: logs)) { client => run_app(client) }
+        posthog.run(posthog.Client.new(logs: logs)) { client => run_app(client) }
     }
 }
 
@@ -66,7 +66,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 ## Config
 
-`posthog.Client.new(token, logs: posthog.LogsConfig { .. })`:
+`posthog.Client.new(project_token: token, logs: posthog.LogsConfig { .. })`:
 
 | Field | Default | |
 |---|---|---|
@@ -116,7 +116,7 @@ With `POSTHOG_DEBUG=1` there is a line for each `POST` to `/i/v1/logs`. **A `200
 ```blood
 test "a declined card is logged" {
     provide { posthog.Test } {
-        let client = posthog.Client.new("phc_test")
+        let client = posthog.Client.new(project_token: "phc_test")
         client.logger(distinct_id: "user-1").error("payment failed", [.Str("order", "o-7")])
         assert client.shutdown().is_complete()
         let logs = posthog.Test.logs()

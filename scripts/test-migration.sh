@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs migrations/to-0.7.0.blood on a program written for 0.6.3, which it installs from GitHub,
-# and checks what the rewrite changes and what it leaves as notes.
+# Runs each file of migrations/ on a program written for the version before it, which it installs
+# from GitHub, and checks what the rewrite changes and what it leaves as notes.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -81,3 +81,36 @@ for symbol in posthog.supervise posthog.Reporter posthog.Client.capture posthog.
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.6.3 program"
+
+mkdir "$work/next"
+cd "$work/next"
+sed -e 's/tag: "v0.6.3"/tag: "v0.8.0"/' -e '/allow_ffi: true/d' "$work/app/package.blood" > package.blood
+cat > main.blood <<'PROGRAM'
+namespace app
+
+fn token() -> str { "phc_test" }
+
+pub fn main() {
+    provide { posthog.Live } {
+        let first = posthog.Client.new("phc_test")
+        let _ = first.shutdown()
+        let second = posthog.Client.new(token(), host: "https://eu.i.posthog.com", flush_at: 20)
+        let _ = second.shutdown()
+        posthog.run(posthog.Client.new()) { client => let _ = client.pending() }
+    }
+}
+PROGRAM
+
+git init -q .
+blood pkg lock
+blood check
+git add -A
+git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.8.0"
+blood rewrite "$root/migrations/to-0.9.0.blood" --apply | tee "$work/notes"
+
+grep -qF 'let first = posthog.Client.new(project_token: "phc_test")' main.blood
+grep -qF 'posthog.run(posthog.Client.new()) {' main.blood
+# A call with settings is left for a person, with a note where it is.
+grep -qF 'let second = posthog.Client.new(token(), host: "https://eu.i.posthog.com", flush_at: 20)' main.blood
+grep -qF 'main.blood:9:' "$work/notes" || { echo "the migration has no note for the call with settings" >&2; exit 1; }
+echo "migrated a 0.8.0 program"

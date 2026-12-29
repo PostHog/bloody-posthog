@@ -42,7 +42,7 @@ priv layer At(wall_ns: i64): std.sys.Clock needs { std.sys.Clock } {
 test "a record reaches the logs endpoint as OTLP" {
     provide { Fakes, http.Client.Stub(.empty()), Script([ok("{}")]) } {
         provide { At(1_700_000_000_000_123_456) } {
-            let c = Client.new("phc_a&b", Config { host: "https://eu.i.posthog.com/", ..config() })
+            let c = Client.new(Config { project_token: "phc_a&b", host: "https://eu.i.posthog.com/", ..config() })
             c.capture_log(LogRecord.new("payment \"failed\"").with_level(.Error).with("order", "o-7"))
             assert c.flush().logs == LogsReport { sent: 1, lost: 0, queued: 0 }
             let _ = c.shutdown()
@@ -64,7 +64,7 @@ test "a record reaches the logs endpoint as OTLP" {
 
 test "the body is gzipped unless compression is off" {
     provide { Fakes, http.Client.Stub(.empty()), Script([ok("{}")]) } {
-        let c = Client.new("phc_test")
+        let c = Client.new(project_token: "phc_test")
         c.capture_log(LogRecord.new("a"))
         let _ = c.shutdown()
         assert header(0, "Content-Encoding") == "gzip"
@@ -76,7 +76,7 @@ test "the body is gzipped unless compression is off" {
 
 test "every level has its severity" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let logger = c.logger()
         logger.trace("a")
         logger.debug("a")
@@ -97,7 +97,7 @@ test "every level has its severity" {
 
 test "attributes are encoded by their type" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let deep = ""
         for _ in 0..30 { deep.push("[") }
         for _ in 0..30 { deep.push("]") }
@@ -130,7 +130,7 @@ test "a record carries its person, session, flags and trace, and its own attribu
     let span = a_span()?
     let flags_reply = ok(r#"{"flags":{"on":{"key":"on","enabled":true},"off":{"key":"off","enabled":false},"color":{"key":"color","enabled":true,"variant":"blue"}}}"#)
     provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let flags = c.evaluate_flags(FlagContext.new("user-1"))
         c.capture_log(LogRecord.new("a").with_distinct_id("user-1").with_session_id("s-1").with_flags(flags))
         c.capture_log(LogRecord.new("b").with("sessionId", "custom").with_session_id("s-1").with_distinct_id(" "))
@@ -158,10 +158,10 @@ test "the resource describes the program, and its identity cannot be replaced" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let extra = LogAttributes.new().with("region", "eu").with("service.name", "evil").with("telemetry.sdk.name", "evil")
         let logs = LogsConfig { service_name: "checkout", service_version: "1.2.3", environment: "production", resource_attributes: extra }
-        let c = Client.new("phc_test", Config { logs, ..config() })
+        let c = Client.new(Config { logs, ..config() })
         c.capture_log(LogRecord.new("a"))
         let _ = c.shutdown()
-        let plain = Client.new("phc_test", config())
+        let plain = Client.new(config())
         plain.capture_log(LogRecord.new("a"))
         let _ = plain.shutdown()
         let r = "resourceLogs/0/resource/attributes"
@@ -177,7 +177,7 @@ test "the resource describes the program, and its identity cannot be replaced" {
 
 test "records of one moment keep their order" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         provide { At(5_000_000) } { log_texts(c, 0, 2) }
         // The clock went back.
         provide { At(1_000_000) } { log_texts(c, 2, 3) }
@@ -200,7 +200,7 @@ priv layer RedactLogs: BeforeSend {
 
 test "BeforeSend changes and drops records, which then do not count for the rate limit" {
     provide { Recording, StackTrace.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { rate_limit: 1 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..config() })
         c.capture_log(LogRecord.new(" "))
         c.capture_log(LogRecord.new("dropped").with_level(.Debug))
         c.capture_log(LogRecord.new("blank me"))
@@ -216,7 +216,7 @@ test "BeforeSend changes and drops records, which then do not count for the rate
 
 test "a disabled client sends no records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { disabled: true, ..config() })
+        let c = Client.new(Config { disabled: true, ..config() })
         c.logger().error("a")
         assert c.shutdown().logs == LogsReport {}
         assert http.ClientStubCtrl.request_count() == 0
@@ -225,7 +225,7 @@ test "a disabled client sends no records" {
 
 test "the rate limit drops the rest of a window, with one warning" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { rate_limit: 2, rate_window_ms: 1_000 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2, rate_window_ms: 1_000 }, ..config() })
         log_texts(c, 0, 5)
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("rate_limit")
         std.sys.Clock.sleep(std.time.millis(1_000))
@@ -234,7 +234,7 @@ test "the rate limit drops the rest of a window, with one warning" {
         let _ = c.shutdown()
         assert bodies(0) == "0,1,5,6"
         for logs in [LogsConfig { rate_limit: 0 }, LogsConfig { rate_limit: 1, rate_window_ms: 0 }] {
-            let free = Client.new("phc_test", Config { logs: logs.clone(), ..config() })
+            let free = Client.new(Config { logs: logs.clone(), ..config() })
             log_texts(free, 0, 50)
             assert free.shutdown().logs.sent == 50
         }
@@ -243,7 +243,7 @@ test "the rate limit drops the rest of a window, with one warning" {
 
 test "a full queue drops the oldest records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { max_queue_size: 3 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 3 }, ..config() })
         log_texts(c, 0, 6)
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("the log queue is full")
         let report = c.shutdown()
@@ -254,7 +254,7 @@ test "a full queue drops the oldest records" {
 
 test "a request that is too large is split, and later ones grow again" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(413, ""), reply(413, ""), ok("{}"), ok("{}"), ok("{}")]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { max_batch_size: 8 }, ..logs_config() })
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 8 }, ..logs_config() })
         log_texts(c, 0, 9)
         assert c.shutdown().logs == LogsReport { sent: 9, lost: 0, queued: 0 }
         assert [bodies(i) for i in 0..5u64] == ["0,1,2,3,4,5,6,7", "0,1,2,3", "0,1", "2,3,4", "5,6,7,8"]
@@ -264,7 +264,7 @@ test "a request that is too large is split, and later ones grow again" {
 
 test "a record that is too large by itself is dropped, and the others are sent" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(413, ""), reply(413, ""), ok("{}")]) } {
-        let c = Client.new("phc_test", logs_config())
+        let c = Client.new(logs_config())
         log_texts(c, 0, 2)
         let report = c.flush()
         assert report.logs == LogsReport { sent: 1, lost: 1, queued: 0 } && !report.is_complete()
@@ -276,7 +276,7 @@ test "a record that is too large by itself is dropped, and the others are sent" 
 
 test "requests stay under the size limit" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", config())
+        let c = Client.new(config())
         let text = std.text.from_utf8_lossy(Vec.filled<u8>(400_000, 'x'))
         for _ in 0..5 { c.capture_log(LogRecord.new(text)) }
         assert c.shutdown().logs.sent == 5
@@ -288,7 +288,7 @@ test "requests stay under the size limit" {
 test "a refused batch is lost, and does not block the next" {
     for status in [400u16, 401, 404] {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, ""), ok("{}")]) } {
-            let c = Client.new("phc_test", Config { logs: LogsConfig { max_batch_size: 2 }, ..config() })
+            let c = Client.new(Config { logs: LogsConfig { max_batch_size: 2 }, ..config() })
             log_texts(c, 0, 3)
             assert c.shutdown().logs == LogsReport { sent: 1, lost: 2, queued: 0 }
             assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].starts_with("2 log record(s) lost (http_$status) for /i/v1/logs")
@@ -300,7 +300,7 @@ test "a refused batch is lost, and does not block the next" {
 test "a failed request is retried with the same records" {
     for failure in [reply(500, ""), reply(429, ""), reply(408, ""), reply(507, "")] {
         provide { Fakes, http.Client.Stub(.empty()), Script([failure.clone(), ok("{}")]) } {
-            let c = Client.new("phc_test", config())
+            let c = Client.new(config())
             log_texts(c, 0, 2)
             assert c.flush().logs == LogsReport { sent: 2, lost: 0, queued: 0 }
             assert sent(0) == sent(1) && http.ClientStubCtrl.request_count() == 2
@@ -311,7 +311,7 @@ test "a failed request is retried with the same records" {
 
 test "an outage keeps the records, and automatic flushes wait for it to pass" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), reply(503, ""), ok("{}")]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { flush_at: 2 }, ..logs_config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 2 }, ..logs_config() })
         log_texts(c, 0, 4)
         assert http.ClientStubCtrl.request_count() == 1
         // An explicit flush tries anyway, and does not move the end of the wait.
@@ -329,7 +329,7 @@ test "an outage keeps the records, and automatic flushes wait for it to pass" {
 
 test "shutdown reports the records it could not send" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
-        let c = Client.new("phc_test", logs_config())
+        let c = Client.new(logs_config())
         log_texts(c, 0, 2)
         let report = c.shutdown()
         assert report.logs == LogsReport { sent: 0, lost: 2, queued: 0 } && !report.is_complete()
@@ -346,7 +346,7 @@ test "Retry-After lengthens a wait up to 30 seconds, also as a date" {
         ("10 minutes", 0), ("Thu, 99 Foo 1970 00:00:09 GMT", 0),
     ] {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(429, "Retry-After", value, ""), ok("{}")]) } {
-            let c = Client.new("phc_test", Config { shutdown_timeout_ms: 100_000, ..config() })
+            let c = Client.new(Config { shutdown_timeout_ms: 100_000, ..config() })
             log_texts(c, 0, 1)
             let _ = c.shutdown()
             let waited = std.sys.Clock.wall().ns
@@ -367,7 +367,7 @@ priv fn log_through_layer(client: Client, span: std.log.SpanContext) needs { std
 test "the layer sends the program's log, which still reaches the log below" {
     let span = a_span()?
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { flush_at: 1 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 1 }, ..config() })
         log_through_layer(c, span)
         assert Logged.lines() == ["debug  cart loaded 0", "info  checkout started 1", "error app.payments payment failed 1"]
         assert http.ClientStubCtrl.request_count() == 0
@@ -378,7 +378,7 @@ test "the layer sends the program's log, which still reaches the log below" {
         assert attribute_at(0, "$RECORDS/0/attributes", "log_target") == "absent"
         assert attribute_at(0, "$RECORDS/1/attributes", "log_target") == r#"{"stringValue":"app.payments"}"#
         assert at(0, "$RECORDS/1/traceId") == "\"0af7651916cd43dd8448eb211c80319c\""
-        let all = Client.new("phc_test", Config { logs: LogsConfig { min_level: .Trace }, ..config() })
+        let all = Client.new(Config { logs: LogsConfig { min_level: .Trace }, ..config() })
         log_through_layer(all, span)
         assert all.shutdown().logs.sent == 4
     }
@@ -398,7 +398,7 @@ priv fn log_loudly(client: Client) needs { std.Log, Services, std.tasks.Tasks } 
 test "what the SDK's own parts log is not sent" {
     let refusals = [reply(400, "") for _ in 0..100u64]
     provide { Recording, BeforeSend.None, StackTrace.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { flush_at: 1, flush_interval_ms: 20 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 1, flush_interval_ms: 20 }, ..config() })
         log_loudly(c)
         assert http.ClientStubCtrl.request_count() == 1
         assert Logged.lines().len() == 3
@@ -421,7 +421,7 @@ test "a stuck request for events does not hold up logs" {
         let logged = std.sync.Channel.new<bool>(1)
         provide { Script([]), EventsStuck(logged) } {
             let logs = LogsConfig { flush_interval_ms: 20 }
-            run(Client.new("phc_test", Config { flush_at: 1, logs, ..config() })) { client =>
+            run(Client.new(Config { flush_at: 1, logs, ..config() })) { client =>
                 let _ = client.capture(named("A"))
                 std.sys.Clock.sleep(std.time.millis(50))
                 client.logger().info("a")
@@ -437,7 +437,7 @@ test "a stuck request for events does not hold up logs" {
 test "every record of many tasks is sent once, although requests fail" {
     let replies = [reply(if i % 2 == 0 { 503 } else { 200 }, "{}") for i in 0..40u64]
     provide { Recording, BeforeSend.None, StackTrace.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new("phc_test", Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..config() })
         c.with_background_flush() {
             std.tasks.par_for([i for i in 0..500u64], { i => c.capture_log(LogRecord.new("$i")) })
         }
@@ -454,7 +454,7 @@ test "every record of many tasks is sent once, although requests fail" {
 
 test "a program's test reads the records that arrived" {
     provide { Test } {
-        let client = Client.new("phc_test", logs: LogsConfig { service_name: "checkout" })
+        let client = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "checkout" })
         client.logger(distinct_id: "user-1").warn("card retried", [.Int("delta", -1)])
         client.capture_log(LogRecord.new("b").with_level(.Fatal).with("tags", json(r#"["x",{"y":1.5}]"#)))
         assert Test.logs().is_empty()

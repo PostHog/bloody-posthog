@@ -36,7 +36,7 @@ pub fn main() -> u8 fails { PayError } {
         if std.sys.Env.var("EARLY") is .Some(text) { std.sys.Stdio.write_err_bytes(text) ?? () }
         // The mock server has no TLS.
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            posthog.supervise("phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }
+            posthog.supervise(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", compression: .None) { run()? }
         }
     }
 }

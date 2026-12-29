@@ -9,7 +9,7 @@ Written for SDK `v0.8.0` and Blood `0.0.25`. The SDK is a proof of concept, not 
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
-Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/skills/posthog`. The installed package, in Blood's package cache, has a `README.md` with the command that copies it.
+Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/posthog/skill`. The `posthog` package has its skill in its `skill` folder, so the one in Blood's package cache is always that of the installed version.
 
 ## Read next
 
@@ -20,8 +20,8 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | PostHog Logs, `std.Log` | [logs.md](references/logs.md) |
 | Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
 | Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
-| A whole program with tests | [examples/native](examples/native) |
-| A whole WebAssembly module and its loader | [examples/web](examples/web) |
+| A whole program with tests | [example-native.md](references/example-native.md) |
+| A whole WebAssembly module and its loader | [example-web.md](references/example-web.md) |
 | Every public signature, field and variant | [api.txt](references/api.txt) |
 
 ## What works where
@@ -86,8 +86,8 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 }
 ```
 
-- `Client.new()` reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. What the code passes wins: `posthog.Client.new(token, host: "https://eu.i.posthog.com")`.
-- To change a setting and keep the token of the environment, pass an empty token: `posthog.Client.new("", flush_at: 20)`. Without the first argument, `flush_at: 20` does not compile (`unsupported_type`).
+- `Client.new()` reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. What the code passes wins: `posthog.Client.new(project_token: token, host: "https://eu.i.posthog.com")`.
+- Every setting is passed by name, the token too. `posthog.Client.new(flush_at: 20)` changes a setting and keeps the token of the environment.
 - `run` flushes in the background while its block runs, and shuts the client down when the block ends, also when it fails. Evaluate flags inside the block.
 
 ## Rules
@@ -109,6 +109,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `untyped_literal` in `.with("seats", 3)` | give it a type: `3u64`, `1.5f64` |
 | `trait_impl`: no `std.Json` for `[str; 2]` | bind it first: `let tags: Vec<str> = ["a", "b"]` |
 | `type_mismatch` on `client.capture(..)`, `client.flush()` or `client.shutdown()` as the last line of a block | they return a value: `let _ = client.capture(..)` |
+| `type_mismatch`: expected `posthog.Config`, found `str` on `Client.new(token)` or `supervise(token)` | the token has a name: `posthog.Client.new(project_token: token)` |
 | `dot_call`: no method `.is_some` on `posthog.Captured` | `capture` returns no `Option`: use `.is_queued()` or `.uuid()` |
 | `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
 | `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
@@ -121,10 +122,11 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 
 ## Config
 
-`posthog.Client.new(token, host: .., flush_at: ..)`. `supervise` takes the same fields.
+`posthog.Client.new(project_token: .., host: .., flush_at: ..)`. `supervise` takes the same fields.
 
 | Field | Default | |
 |---|---|---|
+| `project_token` | `POSTHOG_PROJECT_TOKEN` | the project's `phc_...` token |
 | `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | |
 | `flush_at` | 100 | queued events that trigger a send |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush`, and not on WebAssembly |
@@ -179,7 +181,7 @@ Provide `posthog.Test` instead of `posthog.Live`. Nothing leaves the process, an
 test "a person with the flag gets the new checkout" {
     provide { posthog.Test } {
         posthog.Test.set_flag("new-checkout", true)
-        let client = posthog.Client.new("phc_test")
+        let client = posthog.Client.new(project_token: "phc_test")
         assert checkout(client, "user-1", 5)
         assert client.shutdown().is_complete()
         let events = posthog.Test.events_named("Checked Out")
@@ -206,7 +208,7 @@ test "a person with the flag gets the new checkout" {
 - It does not check the token, apply PostHog's limits, or decide a flag from its rules, and errors have no stack trace. `disabled: true` is only for turning the SDK off: `capture` then returns `.Disabled`.
 - Never use a real token in tests.
 
-[examples/native/main_tests.blood](examples/native/main_tests.blood) has more.
+[example-native.md](references/example-native.md) has more tests.
 
 ## Before you finish
 

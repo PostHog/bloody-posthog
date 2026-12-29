@@ -4,10 +4,24 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+This version changes how a client gets its project token. See "To upgrade" below.
+
+- Changed: the project token is a setting like the others, `project_token`, and has a name: `posthog.Client.new(project_token: token)`. `posthog.Client.new(flush_at: 20)` now changes a setting and takes the token from `POSTHOG_PROJECT_TOKEN`. `supervise` and `supervise_program` take it the same way.
+- Changed: an event that a full queue refuses reaches `Reporter.lost`, with the reason `.QueueFull`. Stderr still has one line for as long as the queue stays full.
+- Changed: the skill moved from `skills/posthog` to `posthog/skill`. It is now part of the `posthog` package, so an installed package has the skill of its own version.
+- Added: `migrations/to-0.9.0.blood` rewrites `posthog.Client.new(token)`, and names the other calls to change.
 - Added: logs. `client.logger(distinct_id: ..)` has a function for each level, `client.capture_log` takes a `LogRecord` with attributes, a person, a session, flags and a trace, and the `posthog.Logs` layer sends what the program logs with `std.Log`. They arrive in PostHog's Logs. See `LogsConfig` for the service name, the queue and the rate limit.
 - Added: `BeforeSend` has a `before_send_log` operation, which a layer can leave out. A layer that redacts events does not see logs without it.
 - Added: `flush` and `shutdown` send logs too, and `FlushReport.logs` has their counts. `is_complete` is `false` when a log record was lost.
 - Added: `Test.logs` returns the log records that arrived.
+
+To upgrade:
+
+- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.blood --apply` with [migrations/to-0.9.0.blood](migrations/to-0.9.0.blood).
+- Replace `posthog.Client.new(token, host: host)` with `posthog.Client.new(project_token: token, host: host)`, and `posthog.Client.new("", flush_at: 20)` with `posthog.Client.new(flush_at: 20)`.
+- Replace `posthog.supervise(token) { .. }` with `posthog.supervise(project_token: token) { .. }`, or with `posthog.supervise() { .. }` for the token of the environment.
+- A `Reporter` layer that counts lost events now also counts those that a full queue refuses.
+- Copy the skill from `posthog/skill`.
 
 ## 0.8.0 - 2026-12-28
 

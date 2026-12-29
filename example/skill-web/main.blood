@@ -17,7 +17,7 @@ pub fn checkout(token: [u8], host: [u8], user: [u8], amount: u32) -> bool {
     provide { posthog.web.Live } {
         let user_id = std.text.from_utf8_lossy(user)
         // In a browser `disable_geoip: false` locates the person. Leave it out on a server.
-        let client = posthog.Client.new(std.text.from_utf8_lossy(token), host: std.text.from_utf8_lossy(host), disable_geoip: false)
+        let client = posthog.Client.new(project_token: std.text.from_utf8_lossy(token), host: std.text.from_utf8_lossy(host), disable_geoip: false)
         // Sends everything before the export returns.
         defer client.shutdown()
         let flags = client.evaluate_flags(posthog.FlagContext.new(user_id))
