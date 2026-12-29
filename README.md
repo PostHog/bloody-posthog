@@ -2,11 +2,11 @@
 
 > 🎄 A Christmas proof of concept. It is not production ready.
 
-A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) and reports errors and crashes to error tracking. It has no local flag evaluation or AI capture.
+A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) reports errors and crashes to error tracking, and sends logs (`POST /i/v1/logs`). It has no local flag evaluation or AI capture.
 
 ## Coding agents
 
-[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags and error tracking on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
+[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking and logs on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
 
 ## Install
 
@@ -157,9 +157,10 @@ let client = posthog.Client.new(project_token: token, host: "https://eu.i.postho
 | `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
 | `request_flags_max_retries` | 1 | at most 10 |
 | `request_flags_timeout_ms` | 3000 | for each attempt |
-| `compression` | `.Gzip` | or `.None`, for events only |
+| `compression` | `.Gzip` | or `.None`, for events and logs |
 | `disable_geoip` | `true` | |
 | `defaults` | none | see [Default properties](#default-properties) |
+| `logs` | none | see [Logs](#logs) |
 | `disabled` | `false` | sends nothing. For tests, see [Tests](#tests) |
 | `debug` | `false` | writes every request and its answer to stderr, as `POSTHOG_DEBUG=1` does |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, instead of `POSTHOG_RUNTIME` |
@@ -232,7 +233,84 @@ It takes every event method, and `with_exception_level`, `with_exception_type` a
 
 ### Logs
 
-`posthog.Log` wraps the `std.Log` your program already has. Every record still reaches it, and:
+PostHog's [Logs](https://posthog.com/docs/logs) show what your program did: requests, retries, timeouts. Make a logger for the person a request is about:
+
+```blood
+let logger = client.logger(distinct_id: "user-1")
+logger.info("checkout started", [.Uint("items", 3)])
+logger.error("payment failed", [.Str("order", "o-7"), .Str("code", "card_declined")])
+```
+
+It has `trace`, `debug`, `info`, `warn`, `error` and `fatal`. `client.logger()` is for records about nobody, and `session_id` links records to the session replay of that browser session. For everything else a record can carry, use `capture_log`:
+
+```blood
+client.capture_log(
+    posthog.LogRecord.new("payment failed")
+        .with_level(.Error)
+        .with("amount", 4999u64)
+        .with_distinct_id("user-1")
+        .with_flags(flags.only_accessed())
+)
+```
+
+| Method | Sets |
+| --- | --- |
+| `with(key, value)`, `with_fields(fields)` | attributes, from any `std.Json` value or from the fields of `std.Log` |
+| `with_level(level)` | the level, which is `.Info` without it |
+| `with_distinct_id(id)`, `with_session_id(id)` | the person and the session, as `posthogDistinctId` and `sessionId` |
+| `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
+| `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from `std.log.SpanContext.parse_traceparent` |
+
+To send what your program already logs with `std.Log`, provide the `posthog.Logs` layer in a function that takes the client. Every record still reaches the log underneath:
+
+```blood
+pub fn main() {
+    provide { posthog.Live, std.Log.Null } {
+        let logs = posthog.LogsConfig { service_name: "checkout", service_version: "1.4.0", environment: "production" }
+        posthog.run(posthog.Client.new(logs: logs)) { client => run_app(client) }
+    }
+}
+
+fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Logs(client) } {
+        std.Log.info("checkout started", [.Uint("items", 3)])
+    }
+}
+```
+
+The layer sends `info` and above, and a record's target as `log_target`. Set the `service_name`, by which PostHog groups logs. `logs` in the config takes these fields:
+
+| Field | Default | |
+| --- | --- | --- |
+| `service_name` | `unknown_service` | |
+| `service_version`, `environment` | none | |
+| `resource_attributes` | none | more about the program: `posthog.LogAttributes.new().with("region", "eu")` |
+| `min_level` | `.Info` | the least severe record that the `posthog.Logs` layer sends |
+| `flush_at` | 100 | |
+| `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush` |
+| `max_batch_size` | 100 | a request also stays under 1 MiB, unless one record is larger |
+| `max_queue_size` | 10000 | the oldest records are dropped beyond it |
+| `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more records are dropped until the window ends. `0` is no limit |
+
+**Not captured:** text that a program prints straight to stdout or stderr, for example with `std.sys.Stdio.eprintln`, and the spans of `std.Log`. To send such text, log it with `std.Log` inside the layer, or with a logger.
+
+Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. Losses go to `Reporter.warn`, as one line without the text of a record. A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
+
+**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. A layer with `before_send` alone does not see logs:
+
+```blood
+layer RedactLogs: posthog.BeforeSend {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> { .Some(event) }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> {
+        if log.body().contains("password") { return .None }
+        .Some(log.without("email"))
+    }
+}
+```
+
+### Errors from your log
+
+`posthog.Log` is another layer: it makes exceptions of errors, and sends nothing to Logs. A program can provide both. It wraps the `std.Log` your program already has. Every record still reaches it, and:
 
 - `std.Log.error` also captures an exception, with the stack trace of the call.
 - `info` and `warn` records become the steps that led to the client's next exceptions, whether logged or captured with `capture_exception`. The newest 32 KiB are kept. The report of a crash has no steps.
@@ -434,6 +512,7 @@ test "a checkout is captured with its flag" {
 | `Test.set_flag_payload(key, payload)` | gives a flag a payload, from any `std.Json` value |
 | `Test.respond_with(status)` | makes every later request end with a status: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent` with `name`, `distinct_id`, `uuid`, `timestamp`, `properties` and `options` |
+| `Test.logs()` | the log records that arrived, as `posthog.TestLog` with `body`, `level`, `attributes`, `resource`, `trace_id` and `span_id` |
 | `Test.flag_requests()` | how often flags were evaluated |
 | `Test.lost()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr |
 

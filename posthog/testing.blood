@@ -40,12 +40,33 @@ pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value> {
     try { .Some(e.properties.get(key)?) } catch { NotFound { .. } => .None }
 }
 
+/// One log record as PostHog received it.
+@derive(Eq, Show)
+pub struct TestLog {
+    pub body: str,
+    pub level: LogLevel,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+    /// A JSON object of what describes the program, such as `service.name`.
+    pub resource: std.json.Value,
+    /// Empty for a record without a trace.
+    pub trace_id: str,
+    /// Empty for a record without a span.
+    pub span_id: str,
+}
+
+/// An attribute's value: `log.attribute("order") == .Some(.Str { value: "o-7" })`.
+pub fn TestLog.attribute(l: TestLog, key: str) -> Option<std.json.Value> {
+    try { .Some(l.attributes.get(key)?) } catch { NotFound { .. } => .None }
+}
+
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
 pub shareable service TestControl {
     fn put_flag(key: str, move value: std.json.Value);
     fn put_flag_payload(key: str, move payload: std.json.Value);
     fn answer_with(status: u16);
     fn received() -> Vec<TestEvent>;
+    fn received_logs() -> Vec<TestLog> { [] }
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
     fn reported_warnings() -> Vec<str>;
@@ -80,6 +101,10 @@ pub fn Test.events_named(name: str) -> Vec<TestEvent> needs { TestControl } {
     [e.clone() for e in TestControl.received() if e.name == name]
 }
 
+/// The log records PostHog received, in the order they arrived. A record is here once it is sent,
+/// like an event.
+pub fn Test.logs() -> Vec<TestLog> needs { TestControl } { TestControl.received_logs() }
+
 /// How many times flags were evaluated, each of which is a request that PostHog bills.
 pub fn Test.flag_requests() -> u64 needs { TestControl } { TestControl.flag_request_count() }
 
@@ -100,6 +125,7 @@ priv struct TestServer {
     status: u16 = 200,
     flags: Vec<TestFlag> = [],
     events: Vec<TestEvent> = [],
+    logs: Vec<TestLog> = [],
     flag_requests: u64 = 0,
     lost: Vec<LostEvent> = [],
     warnings: Vec<str> = [],
@@ -160,6 +186,7 @@ pub layer TestControl.Memory: http.Client, Reporter, TestControl {
     }
     fn answer_with(status: u16) { std.sync.Shared.with_mutex(server, { mut s => s.status = status }) }
     fn received() -> Vec<TestEvent> { std.sync.Shared.with_mutex(server, { mut s => s.events.clone() }) }
+    fn received_logs() -> Vec<TestLog> { std.sync.Shared.with_mutex(server, { mut s => s.logs.clone() }) }
     fn flag_request_count() -> u64 { std.sync.Shared.with_mutex(server, { mut s => s.flag_requests }) }
     fn reported_lost() -> Vec<LostEvent> { std.sync.Shared.with_mutex(server, { mut s => s.lost.clone() }) }
     fn reported_warnings() -> Vec<str> { std.sync.Shared.with_mutex(server, { mut s => s.warnings.clone() }) }
@@ -185,13 +212,14 @@ priv fn test_chunk(mut s: TestServer, handle: http.BodyHandle, max_bytes: u64) -
     .Some(chunk)
 }
 
-/// Answers a request of the SDK as PostHog does, and keeps the events of a capture request.
+/// Answers a request of the SDK as PostHog does, and keeps its events or log records.
 priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>) {
     let flags = req.url.ends_with(FLAGS_PATH)
     if flags { s.flag_requests += 1 }
     if s.status < 200 || s.status > 299 { return (s.status, []) }
     if flags { return (s.status, test_flags_body(s.flags)) }
-    if !req.url.ends_with(CAPTURE_PATH) { return (404, []) }
+    let logs = req.url.contains("$LOGS_PATH?token=")
+    if !logs && !req.url.ends_with(CAPTURE_PATH) { return (404, []) }
     let sent: Vec<u8> = match req.body {
         .Empty => [],
         .Bytes { data } => data.clone(),
@@ -200,6 +228,7 @@ priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>
     let zipped = (req.headers.get("Content-Encoding") ?? "") == "gzip"
     let plain = if zipped { std.compress.gzip.decompress(sent, std.compress.gzip.DEFAULT_MAX_OUT) ?? return (400, []) } else { move sent }
     let doc = std.json.Doc.parse_bytes(plain) ?? return (400, [])
+    if logs { return if keep_logs(mut s, doc.root()) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     let .Some(batch) = doc.root().get("batch") else { return (400, []) }
     for i in 0..batch.len() {
         let .Some(e) = batch.at(i) else { continue }
@@ -213,6 +242,61 @@ priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>
         })
     }
     (s.status, std.bytes.of_str("{\"results\":{}}"))
+}
+
+/// Keeps the records of an OTLP request, and returns whether it is one.
+priv fn keep_logs(mut s: TestServer, root: std.json.DocNode) -> bool {
+    let .Some(envelopes) = root.get("resourceLogs") else { return false }
+    let .Some(envelope) = envelopes.at(0) else { return false }
+    let .Some(scopes) = envelope.get("scopeLogs") else { return false }
+    let .Some(scope) = scopes.at(0) else { return false }
+    let .Some(records) = scope.get("logRecords") else { return false }
+    let resource = if envelope.get("resource") is .Some(found) { otlp_object(found.get("attributes")) } else { std.json.Value.Null }
+    for i in 0..records.len() {
+        let .Some(r) = records.at(i) else { continue }
+        let number = if r.get("severityNumber") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        let level = LogLevel.Info
+        for known in [LogLevel.Trace, LogLevel.Debug, LogLevel.Warn, LogLevel.Error, LogLevel.Fatal] {
+            let (own, _) = severity(known)
+            if own == number { level = known }
+        }
+        s.logs.push(TestLog {
+            body: if r.get("body") is .Some(body) { text_or(body, "stringValue", "") } else { "" },
+            level,
+            attributes: otlp_object(r.get("attributes")),
+            resource: resource.clone(),
+            trace_id: text_or(r, "traceId", ""),
+            span_id: text_or(r, "spanId", ""),
+        })
+    }
+    true
+}
+
+/// The object that a list of OTLP keys and values stands for.
+priv fn otlp_object(list: Option<std.json.DocNode>) -> std.json.Value {
+    let object = std.json.object()
+    let .Some(pairs) = list else { return object.finish() }
+    for i in 0..pairs.len() {
+        let .Some(pair) = pairs.at(i) else { continue }
+        if pair.get("value") is .Some(value) { object.push(text_or(pair, "key", ""), otlp_value(value)) }
+    }
+    object.finish()
+}
+
+priv fn otlp_value(node: std.json.DocNode) -> std.json.Value {
+    if node.get("intValue") is .Some(n) { return std.json.decode_value_bytes(std.bytes.of_str(n.as_str() ?? "null"), 1) ?? .Null }
+    if node.get("kvlistValue") is .Some(map) { return otlp_object(map.get("values")) }
+    if node.get("arrayValue") is .Some(array) {
+        let items: Vec<std.json.Value> = []
+        if array.get("values") is .Some(values) {
+            for i in 0..values.len() { if values.at(i) is .Some(item) { items.push(otlp_value(item)) } }
+        }
+        return .List { items: items.items }
+    }
+    for key in ["stringValue", "boolValue", "doubleValue"] {
+        if node.get(key) is .Some(found) { return found.to_value() }
+    }
+    .Null
 }
 
 priv fn test_flags_body(flags: Vec<TestFlag>) -> Vec<u8> {

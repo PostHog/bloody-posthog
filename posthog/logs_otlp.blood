@@ -1,0 +1,124 @@
+/// Log records as the JSON of OpenTelemetry, OTLP/HTTP.
+namespace posthog
+
+/// PostHog's parser allows 128 nested containers. Each level of a value takes up to four, and the
+/// envelope ten. One value past that would cost its whole request.
+priv const MAX_LOG_DEPTH: u64 = 20
+priv const TRUNCATED: str = "[Truncated]"
+priv const UNSERIALIZABLE: str = "[Unserializable]"
+
+priv fn log_json(r: LogRecord, at_ns: i64) -> std.bytes.Bytes {
+    let (number, name) = severity(r.level)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"timeUnixNano\":\"$at_ns\",\"observedTimeUnixNano\":\"$at_ns\",\"severityNumber\":$number,\"severityText\":\"$name\",\"body\":{")
+    push_text_field(mut out, "stringValue", r.body)
+    out.push_str("},\"attributes\":")
+    push_attributes(mut out, r.attributes)
+    if !blank(r.trace_id) {
+        out.push_byte(',')
+        push_text_field(mut out, "traceId", r.trace_id)
+    }
+    if !blank(r.span_id) {
+        out.push_byte(',')
+        push_text_field(mut out, "spanId", r.span_id)
+    }
+    if r.trace_flags is .Some(flags) { out.push_str(",\"flags\":$flags") }
+    out.push_byte('}')
+    out
+}
+
+priv fn logs_envelope(config: LogsConfig, records: Vec<QueuedLog>) -> std.bytes.Bytes {
+    let size: u64 = 512
+    for r in records { size = size + r.json.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":")
+    push_attributes(mut out, resource_of(config))
+    out.push_str("},\"scopeLogs\":[{\"scope\":{")
+    push_text_field(mut out, "name", LIB_NAME)
+    out.push_byte(',')
+    push_text_field(mut out, "version", LIB_VERSION)
+    out.push_str("},\"logRecords\":[")
+    for i in 0..records.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(records[i].json)
+    }
+    out.push_str("]}]}]}")
+    out
+}
+
+priv fn resource_of(config: LogsConfig) -> Vec<Entry> {
+    let entries = copy_entries(config.resource_attributes.entries)
+    let os = match std.os.target() { .Linux => "Linux", .MacOs => "macOS", .Windows => "Windows", .Wasm => "" }
+    if !os.is_empty() { fill_entry(mut entries, "os.name", text_value(os)) }
+    put_entry(mut entries, "service.name", text_value(if blank(config.service_name) { "unknown_service" } else { config.service_name }))
+    if !blank(config.service_version) { put_entry(mut entries, "service.version", text_value(config.service_version)) }
+    if !blank(config.environment) { put_entry(mut entries, "deployment.environment", text_value(config.environment)) }
+    put_entry(mut entries, "telemetry.sdk.name", text_value(LIB_NAME))
+    put_entry(mut entries, "telemetry.sdk.version", text_value(LIB_VERSION))
+    entries
+}
+
+/// Writes a list of keys and values. OTLP has no `null` and no empty key: either would make PostHog
+/// refuse the request or store an attribute that nothing can find.
+priv fn push_attributes(mut out: std.bytes.Bytes, entries: Vec<Entry>) {
+    let first = true
+    out.push_byte('[')
+    for e in entries { push_attribute(mut out, mut first, e.key, e.value, 0) }
+    out.push_byte(']')
+}
+
+priv fn push_attribute(mut out: std.bytes.Bytes, mut first: bool, key: str, value: std.json.Value, depth: u64) {
+    if key.is_empty() || value is .Null { return }
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_byte('{')
+    push_text_field(mut out, "key", key)
+    out.push_str(",\"value\":")
+    push_any_value(mut out, value, depth)
+    out.push_byte('}')
+}
+
+priv fn push_any_value(mut out: std.bytes.Bytes, value: std.json.Value, depth: u64) {
+    out.push_byte('{')
+    match value {
+        .Null => (),
+        .Bool { value: b } => out.push_str(if b { "\"boolValue\":true" } else { "\"boolValue\":false" }),
+        .Str { value: s } => push_text_field(mut out, "stringValue", s),
+        .Number { value: n } => push_number(mut out, n.text),
+        .List { .. } | .Object { .. } if depth >= MAX_LOG_DEPTH => push_text_field(mut out, "stringValue", TRUNCATED),
+        .List { items } => {
+            let first = true
+            out.push_str("\"arrayValue\":{\"values\":[")
+            for i in 0..items.len() {
+                if items[i] is .Null { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                push_any_value(mut out, items[i], depth + 1)
+            }
+            out.push_str("]}")
+        },
+        .Object { keys, values } => {
+            // The last of a repeated key wins.
+            let last: Map<str, u64> = Map.new<str, u64>()
+            for i in 0..keys.len() { last.insert(keys[i].clone(), i) }
+            let first = true
+            out.push_str("\"kvlistValue\":{\"values\":[")
+            for i in 0..keys.len() {
+                if (last.get(keys[i]) ?? i) == i { push_attribute(mut out, mut first, keys[i], values[i], depth + 1) }
+            }
+            out.push_str("]}")
+        },
+    }
+    out.push_byte('}')
+}
+
+/// PostHog refuses a request with an `intValue` outside of 64 bits, so such a number is text.
+priv fn push_number(mut out: std.bytes.Bytes, text: str) {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        if is_finite_number(text) { out.push_str("\"doubleValue\":$text") }
+        else { push_text_field(mut out, "stringValue", if text.starts_with("-") { "-Infinity" } else { "Infinity" }) }
+        return
+    }
+    let fits = try { let _ = std.num.parse_i64(text)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    push_text_field(mut out, if fits { "intValue" } else { "stringValue" }, text)
+}
