@@ -24,7 +24,7 @@ Add `posthog.web` next to `posthog`, at the same tag. The `grants` stay the same
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.9.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.10.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -44,7 +44,7 @@ The target has to be `wasm32-unknown-unknown`. WASI builds have no network.
 
 ### Pick a loader
 
-Copy it from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.9.0/web) at the tag of the package. A loader of another version may miss imports.
+Copy it from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.10.0/web) at the tag of the package. A loader of another version may miss imports.
 
 | Runs in | Loader | Needs |
 |---|---|---|
