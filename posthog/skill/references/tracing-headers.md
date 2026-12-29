@@ -1,0 +1,69 @@
+# Tracing headers
+
+They link the events, logs and errors of several services to one person, session and trace.
+
+| Header | Carries | Sent by |
+|---|---|---|
+| `X-POSTHOG-DISTINCT-ID`, `X-POSTHOG-SESSION-ID` | the person and the browser session | `posthog-js` with `tracing_headers`, `posthog.TracingHeaders` |
+| `traceparent` | the trace (W3C) | OpenTelemetry, `posthog-js` with `trace_propagation_targets`, `posthog.TracingHeaders` |
+
+`http` below is Blood's own package. Add it to `deps` to use it: `blood pkg add http`.
+
+## Read
+
+```blood
+fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
+    let tracing = posthog.TracingContext.read() { name => request.header(name) }
+    provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
+        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
+        defer span.end()
+        std.Log.info("checkout started")
+        let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+    }
+}
+```
+
+- `TracingContext.read` takes any function from a header's name to its `Option<str>`, so it works with every server. Names are compared without letter case by the server's function. What is missing or not valid is left out, and it never fails.
+- There is no global request context. Pass `tracing` to what needs it.
+- `with_tracing` fills the person and the session where the event has none. An id of the event wins. With neither, the event has no person profile.
+- **Never use these ids for login or permissions: anyone can send them.** When the program knows the person, use that id: `posthog.Event.new(user_id, "Checked Out").with_tracing(tracing)`.
+- Flags: `posthog.FlagContext.new(tracing.distinct_id)`. A blank id makes no request.
+
+For the trace of each product:
+
+| | How |
+|---|---|
+| `std.Log` records | open a span with the trace as its parent, inside `posthog.Logs`: `std.Log.span_at(.Info, "", tracing.trace, "checkout")` |
+| A logger | `client.logger(distinct_id: tracing.distinct_id, session_id: tracing.session_id, trace: tracing.trace)` |
+| Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Logs` or `posthog.LogExceptions` |
+| Exceptions outside a span | `posthog.Event.exception(e).with_tracing(tracing)` |
+
+Other events do not get the trace. A forked task does not inherit the span: open one there with the parent's `context()`.
+
+## Send
+
+```blood
+fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) -> http.ClientResponse
+    needs { posthog.Services } fails { http.ClientError } {
+    provide {
+        posthog.TracingHeaders(client,
+            context: tracing,
+            tracing_headers: ["orders.example.com"],
+            trace_propagation_targets: ["https://orders.example.com"],
+        )
+    } {
+        http.Client.execute(http.ClientRequest.get("https://orders.example.com/v1/orders"))?
+    }
+}
+```
+
+- Only requests inside the block that use `http.Client` get headers. Provide it in a function that **takes** the client, like `posthog.Logs`.
+- Both lists are empty by default. Ask the user which hosts are theirs, and never list one of a third party.
+- A host matches exactly: `example.com` does not match `api.example.com`. In `tracing_headers`, leave out scheme, port and path. `trace_propagation_targets` also takes an origin, such as `https://api.example.com:8443`.
+- The `traceparent` is the open `std.Log` span, then `context.trace`, then a new trace for each request. One that the request has stays.
+- Old `X-POSTHOG-*` headers on a request are replaced. When an id is not plain ASCII, none is sent.
+- With redirects, write `provide { posthog.TracingHeaders(..) } { provide { http.Client.Redirects(.{}) } { .. } }`. The other way around, a redirect takes the headers to its host.
+- In a browser, another origin has to allow the headers with CORS (`Access-Control-Allow-Headers`), or the request fails.
+- The SDK's own requests never get these headers, and a disabled client adds none.
+
+Spans are not sent to PostHog, and `tracestate` is not read or passed on.

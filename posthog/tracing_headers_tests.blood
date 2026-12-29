@@ -1,0 +1,276 @@
+/// Tracing headers, read from requests and added to them.
+namespace posthog
+
+priv const TRACE: str = "0af7651916cd43dd8448eb211c80319c"
+priv const SPAN: str = "b7ad6b7169203331"
+
+priv fn read_from(headers: Map<str, str>) -> TracingContext {
+    TracingContext.read() { name => headers.lookup(std.text.ascii_lower_str(name)) }
+}
+
+priv fn inbound(flags: str = "01") -> TracingContext {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-posthog-distinct-id", "user-1")
+    headers.insert("x-posthog-session-id", "s-1")
+    headers.insert("traceparent", "00-$TRACE-$SPAN-$flags")
+    read_from(headers)
+}
+
+test "the headers of a request become its context" {
+    let tracing = inbound()
+    assert tracing.distinct_id == "user-1" && tracing.session_id == "s-1"
+    let .Some(span) = tracing.trace else { fail NotFound {} }
+    assert span.trace_id.to_hex() == TRACE && span.span_id.to_hex() == SPAN && span.is_remote
+    let none = read_from(Map.new())
+    assert none.distinct_id == "" && none.session_id == "" && none.trace.is_none()
+}
+
+test "ids from headers are cleaned, and a bad traceparent is left out" {
+    let long = std.text.from_utf8_lossy(Vec.filled<u8>(999, 'x'))
+    for (raw, clean) in [
+        ("  user-1\t", "user-1"), ("us\u{0}er\r\n-1\u{85}", "user-1"), (" \u{1} ", ""), ("josé", "josé"),
+        ("${long}éabc", "${long}é"), ("$long abc", long),
+    ] {
+        let headers: Map<str, str> = Map.new()
+        headers.insert("x-posthog-distinct-id", raw.clone())
+        assert read_from(headers).distinct_id == clean
+    }
+    for raw in ["garbage", "00-${std.text.ascii_upper_str(TRACE)}-$SPAN-01", "00-$TRACE-$SPAN-01-extra", "00-$TRACE-0000000000000000-01", "ff-$TRACE-$SPAN-01"] {
+        let headers: Map<str, str> = Map.new()
+        headers.insert("traceparent", raw.clone())
+        assert read_from(headers).trace.is_none()
+    }
+}
+
+test "an event takes from the request what it does not have itself" {
+    let tracing = inbound()
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { defaults: Defaults.new().with("$$session_id", "default"), ..config() })
+        let _ = c.capture(Event.new("", "A").with_tracing(tracing))
+        let _ = c.capture(Event.new("own", "B").with("$$session_id", "own-s").with_tracing(tracing))
+        let _ = c.capture(Event.new("", "C").with_tracing(TracingContext { session_id: "s-2" }))
+        let _ = c.capture(Event.group_identify("company", "acme").with_tracing(tracing))
+        let _ = c.shutdown()
+        assert at(0, "batch/0/distinct_id") == "\"user-1\"" && at(0, "batch/0/session_id") == "\"s-1\""
+        assert at(0, "batch/0/properties/$$trace_id") == "absent" && at(0, "batch/0/options/process_person_profile") == "absent"
+        assert at(0, "batch/1/distinct_id") == "\"own\"" && at(0, "batch/1/session_id") == "\"own-s\""
+        assert at(0, "batch/2/session_id") == "\"s-2\"" && at(0, "batch/2/options/process_person_profile") == "false"
+        assert at(0, "batch/3/distinct_id") == "\"$$company_acme\"" && at(0, "batch/3/session_id") == "\"default\""
+    }
+}
+
+priv fn ids_of(i: u64) -> str needs { http.ClientStubCtrl } {
+    "${at(0, "batch/$i/properties/$$trace_id")} ${at(0, "batch/$i/properties/$$span_id")}"
+}
+
+test "an exception has the trace of its request, or its own" {
+    let tracing = inbound("00")
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let _ = c.capture(Event.exception("a").with_tracing(tracing))
+        let _ = c.capture(Event.exception("b").with("$$trace_id", "own").with_tracing(tracing))
+        let _ = c.capture_exception("c")
+        let _ = c.shutdown()
+        assert ids_of(0) == "\"$TRACE\" \"$SPAN\""
+        assert ids_of(1) == "\"own\" absent"
+        assert ids_of(2) == "absent absent"
+    }
+}
+
+priv fn fail_in_spans(client: Client, tracing: TracingContext) needs { std.Log, Services } {
+    let .Some(local) = new_span(.None) else { return }
+    provide { LogExceptions(client) } {
+        let request = std.Log.span_at(.Info, "", tracing.trace, "request")
+        let _ = client.capture_exception("a")
+        let _ = client.capture(Event.exception("b").with_tracing(tracing))
+        let _ = client.capture(Event.exception("c").with_tracing(TracingContext { trace: .Some(local) }))
+        std.Log.error("d")
+        std.Log.log(.Error, "", "e", [], tracing.trace)
+        let _ = client.capture(named("Plain"))
+        request.end()
+        let _ = client.capture_exception("g")
+    }
+}
+
+test "an exception inside a span has the span's ids" {
+    let tracing = inbound()
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        fail_in_spans(c, tracing)
+        let _ = c.shutdown()
+        assert ids_of(0).starts_with("\"$TRACE\" ") && !ids_of(0).contains(SPAN)
+        assert ids_of(1) == ids_of(0) && ids_of(3) == ids_of(0)
+        assert !ids_of(2).contains(TRACE) && ids_of(2).len() == 53
+        assert ids_of(4) == "\"$TRACE\" \"$SPAN\""
+        assert ids_of(5) == "absent absent" && ids_of(6) == "absent absent"
+    }
+}
+
+priv fn log_in_both(client: Client) needs { std.Log, Services } {
+    provide { Logs(client) } {
+        provide { LogExceptions(client) } {
+            std.Log.with_span("request") { std.Log.error("inside") }
+            std.Log.error("after")
+        }
+    }
+}
+
+test "with both layers a record and its exception have the same span, which ends once" {
+    provide { Fakes, SpanLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        log_in_both(c)
+        let _ = c.shutdown()
+        assert Logged.lines() == ["begin request in none", "end 0000000000000007"]
+        assert ids_of(0) == "${at(1, "$RECORDS/0/traceId")} ${at(1, "$RECORDS/0/spanId")}" && ids_of(0).contains("0000000000000007")
+        assert ids_of(1) == "absent absent" && at(1, "$RECORDS/1/traceId") == "absent"
+    }
+}
+
+priv fn get(url: str) needs { http.Client } { let _ = http.Client.execute(http.ClientRequest.get(url)) ?? return }
+
+/// The tracing headers of request `i`: person, session, window, traceparent.
+priv fn tracing_of(i: u64) -> str needs { http.ClientStubCtrl } {
+    std.text.join([header(i, name) for name in [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER, TRACEPARENT_HEADER]], "|")
+}
+
+priv fn call_hosts(client: Client, move config: TracingHeadersConfig, urls: Vec<str>) needs { Services } {
+    provide { TracingHeaders(client, config) } { for url in urls { get(url) } }
+}
+
+test "only the listed hosts get the person and the session" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_hosts(c, TracingHeadersConfig { context: inbound(), tracing_headers: [" API.example.com "] }, [
+            "https://api.example.com/v1/work", "http://API.EXAMPLE.COM:8080/", "https://other.example/api.example.com",
+            "https://sub.api.example.com/", "https://api.example.com.evil.test/", "https://api.example.com@evil.test/", "not a url",
+        ])
+        let _ = c.shutdown()
+        assert tracing_of(0) == "user-1|s-1||" && tracing_of(1) == "user-1|s-1||"
+        let sent = http.ClientStubCtrl.request_count()
+        assert sent >= 5
+        for i in 2..sent { assert tracing_of(i) == "|||" }
+    }
+}
+
+test "a target with a scheme is that origin only, and gets the trace without the ids" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_hosts(c, TracingHeadersConfig { context: inbound("05"), trace_propagation_targets: ["https://api.example.com", "plain.test"] }, [
+            "https://api.example.com:443/", "http://api.example.com/", "https://api.example.com:8443/", "http://plain.test:81/", "https://other.test/",
+        ])
+        let _ = c.shutdown()
+        let traceparent = "|||00-$TRACE-$SPAN-01"
+        assert [tracing_of(i) for i in 0..5u64] == [traceparent.clone(), "|||", "|||", traceparent, "|||"]
+    }
+}
+
+test "without a trace each request starts one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_hosts(c, TracingHeadersConfig { trace_propagation_targets: ["a.test"] }, ["https://a.test/1", "https://a.test/2"])
+        let _ = c.shutdown()
+        let .Some(one) = std.log.SpanContext.parse_traceparent(header(0, "traceparent")) else { fail NotFound {} }
+        let .Some(two) = std.log.SpanContext.parse_traceparent(header(1, "traceparent")) else { fail NotFound {} }
+        assert one.trace_id != two.trace_id && one.span_id != two.span_id && one.flags == 1
+    }
+}
+
+priv fn call_in_span(client: Client) needs { std.Log, Services } {
+    provide { Logs(client) } {
+        provide { TracingHeaders(client, context: inbound("00"), trace_propagation_targets: ["a.test"]) } {
+            let request = std.Log.span_at(.Info, "", inbound("00").trace, "request")
+            std.Log.info("calling")
+            get("https://a.test/")
+            request.end()
+            get("https://a.test/")
+        }
+    }
+}
+
+test "a request inside a span carries the span, as its log records do" {
+    provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_in_span(c)
+        let _ = c.shutdown()
+        let (trace, span) = (at(2, "$RECORDS/0/traceId").replace("\"", ""), at(2, "$RECORDS/0/spanId").replace("\"", ""))
+        assert trace == TRACE && span != SPAN
+        assert header(0, "traceparent") == "00-$trace-$span-00"
+        assert header(1, "traceparent") == "00-$TRACE-$SPAN-00"
+    }
+}
+
+priv fn call_with_headers(client: Client, move config: TracingHeadersConfig) needs { Services } {
+    provide { TracingHeaders(client, config) } {
+        let request = http.ClientRequest.post("https://a.test/").with_text_body("body")
+        for (name, value) in [("x-posthog-distinct-id", "old"), ("x-posthog-session-id", "old"), ("x-posthog-window-id", "old"), ("traceparent", "own"), ("x-app", "kept")] {
+            request = request.with_header(name, value) ?? return
+        }
+        let _ = http.Client.execute_all([copy_request(request)], 0)
+        let _ = http.Client.execute(request) ?? return
+    }
+}
+
+test "old ids are replaced, the request's own traceparent stays, and an id that cannot be a header leaves none" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let cases = [("user-1", "s-1", "user-1|s-1||own"), ("", "s-1", "|s-1||own"), ("josé", "s-1", "|||own"), ("user-1", "a\nb", "|||own"), ("", "", "|||own")]
+        for (distinct_id, session_id, _) in cases {
+            call_with_headers(c, TracingHeadersConfig { context: TracingContext { distinct_id: distinct_id.clone(), session_id: session_id.clone() }, tracing_headers: ["a.test"], trace_propagation_targets: ["a.test"] })
+        }
+        let _ = c.shutdown()
+        // `execute_all` and `execute` for each case.
+        assert http.ClientStubCtrl.request_count() == 10
+        for i in 0..10u64 {
+            let (_, _, expected) = cases[i / 2]
+            assert tracing_of(i) == expected && header(i, "x-app") == "kept"
+            assert http.ClientStubCtrl.requests()[i].method == .Post && http.ClientStubCtrl.requests()[i].body == .Text { data: "body" }
+        }
+    }
+}
+
+priv fn capture_and_call(client: Client) needs { Services } {
+    provide { TracingHeaders(client, context: inbound(), tracing_headers: ["us.i.posthog.com"], trace_propagation_targets: ["us.i.posthog.com"]) } {
+        let _ = client.capture(named("A"))
+        let _ = client.flush()
+        get("https://us.i.posthog.com/")
+    }
+}
+
+test "the SDK's own requests get no headers, nor do those of a disabled client" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let on = Client.new(config())
+        capture_and_call(on)
+        let _ = on.shutdown()
+        assert tracing_of(0) == "|||" && tracing_of(1).starts_with("user-1|s-1||00-")
+        let off = Client.new(Config { disabled: true, ..config() })
+        capture_and_call(off)
+        let _ = off.shutdown()
+        assert http.ClientStubCtrl.request_count() == 3 && tracing_of(2) == "|||"
+    }
+}
+
+/// Sends the first request on to another host.
+priv layer Moved: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let first = req.url.contains("a.test")
+        http.ClientStubCtrl.set_default_reply(.Some(if first { reply_with(307, "Location", "https://b.test/", "") } else { ok("") }))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn call_over_redirects(client: Client) needs { Services } {
+    provide { TracingHeaders(client, context: inbound(), tracing_headers: ["a.test"], trace_propagation_targets: ["a.test"]) } {
+        provide { http.Client.Redirects(.{}) } { get("https://a.test/") }
+    }
+}
+
+test "a redirect to another host does not take the headers along" {
+    provide { Fakes, http.Client.Stub(.empty()), Moved } {
+        let c = Client.new(config())
+        call_over_redirects(c)
+        let _ = c.shutdown()
+        assert http.ClientStubCtrl.requests()[1].url.starts_with("https://b.test")
+        assert tracing_of(0) == "user-1|s-1||00-$TRACE-$SPAN-01" && tracing_of(1) == "|||"
+    }
+}

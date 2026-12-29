@@ -2,6 +2,12 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: tracing headers, which link the events, logs and errors of several services. `posthog.TracingContext.read` takes the person, the session and the trace from a request (`X-POSTHOG-DISTINCT-ID`, `X-POSTHOG-SESSION-ID` and the W3C `traceparent`), and `Event.with_tracing` puts them on an event. The `posthog.TracingHeaders` layer sends the headers to the hosts that you list, and to none without a list.
+- Added: an exception that is captured inside a `std.Log` span of the `posthog.Logs` or `posthog.LogExceptions` layer has `$trace_id` and `$span_id`.
+- Changed: `posthog.LogExceptions` gives a `std.Log` span its ids when the log underneath keeps no spans, as `posthog.Logs` does.
+
 ## 0.12.0 - 2026-12-29
 
 - Changed: `client.logger` takes a `posthog.LoggerContext`, which has the `flags` and `trace` that `LogContext` had in 0.11.0. `LogContext` is for `posthog.LogsFor` and has the person and the session only. A call with named settings, such as `client.logger(distinct_id: id)`, does not change. Replace `LogContext { .. }` with `LoggerContext { .. }` where it is passed to `client.logger`.
