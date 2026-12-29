@@ -185,6 +185,12 @@ posthog/testing.blood:
   pub fn TestEvent.property(e: TestEvent, key: str) -> Option<std.json.Value>  // A property's value: `event.property("plan") == .Some(.Str { value: "pro" })`.
   pub struct TestLog  // One log record as PostHog received it.
   pub fn TestLog.attribute(l: TestLog, key: str) -> Option<std.json.Value>  // An attribute's value: `log.attribute("order") == .Some(.Str { value: "o-7" })`.
+posthog/tracing_headers.blood:
+  pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
+  pub struct TracingContext  // Whom and which trace a request belongs to.
+  pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
+  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
+  pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
@@ -668,6 +674,28 @@ pub struct TestLog {
     pub trace_flags: Option<u32>,
     /// When the record was captured.
     pub timestamp: std.time.Timestamp,
+}
+
+/// Whom and which trace a request belongs to.
+pub struct TracingContext {
+    /// The person.
+    pub distinct_id: str = "",
+    /// The browser session, for the link to its replay.
+    pub session_id: str = "",
+    /// The span that the request was sent from.
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// Which requests the `TracingHeaders` layer adds headers to, and what they say.
+pub struct TracingHeadersConfig {
+    /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
+    pub context: TracingContext = TracingContext {},
+    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
+    /// host: no port, no path, and not its subdomains.
+    pub tracing_headers: Vec<str> = [],
+    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
+    /// for that scheme and port only.
+    pub trace_propagation_targets: Vec<str> = [],
 }
 
 /// The functions `posthog.js` gives the WebAssembly module.

@@ -266,7 +266,7 @@ client.capture_log(
 | `with_level(level)` | the level, which is `.Info` without it |
 | `with_distinct_id(id)`, `with_session_id(id)` | the person and the session, as `posthogDistinctId` and `sessionId` |
 | `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
-| `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from `std.log.SpanContext.parse_traceparent` |
+| `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from a request: see [Tracing headers](#tracing-headers) |
 
 To send what your program already logs with `std.Log`, provide the `posthog.Logs` layer in a function that takes the client. Every record still reaches the log underneath:
 
@@ -344,6 +344,59 @@ layer RedactLogs: posthog.BeforeSend {
     }
 }
 ```
+
+### Tracing headers
+
+Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` carry the person and the browser session, which `posthog-js` sends to the hosts in its `tracing_headers`. The W3C `traceparent` carries the trace. The programs below also depend on Blood's `http` package.
+
+**Read them** from a request with the function that your server has for a header:
+
+```blood
+fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
+    let tracing = posthog.TracingContext.read() { name => request.header(name) }
+    provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
+        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
+        defer span.end()
+        std.Log.info("checkout started")
+        let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+    }
+}
+```
+
+- `with_tracing` gives an event the person and the session, unless it has its own. An event without either is sent without a person profile.
+- The span continues the caller's trace, so the log records inside it are in the same trace as those of the caller. Without spans, pass the trace on yourself: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
+- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
+- **Anyone can send these headers.** Never use them to decide who somebody is or what they may do. When you know the person, set the distinct id yourself.
+
+**Send them** with the `posthog.TracingHeaders` layer around the requests to your own services:
+
+```blood
+fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) -> http.ClientResponse
+    needs { posthog.Services } fails { http.ClientError } {
+    provide {
+        posthog.TracingHeaders(client,
+            context: tracing,
+            tracing_headers: ["orders.example.com"],
+            trace_propagation_targets: ["https://orders.example.com"],
+        )
+    } {
+        http.Client.execute(http.ClientRequest.get("https://orders.example.com/v1/orders"))?
+    }
+}
+```
+
+| Field | |
+| --- | --- |
+| `context` | the person, the session and the trace to pass on |
+| `tracing_headers` | the hosts that get the person and the session |
+| `trace_propagation_targets` | the hosts that get a `traceparent`. With a scheme, such as `https://api.example.com:8443`, that origin only |
+
+- Both lists are empty by default, and match a host exactly, without its subdomains. Requests to other hosts stay as they are.
+- The `traceparent` is the open `std.Log` span, then the trace of `context`, then a new trace for each request. One that the request already has stays.
+- The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.
+- To follow redirects, provide `http.Client.Redirects` inside `posthog.TracingHeaders`, so that the host of each redirect is checked too.
+
+The SDK does not send spans, and does not read or pass on `tracestate`.
 
 ### Errors from your log
 

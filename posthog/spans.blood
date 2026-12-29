@@ -1,0 +1,88 @@
+/// The open `std.Log` spans of a client, which its log records, exceptions and requests belong to.
+namespace posthog
+
+/// Those of the `Logs` and `LogExceptions` layers, by `std.tasks.job_id`, the innermost last.
+priv struct OpenSpans { by_job: Map<u64, Vec<OpenSpan>> = Map.new() }
+
+@derive(Copy)
+priv struct OpenSpan {
+    ctx: std.log.SpanContext,
+    /// Whether the log underneath opened it, and has to end it.
+    is_below: bool,
+}
+
+/// Begins a span for a layer over `std.Log`, in the log underneath when that keeps spans.
+priv fn open_span(c: Client, level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen>
+    needs { std.Log, std.sys.Clock, std.sys.Random } {
+    let outer = if parent is .Some { parent } else { current_span(c) }
+    let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
+    match move below {
+        .Some(open) => {
+            push_span(c, OpenSpan { ctx: open.ctx, is_below: true })
+            .Some(move open)
+        },
+        .None => {
+            if !c.enabled { return .None }
+            // The log underneath keeps no spans, so this one gets its ids here.
+            let ctx = new_span(outer) ?? return .None
+            let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
+            push_span(c, OpenSpan { ctx, is_below: false })
+            .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
+        },
+    }
+}
+
+priv fn close_span(c: Client, move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) needs { std.Log } {
+    if pop_span(c, open.ctx) { std.Log.end_span(move open, status, fields) }
+    else { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+/// The innermost open span of this task.
+priv fn current_span(c: Client) -> Option<std.log.SpanContext> {
+    let job = std.tasks.job_id()
+    c.spans.with { mut s =>
+        let .Some(open) = s.by_job.get_view(job) else { return .None }
+        if open.is_empty() { .None } else { .Some(open[open.len() - 1].ctx) }
+    }
+}
+
+priv fn push_span(c: Client, span: OpenSpan) {
+    let job = std.tasks.job_id()
+    c.spans.with { mut s =>
+        let open = s.by_job.remove(job) ?? []
+        open.push(span)
+        s.by_job.insert(job, move open)
+    }
+}
+
+/// Forgets the span, and returns whether the log underneath has to end it.
+priv fn pop_span(c: Client, ctx: std.log.SpanContext) -> bool {
+    let job = std.tasks.job_id()
+    c.spans.with { mut s =>
+        let is_below = true
+        let open = s.by_job.remove(job) ?? []
+        // Spans usually end in the reverse of the order they began in.
+        let i = open.len()
+        while i > 0 && open[i - 1].ctx != ctx { i -= 1 }
+        if i > 0 && open.try_remove(i - 1) is .Some(found) { is_below = found.is_below }
+        if !open.is_empty() { s.by_job.insert(job, move open) }
+        is_below
+    }
+}
+
+/// A new span inside `outer`, or in a trace of its own.
+priv fn new_span(outer: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.sys.Clock, std.sys.Random } {
+    let span_id = std.log.SpanId.from_u64(random_u64()) ?? return .None
+    if outer is .Some(parent) { return .Some(parent.child(span_id)) }
+    let trace_id = std.log.TraceId.from_u64s(random_u64(), random_u64()) ?? return .None
+    // Sampled, or the services that the program passes the trace to would not record their part.
+    .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => [] }
+    if bytes.len() == 8 { return std.bytes.load_u64_le(bytes, 0) }
+    // No system randomness: see `new_uuid`.
+    let rng = std.rand.seeded(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now() ^ (std.sync.next_unique_id() << 32))
+    rng.next()
+}
