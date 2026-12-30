@@ -230,7 +230,7 @@ posthog/tracing_headers.blood:
   pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
   pub struct TracingContext  // Whom and which trace a request belongs to.
   pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
-  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
+  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/background.blood:
   pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services }  // Transfers a client to the JavaScript host.
@@ -796,6 +796,8 @@ pub struct TestSpan {
     pub span_id: str,
     /// Empty for the first span of a trace.
     pub parent_span_id: str,
+    /// The W3C `tracestate`, empty for a span without one.
+    pub trace_state: str = "",
     pub start: std.time.Timestamp,
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.
@@ -860,17 +862,21 @@ pub struct TracingContext {
     pub session_id: str = "",
     /// The span that the request was sent from.
     pub trace: Option<std.log.SpanContext> = .None,
+    /// What tracing systems say about `trace`, as the W3C `tracestate`: `vendor=abc,other=def`.
+    pub trace_state: str = "",
 }
 
 /// Which requests the `TracingHeaders` layer adds headers to, and what they say.
 pub struct TracingHeadersConfig {
     /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
     pub context: TracingContext = TracingContext {},
-    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
-    /// host: no port, no path, and not its subdomains.
+    /// The hosts that get the person and the session, without port and path: `api.example.com` for
+    /// that exact host, or `*.example.com` for every subdomain of `example.com`, but not for
+    /// `example.com` itself. **A wildcard trusts whoever runs any of the subdomains.**
     pub tracing_headers: Vec<str> = [],
-    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
-    /// for that scheme and port only.
+    /// The hosts that get a `traceparent` and a `tracestate`: `api.example.com`, or
+    /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
+    /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
 }
 

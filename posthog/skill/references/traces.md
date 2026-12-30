@@ -36,7 +36,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - Provide the layer in a function that **takes** the client, like `posthog.Logs`. Leave `posthog.Logs` out to send spans and no logs. With both, a log record has the ids of the span around it.
 - A span inside another one is its child. A body that fails gives the span the status `error`.
 - **Keep the name constant**: `GET /orders/:id`, never `GET /orders/7`. PostHog groups by it. What varies is a field.
-- Fields become attributes. The field `otel.kind` sets the kind instead: `server`, `client`, `producer`, `consumer`, or `internal`, which is the default.
+- Fields become attributes. The field `otel.kind` sets the kind instead: `server`, `client`, `producer`, `consumer`, or `internal`, which is the default. `otel.trace_state` sets the `tracestate` of a span that continues the trace of a caller.
 - Where a block does not fit: `let span = std.Log.span("job")`, then `span.end()` or `span.end_with(.Ok, [.Uint("rows", 3)])`. The compiler refuses a program that forgets to end it.
 - `posthog.LogsFor` links the spans that begin inside it to a person and a session, so provide it around the first span of a request.
 - **A forked task does not inherit the span.** Open one there with `std.Log.span_at(.Info, "", span.context(), "task")`.
@@ -50,7 +50,7 @@ A request brings the trace of its caller in the `traceparent` header. `posthog.T
 ```blood
 fn handle(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
     provide { posthog.Traces(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone()) } {
-        let span = std.Log.span_at(.Info, "", tracing.trace, "GET /orders/:id", [.Str("otel.kind", "server")])
+        let span = std.Log.span_at(.Info, "", tracing.trace, "GET /orders/:id", [.Str("otel.kind", "server"), .Str("otel.trace_state", tracing.trace_state)])
         defer span.end()
         std.Log.with_span("db.query") {}
     }

@@ -9,6 +9,8 @@ priv const MAX_PART_ATTRIBUTES: u32 = 128
 priv const MAX_LINKS: u64 = 128
 /// The field that sets a span's kind, as other OpenTelemetry bridges for logs name it.
 priv const KIND_FIELD: str = "otel.kind"
+/// The field with the W3C `tracestate` of the caller, for a span that continues its trace.
+priv const TRACE_STATE_FIELD: str = "otel.trace_state"
 
 /// One span that has ended, as `BeforeSend.before_send_span` sees it. Its ids can be read and not
 /// changed, because other spans name them as their parent.
@@ -135,14 +137,23 @@ priv fn json_of(value: otel.AttrValue) -> std.json.Value {
     }
 }
 
-/// Adds the fields of a span. `otel.kind` is its kind instead.
+/// Adds the fields of a span. `otel.kind` is its kind instead, and `begin_live` reads
+/// `otel.trace_state`.
 priv fn put_span_fields(mut data: otel.SpanData, fields: [std.log.Field]) {
     for field in fields {
+        if field.key() == TRACE_STATE_FIELD { continue }
         if field.key() == KIND_FIELD {
             if field is .Str(_, name) { if kind_of(name) is .Some(kind) { data.kind = kind; continue } }
         }
         if attr_of(field_value(field)) is .Some(value) { let _ = otel.upsert_attribute(mut data.attributes, field.key().to_owned(), value, std.u32.MAX, 0) }
     }
+}
+
+priv fn trace_state_field(fields: [std.log.Field]) -> otel.TraceState {
+    for field in fields {
+        if field.key() == TRACE_STATE_FIELD { if field is .Str(_, raw) { return trace_state_of(raw) } }
+    }
+    otel.TraceState.empty()
 }
 
 /// The attributes within the limits, and how many that cost. The earliest win, and the last value of
@@ -324,13 +335,18 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
     needs { Services } {
     let data = otel.SpanData { context: otel.TraceContext { span: ctx }, parent_span_id: parent_id, parent_locality: if is_remote { .Remote } else { .Local }, name: name.clone() }
     put_span_fields(mut data, fields)
+    // A span inside one of this program has the state of that one.
+    if is_remote { data.context.trace_state = trace_state_field(fields) }
     let now = std.sys.Clock.now()
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     let (began, evicted, first) = c.traces.with { mut s =>
         data.start_time_unix_nano = wall_ns
         // On the clock of its parent, so that it does not seem to begin before it.
         if parent_id is .Some(id) {
-            if s.live.get_view(live_key(ctx.trace_id, id)) is .Some(p) { data.start_time_unix_nano = p.data.start_time_unix_nano + std.u64.saturating_sub(now, p.start_ns) }
+            if s.live.get_view(live_key(ctx.trace_id, id)) is .Some(p) {
+                data.start_time_unix_nano = p.data.start_time_unix_nano + std.u64.saturating_sub(now, p.start_ns)
+                if !is_remote { data.context.trace_state = p.data.context.trace_state.clone() }
+            }
         }
         let evicted: u64 = 0
         if s.live.len() >= config.max_live_spans {
@@ -380,7 +396,8 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
 ///
 /// A span is inside the open span of its task. One that fails has the status `error`. A forked task
 /// does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`,
-/// or with the one that `std.log.SpanContext.parse_traceparent` reads from a request.
+/// or with the one that `TracingContext.read` finds in a request. The field `otel.trace_state`
+/// takes its `trace_state`, which the spans inside that one inherit.
 ///
 /// Spans of `Info` and above are sent, and those below that `LogsConfig.layer_min_level` or the log
 /// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.
