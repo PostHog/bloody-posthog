@@ -1,6 +1,6 @@
 Workspace {
     members: ["posthog", "native", "snippets", "posthog_supervise", "web", "web/browser", "example/web", "compliance", "scripts/supervise"]
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
