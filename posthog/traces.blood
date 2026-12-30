@@ -230,6 +230,7 @@ pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool { c == .Queued }
 /// fills the queue to `TracesConfig.max_export_batch_size` sends it before returning, unless `run`
 /// or `with_background_flush` does it on another task.
 pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services } {
+    warn_traces_off(c)
     // An outage can leave the queue full, and then no span is accepted that would send it.
     send_spans_if_due(c)
     let captured = submit_span(c, move span)
@@ -249,6 +250,17 @@ pub fn Client.span_counts(c: Client) -> SpansReport { spans_report(c) }
 priv fn tracing(c: Client) -> Option<view TracesConfig> from { c } {
     if !c.enabled { return .None }
     match c.config.traces { .Some(found) => .Some(found), .None => .None }
+}
+
+/// Says once that the program makes spans for a client without `traces`, which sends none of them.
+priv fn warn_traces_off(c: Client) needs { Reporter } {
+    if !c.enabled || c.config.traces is .Some { return }
+    let first = c.traces.with { mut s =>
+        let first = !s.off_warned
+        s.off_warned = true
+        first
+    }
+    if first { report_warning(c, "spans are not sent, because the client has no `traces`: add `traces: .Some(posthog.TracesConfig {})` to its config") }
 }
 
 /// Queues `span`, and says whether it did.
@@ -382,6 +394,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
         let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
         // Spans of the HTTP client or `Reporter` would become spans to send, without end.
         let records = !is_outside(client)
+        if records { warn_traces_off(client) }
         match move below {
             .Some(open) => {
                 // Whatever its level: a span inside it may be sent, and would miss its parent.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs each file of migrations/ on a program written for the version before it, which it installs
+# Runs each file of posthog/skill/migrations/ on a program written for the version before it, which it installs
 # from GitHub, and checks what the rewrite changes and what it leaves as notes.
 set -euo pipefail
 
@@ -71,7 +71,7 @@ blood pkg lock
 blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.6.3"
-blood rewrite "$root/migrations/to-0.7.0.blood" --apply | tee "$work/notes"
+blood rewrite "$root/posthog/skill/migrations/to-0.7.0.rules" --apply | tee "$work/notes"
 
 grep -qF 'if client.capture(posthog.Event.new("u", "A")).is_queued() {' main.blood
 grep -qF 'if !client.capture_exception("boom", "u").is_queued() {' main.blood
@@ -106,7 +106,7 @@ blood pkg lock
 blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.8.0"
-blood rewrite "$root/migrations/to-0.9.0.blood" --apply | tee "$work/notes"
+blood rewrite "$root/posthog/skill/migrations/to-0.9.0.rules" --apply | tee "$work/notes"
 
 grep -qF 'let first = posthog.Client.new(project_token: "phc_test")' main.blood
 grep -qF 'posthog.run(posthog.Client.new()) {' main.blood
@@ -150,9 +150,9 @@ blood pkg lock
 blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.10.0"
-blood rewrite "$root/migrations/to-0.10.0.blood" --apply | tee "$work/notes"
+blood rewrite "$root/posthog/skill/migrations/to-0.10.0.rules" --apply | tee "$work/notes"
 grep -qF 'posthog.StackTrace.None: ' "$work/notes" || { echo "the migration has no note for the services" >&2; exit 1; }
-blood rewrite "$root/migrations/to-0.11.0.blood" --apply | tee "$work/notes"
+blood rewrite "$root/posthog/skill/migrations/to-0.11.0.rules" --apply | tee "$work/notes"
 
 grep -qF 'provide { posthog.LogExceptions(client) } {' main.blood
 grep -qF 'provide { posthog.Logs(client) } {' main.blood ||
@@ -191,7 +191,7 @@ blood pkg lock
 blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.12.0"
-blood rewrite "$root/migrations/to-0.13.0.blood" --apply | tee "$work/notes"
+blood rewrite "$root/posthog/skill/migrations/to-0.13.0.rules" --apply | tee "$work/notes"
 for symbol in posthog.BeforeSend posthog.LossReason; do
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done

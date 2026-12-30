@@ -1,4 +1,5 @@
-/// A server or command-line program with analytics, feature flags, caught errors and crashes.
+/// A server or command-line program with analytics, feature flags, caught errors, crashes, logs
+/// and traces.
 namespace app
 
 @derive(Copy, Show)
@@ -15,15 +16,37 @@ layer Redact: posthog.BeforeSend {
 }
 
 pub fn main() -> u8 {
-    provide { posthog.native.Live } {
+    // `std.Log.Null` prints nothing: use the program's own log layer in its place.
+    provide { posthog.native.Live, std.Log.Null } {
         provide { Redact } {
             // First, because whatever comes before it runs twice.
             posthog.supervise() {
                 // One client for the whole program, flushed in the background and shut down at the end.
-                posthog.run(posthog.Client.new()) { client =>
-                    let _ = checkout(client, "user-1", 0)
+                let client = posthog.Client.new(
+                    logs: posthog.LogsConfig { service_name: "app" },
+                    traces: .Some(posthog.TracesConfig {}),
+                )
+                posthog.run(client) { client =>
+                    // A server reads the headers: `posthog.TracingContext.read() { name => request.header(name) }`.
+                    let _ = handle_request(client, "user-1", posthog.TracingContext {})
                 }
                 0
+            }
+        }
+    }
+}
+
+/// One request: its span, its log records and the steps of its exceptions, linked to the person
+/// and to the trace of the caller. Leave it out, with `logs` and `traces` above, for events alone.
+pub fn handle_request(client: posthog.Client, user_id: str, tracing: posthog.TracingContext) -> bool needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client), posthog.Logs(client) } {
+        // In a `provide` of its own: next to the two above, Blood refuses it as `provider_cycle`.
+        provide { posthog.ExceptionSteps(client) } {
+            provide { posthog.LogsFor(distinct_id: user_id.clone(), session_id: tracing.session_id.clone()) } {
+                let span = std.Log.span_at(.Info, "", tracing.trace, "POST /checkout", [.Str("otel.kind", "server")])
+                defer span.end()
+                std.Log.info("checkout started")
+                checkout(client, user_id, 0)
             }
         }
     }

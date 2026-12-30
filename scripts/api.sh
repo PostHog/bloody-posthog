@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Writes the public API of the three packages to posthog/skill/references/api.txt: one signature
-# a line with the first sentence of its documentation, then the types with public fields. With --check it fails when the file is not
+# a line with the first sentence of its documentation, then the types with public fields, then what
+# the JavaScript loaders of posthog.web document. With --check it fails when the file is not
 # current, so a change of the public API shows up in the diff of a pull request.
 set -euo pipefail
 
@@ -35,6 +36,19 @@ signatures() {
         awk '/^    \/\/\// { held = held $0 "\n"; next } /^    priv / { held = ""; next } { printf "%s%s\n", held, $0; held = "" }')
       printf '\n%s\n' "$body"
     done
+  done
+  echo
+  echo "The JavaScript loaders of posthog.web, which are in the folder of the installed package"
+  echo "(blood pkg info posthog.web). Each function that has a documentation comment:"
+  for file in web/*.js; do
+    echo "$file:"
+    # The declaration after each /** .. */, at its own depth, with the text of the comment.
+    awk '/^ *\/\*\*/ { doc = ""; on = 1 }
+         on { line = $0; sub(/^ *\/?\*+\/? ?/, "", line); sub(/ *\*\/ *$/, "", line)
+              if (line != "") doc = doc (doc == "" ? "" : " ") line
+              if ($0 ~ /\*\//) { on = 0; held = 1 }
+              next }
+         held { held = 0; line = $0; sub(/ *\{ *$/, "", line); sub(/ *=> .*$/, "", line); printf "  %s  // %s\n", line, doc }' "$file"
   done
 } > "$new"
 if [ "${1:-}" = "--check" ]; then

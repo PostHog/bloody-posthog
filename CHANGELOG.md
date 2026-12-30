@@ -2,6 +2,15 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: a client without `traces` in its config warns once when the program makes spans for it, through the `posthog.Traces` layer or `client.capture_span`: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.
+- Changed: the rule files for `blood rewrite` moved from `migrations/to-X.Y.Z.blood` to `posthog/skill/migrations/to-X.Y.Z.rules`, so that an installed package has them. The skill's new `references/upgrading.md` says how to run them, and what each version changed.
+- Changed: `check-install.sh` names a `posthog` dependency of another version than its own instead of giving it this version's advice, and a `posthog.native` or `posthog.web` dependency at another tag than `posthog`.
+- Added: the skill's `references/api.txt` lists the functions of the JavaScript loaders of `posthog.web`.
+- Docs: the skill has a table of the layers and where to provide each, a request with its trace, logs and exception steps in the example program, how to check that spans and exceptions arrived, and the compiler errors `provider_cycle` for `posthog.ExceptionSteps` and `type_mismatch` for a `posthog.LogContext` passed to `client.logger`.
+- Docs: `blood pkg info posthog` prints the folder of the installed package, where its skill is. The READMEs copy the skill from there.
+
 ## 0.13.0 - 2026-12-30
 
 - Changed: on servers (the default), `LogExceptions` still reports errors but no longer shares log steps across requests. To include steps, provide `posthog.ExceptionSteps(client)` once per request. Single-user clients keep their existing behavior.
@@ -85,7 +94,7 @@ This version changes how a client gets its project token. See "To upgrade" below
 
 To upgrade:
 
-- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.blood --apply` with [migrations/to-0.9.0.blood](migrations/to-0.9.0.blood).
+- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.blood --apply` with [to-0.9.0.rules](posthog/skill/migrations/to-0.9.0.rules).
 - Replace `posthog.Client.new(token, host: host)` with `posthog.Client.new(project_token: token, host: host)`, and `posthog.Client.new("", flush_at: 20)` with `posthog.Client.new(flush_at: 20)`.
 - Replace `posthog.supervise(token) { .. }` with `posthog.supervise(project_token: token) { .. }`, or with `posthog.supervise() { .. }` for the token of the environment.
 - A `Reporter` layer that counts lost events now also counts those that a full queue refuses.
@@ -122,7 +131,7 @@ This version changes what `capture`, `flush` and `shutdown` return, and moves st
 
 To upgrade:
 
-- While the program still builds with 0.6.3, run `blood rewrite to-0.7.0.blood --apply` with [migrations/to-0.7.0.blood](migrations/to-0.7.0.blood). It replaces `.is_some()` and `.is_none()` on a capture, and names the places that the steps below are about.
+- While the program still builds with 0.6.3, run `blood rewrite to-0.7.0.blood --apply` with [to-0.7.0.rules](posthog/skill/migrations/to-0.7.0.rules). It replaces `.is_some()` and `.is_none()` on a capture, and names the places that the steps below are about.
 - Remove `allow_ffi: true` from the `posthog` dependency.
 - For stack traces or `supervise`, add the `posthog.native` dependency from the README and provide `posthog.native.Live` instead of `posthog.Live`. Without it, a program that calls `supervise` no longer compiles.
 - Replace `client.capture(..).is_some()` with `.is_queued()`, and other uses of the result with `.uuid()`.

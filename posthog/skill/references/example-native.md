@@ -1,6 +1,6 @@
 # A native program
 
-A server or command-line program with analytics, feature flags, caught errors and crash reports, and its tests.
+A server or command-line program with analytics, feature flags, caught errors, crash reports, logs and traces, and its tests.
 
 Written by scripts/examples.sh from `example/skill-native`, which CI builds.
 
@@ -37,7 +37,8 @@ Package {
 ## main.blood
 
 ```blood
-/// A server or command-line program with analytics, feature flags, caught errors and crashes.
+/// A server or command-line program with analytics, feature flags, caught errors, crashes, logs
+/// and traces.
 namespace app
 
 @derive(Copy, Show)
@@ -54,15 +55,37 @@ layer Redact: posthog.BeforeSend {
 }
 
 pub fn main() -> u8 {
-    provide { posthog.native.Live } {
+    // `std.Log.Null` prints nothing: use the program's own log layer in its place.
+    provide { posthog.native.Live, std.Log.Null } {
         provide { Redact } {
             // First, because whatever comes before it runs twice.
             posthog.supervise() {
                 // One client for the whole program, flushed in the background and shut down at the end.
-                posthog.run(posthog.Client.new()) { client =>
-                    let _ = checkout(client, "user-1", 0)
+                let client = posthog.Client.new(
+                    logs: posthog.LogsConfig { service_name: "app" },
+                    traces: .Some(posthog.TracesConfig {}),
+                )
+                posthog.run(client) { client =>
+                    // A server reads the headers: `posthog.TracingContext.read() { name => request.header(name) }`.
+                    let _ = handle_request(client, "user-1", posthog.TracingContext {})
                 }
                 0
+            }
+        }
+    }
+}
+
+/// One request: its span, its log records and the steps of its exceptions, linked to the person
+/// and to the trace of the caller. Leave it out, with `logs` and `traces` above, for events alone.
+pub fn handle_request(client: posthog.Client, user_id: str, tracing: posthog.TracingContext) -> bool needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client), posthog.Logs(client) } {
+        // In a `provide` of its own: next to the two above, Blood refuses it as `provider_cycle`.
+        provide { posthog.ExceptionSteps(client) } {
+            provide { posthog.LogsFor(distinct_id: user_id.clone(), session_id: tracing.session_id.clone()) } {
+                let span = std.Log.span_at(.Info, "", tracing.trace, "POST /checkout", [.Str("otel.kind", "server")])
+                defer span.end()
+                std.Log.info("checkout started")
+                checkout(client, user_id, 0)
             }
         }
     }
@@ -125,6 +148,26 @@ test "without PostHog the old checkout is used and nothing fails" {
         let report = client.shutdown()
         assert report.sent == 0 && report.lost == 2
         assert posthog.Test.lost()[0].reason == .Http { status: 503 }
+    }
+}
+
+test "a request has a span, a log record and an exception with its steps, in one trace" {
+    provide { posthog.Test, std.Log.Null } {
+        let client = posthog.Client.new(
+            project_token: "phc_test",
+            logs: posthog.LogsConfig { service_name: "app" },
+            traces: .Some(posthog.TracesConfig {}),
+        )
+        assert !handle_request(client, "user-1", posthog.TracingContext {})
+        assert client.shutdown().is_complete()
+        let spans = posthog.Test.spans()
+        assert spans.len() == 1 && spans[0].name == "POST /checkout" && spans[0].kind == "server"
+        let logs = posthog.Test.logs()
+        assert logs.len() == 1 && logs[0].body == "checkout started" && logs[0].trace_id == spans[0].trace_id
+        let errors = posthog.Test.events_named("$$exception")
+        assert errors.len() == 1 && errors[0].distinct_id == "user-1"
+        assert errors[0].property("$$trace_id") == .Some(.Str { value: spans[0].trace_id.clone() })
+        assert errors[0].property("$$exception_steps").is_some()
     }
 }
 ```

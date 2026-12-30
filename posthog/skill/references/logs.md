@@ -22,6 +22,7 @@ logger.error("payment failed", [.Str("order", "o-7")])
 - `trace`, `debug`, `info`, `warn`, `error`, `fatal`, each with a text and optional `std.log.Field`s: `.Str`, `.Int`, `.Uint`, `.Float`, `.Bool`.
 - Each returns a `posthog.LogCaptured`, as `capture_log` does: `.Queued`, `.Disabled`, `.Blank`, `.Dropped` (by `BeforeSend`) or `.RateLimited`. `is_queued()` is the short form. Where the call is the last line of a block, write `let _ = logger.info(..)`.
 - For the flags and the trace of the request: `client.logger(distinct_id: id, flags: flags.enabled_keys(), trace: .Some(span))`.
+- The settings are those of a `posthog.LoggerContext`, which can be passed whole: `client.logger(posthog.LoggerContext { distinct_id: id })`. A `posthog.LogContext` is something else, the person and session of `posthog.LogsFor`, and is refused here.
 - Make one for each request. Without a person: `client.logger()`.
 - `session_id` is what `posthog.get_session_id()` gives in the browser, sent along with the request. It links the record to the session replay.
 - Keep the text constant and put what varies in fields. One record with many fields for each request beats many small ones.
@@ -97,7 +98,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 
 - Prefer `std.Log` or a logger for new code: printed lines have no fields, person or trace. Use this layer for output that already exists.
 - Everything is still printed. Each line that is not blank is a record, with `stdout` or `stderr` as the attribute `log.iostream`.
-- `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
+- The second argument is a `posthog.StdioLogs`, with the level of `stdout` and of `stderr`. `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
 - A line is sent once it ends, or at `shutdown`. One over 64 KiB becomes several records.
 - Provide a log that prints, such as `log.Stderr`, **outside** this layer when `posthog.Logs` sends its records already, or they arrive twice.
 - **Not captured:** child processes, C code, `dbg` and the message of a trap, which do not go through `std.sys.Stdio`. They need a collector outside the program.
