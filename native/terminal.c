@@ -34,22 +34,28 @@ enum { READ_WRITE = 2, SET_DESCRIPTOR_FLAGS = 2, CLOSE_ON_EXEC = 1, READABLE = 1
 enum { INPUT, OUTPUT, CONTROL, LOCAL };
 typedef union { terminal_flags flags[4]; char bytes[256]; } settings;
 
-// The input and local flags of each open terminal when last seen, by its reading end.
+// The input and local flags of each open terminal, at first and when last seen, by its reading end.
 enum { MAX_READER = 1024 };
-static terminal_flags seen[MAX_READER][2];
+static terminal_flags first[MAX_READER][2], seen[MAX_READER][2];
+
+static int change_real(terminal_flags input, terminal_flags local, const terminal_flags to[2]) {
+    settings real;
+    if (tcgetattr(2, &real) != 0) return 0;
+    real.flags[INPUT] = (real.flags[INPUT] & ~input) | (to[0] & input);
+    real.flags[LOCAL] = (real.flags[LOCAL] & ~local) | (to[1] & local);
+    return tcsetattr(2, 0, &real) == 0;
+}
 
 // A program that turns echo off through stderr to read a password from stdin means the real
 // terminal, so what it changes is changed there too.
 static void copy_changes(int reader) {
-    settings now, real;
+    settings now;
     if (tcgetattr(reader, &now) != 0) return;
-    terminal_flags input = now.flags[INPUT] ^ seen[reader][0], local = now.flags[LOCAL] ^ seen[reader][1];
-    if (!(input | local) || tcgetattr(2, &real) != 0) return;
-    real.flags[INPUT] = (real.flags[INPUT] & ~input) | (now.flags[INPUT] & input);
-    real.flags[LOCAL] = (real.flags[LOCAL] & ~local) | (now.flags[LOCAL] & local);
-    if (tcsetattr(2, 0, &real) != 0) return;
-    seen[reader][0] = now.flags[INPUT];
-    seen[reader][1] = now.flags[LOCAL];
+    terminal_flags to[2] = { now.flags[INPUT], now.flags[LOCAL] };
+    terminal_flags input = to[0] ^ seen[reader][0], local = to[1] ^ seen[reader][1];
+    if (!(input | local) || !change_real(input, local, to)) return;
+    seen[reader][0] = to[0];
+    seen[reader][1] = to[1];
 }
 
 static void copy_size(int to) {
@@ -69,8 +75,8 @@ static int prepare(int reader, char *path, size capacity) {
     settings now, real;
     if (tcgetattr(writer, &now) != 0 || tcgetattr(2, &real) != 0) { close(writer); return -1; }
     now.flags[OUTPUT] &= ~(terminal_flags)POST_PROCESS;
-    now.flags[INPUT] = seen[reader][0] = real.flags[INPUT];
-    now.flags[LOCAL] = seen[reader][1] = real.flags[LOCAL];
+    now.flags[INPUT] = first[reader][0] = seen[reader][0] = real.flags[INPUT];
+    now.flags[LOCAL] = first[reader][1] = seen[reader][1] = real.flags[LOCAL];
     if (tcsetattr(writer, 0, &now) != 0) { close(writer); return -1; }
     copy_size(writer);
     return writer;
@@ -98,4 +104,11 @@ long posthog_terminal_read(int reader, char *into, size capacity, int timeout_ms
     if (count >= 0) return count;
     // Linux fails the read once the last process has closed the terminal.
     return entry.revents & READABLE ? -1 : 0;
+}
+
+// Undoes what a program that crashed may have left, such as no echo.
+void posthog_terminal_restore(int reader) {
+    if (reader < 0 || reader >= MAX_READER) return;
+    terminal_flags input = seen[reader][0] ^ first[reader][0], local = seen[reader][1] ^ first[reader][1];
+    if (input | local) change_real(input, local, first[reader]);
 }

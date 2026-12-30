@@ -147,7 +147,7 @@ if (!windows) {
   const ordinary = await run("ordinary", ["python3", "-c", terminal, process.argv[2]]);
   check("terminal: nothing is lost when the program ends at once", ordinary.status === 7 && ordinary.stderr === "started kept -\r\n", ordinary);
   const hidden = await run("hidden", ["python3", "-c", terminal, process.argv[3], process.argv[2]]);
-  check("terminal: a program can hide what is typed through stderr, and show it again as it ends", hidden.stderr === "started kept -\r\n-echo\r\necho\r\n", hidden);
+  check("terminal: a program can hide what is typed through stderr, and it shows again after a crash", hidden.stderr.startsWith("started kept -\r\n-echo\r\necho\r\nblood trap: ") && !hidden.stderr.includes("left without echo"), hidden);
   const stalled = await run("flood", ["python3", "-c", terminal, process.argv[2]], { STALL: "3" });
   check("terminal: a stopped one loses nothing", stalled.status === 101 && stalled.exceptions[0]?.type === "bounds_check" && stalled.stderr.includes("line-79-0123456789\r\nblood trap: "), { ...stalled, stderr: stalled.stderr.slice(-300) });
   const noTerminal = await run("terminal");

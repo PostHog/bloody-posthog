@@ -8,6 +8,7 @@ priv const TERMINAL_READ_BYTES: u64 = 16 * 1024
 priv shareable extern service Pty {
     fn open(mut reader: i32, @ptr mut path: [u8], capacity: u64) -> i32 = "posthog_terminal_open";
     fn read(reader: i32, @ptr mut into: [u8], capacity: u64, timeout_ms: i32) -> i64 = "posthog_terminal_read";
+    fn restore(reader: i32) = "posthog_terminal_restore";
     fn close(descriptor: i32) -> i32 = "close";
 }
 
@@ -19,6 +20,9 @@ pub layer Terminal: posthog.Terminal needs { Pty } {
     }
     fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> {
         if std.os.target() is .MacOs || std.os.target() is .Linux { read_terminal(reader, mut into, timeout_ns) } else { .Some(0) }
+    }
+    fn restore(reader: i32) {
+        if std.os.target() is .MacOs || std.os.target() is .Linux { Pty.restore(reader) }
     }
     fn close(descriptor: i32) {
         if std.os.target() is .MacOs || std.os.target() is .Linux { let _ = Pty.close(descriptor) }

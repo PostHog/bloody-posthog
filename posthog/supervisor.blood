@@ -13,7 +13,8 @@ priv const HELLO: str = "posthog-supervised "
 priv const POLL_NS: u64 = 100_000_000
 /// Reads after the program ended, for what is left in the pipe.
 priv const MAX_LAST_READS: u64 = 100
-/// The same as `POLL_NS` for a terminal on macOS, which does not tell that the program ended.
+/// The same as `POLL_NS` for a terminal, which does not tell that the program turned echo off to read
+/// a password, nor on macOS that it ended.
 priv const TERMINAL_POLL_NS: u64 = 10_000_000
 
 /// What `supervise` needs besides `Services`. `posthog.native.Live` provides it.
@@ -36,6 +37,8 @@ pub shareable service Terminal default Terminal.None {
     /// terminal open any more, or `None` when nothing came in time. Also passes on a new size, and to
     /// this process's terminal the keyboard settings that the program changed, such as no echo.
     fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
+    /// Gives this process's terminal back the keyboard settings it had before the program.
+    fn restore(reader: i32) {}
     fn close(descriptor: i32);
 }
 
@@ -186,6 +189,7 @@ priv fn start(move command: std.sys.Command, mark: str, marker: str = "1") -> (s
 priv fn close_terminal(terminal: Option<ChildTerminal>) needs { Terminal } {
     let .Some(t) = terminal else { return }
     if t.writer >= 0 { Terminal.close(t.writer) }
+    Terminal.restore(t.reader)
     Terminal.close(t.reader)
 }
 
@@ -347,7 +351,7 @@ priv struct Relay {
 priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { std.sys.Stdio, Terminal } {
     relay.chunk.clear()
     if relay.terminal is .Some(t) {
-        let read = Terminal.read(t.reader, mut relay.chunk, if t.writer < 0 { POLL_NS } else if relay.ended { 0 } else { TERMINAL_POLL_NS })
+        let read = Terminal.read(t.reader, mut relay.chunk, if relay.ended { 0 } else { TERMINAL_POLL_NS })
         if read.is_none() { return read_nothing(mut relay) }
         return read_chunk(mut relay, read ?? 0)
     }

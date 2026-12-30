@@ -52,11 +52,12 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
             if !windows { start(["/bin/sh", "-c", "test -t 2 && echo terminal $$(stty size <&2) >&2 || echo no terminal >&2"]) }
             empty[3]
         },
-        // Hides what is typed, as for a password, through stderr. Says what that did to stdin.
+        // Hides what is typed, as for a password, through stderr. Says what that did to stdin, and
+        // crashes while it is hidden.
         "hidden" => {
-            let show = "sleep 0.4; stty -a | tr ' ;' '\\n\\n' | grep -x -- '-*echo' >&2"
-            if !windows { start(["/bin/sh", "-c", "stty -echo <&2; $show; stty echo <&2; $show; stty -echo <&2; sleep 0.4; stty echo <&2"]) }
-            0
+            let show = "sleep 0.1; stty -a | tr ' ;' '\\n\\n' | grep -x -- '-*echo' >&2"
+            if !windows { start(["/bin/sh", "-c", "stty -echo <&2; $show; stty echo <&2; $show; stty -echo <&2; sleep 0.1"]) }
+            empty[3]
         },
         // A little more than a terminal on macOS holds while nobody reads it.
         "flood" => {

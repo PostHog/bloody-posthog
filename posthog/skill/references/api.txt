@@ -776,6 +776,8 @@ pub shareable service Terminal default Terminal.None {
     /// terminal open any more, or `None` when nothing came in time. Also passes on a new size, and to
     /// this process's terminal the keyboard settings that the program changed, such as no echo.
     fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
+    /// Gives this process's terminal back the keyboard settings it had before the program.
+    fn restore(reader: i32) {}
     fn close(descriptor: i32);
 }
 
