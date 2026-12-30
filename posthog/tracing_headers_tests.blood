@@ -518,3 +518,34 @@ test "the tracing headers of a request itself do not follow a redirect to a host
         }
     }
 }
+
+priv fn batch_with_own(client: Client) needs { Services } {
+    provide { TracingHeaders(client, TracingHeadersConfig { redirects: .Some(.{}) }) } {
+        let request = http.ClientRequest.get("https://a.test/").with_header("X-POSTHOG-DISTINCT-ID", "own") ?? return
+        let _ = http.Client.execute_all([request, http.ClientRequest.get("https://b.test/")], 1)
+    }
+}
+
+/// Sends requests to one host on to the other, and answers the rest.
+priv layer MovedInBatch: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            http.ClientStubCtrl.set_default_reply(.Some(if req.url.contains("a.test") { reply_with(307, "Location", "https://b.test/moved", "") } else { ok("") }))
+            for r in move http.Client.execute_all([copy_request(req)], max_in_flight) { out.push(move r) }
+        }
+        out
+    }
+    ..
+}
+
+test "in a batch a redirect does not take headers to the host of another request" {
+    provide { Fakes, http.Client.Stub(.empty()), MovedInBatch } {
+        let c = Client.new(config())
+        batch_with_own(c)
+        let _ = c.shutdown()
+        let requests = http.ClientStubCtrl.requests()
+        assert [r.url.clone() for r in requests] == ["https://a.test/", "https://b.test/", "https://b.test/moved"]
+        assert tracing_of(0) == "own|||" && tracing_of(2) == "|||"
+    }
+}

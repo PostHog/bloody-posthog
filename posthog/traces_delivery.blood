@@ -8,6 +8,8 @@ priv struct TraceState {
     in_flight: u64 = 0,
     /// The spans that have not ended, by `live_key`.
     live: Map<std.log.SpanContext, LiveSpan> = Map.new(),
+    /// The spans that layers of this client are asking the log underneath to begin now.
+    opening: Vec<Opening> = [],
     /// The most spans in the next request, which a 413 lowers for a while.
     batch_limit: u64,
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.

@@ -80,7 +80,9 @@ priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Se
     if span.ctx is .None {
         if span.parent is .None {
             span.parent = current_span(c)
-            if span.parent is .Some(p) && span.trace_state.is_empty() { span.trace_state = state_of_live(c, p) }
+            if span.parent is .Some(p) && span.trace_state.is_empty() {
+                span.trace_state = if p.is_remote { ActiveSpan.state_of(p) } else { state_of_live(c, p) }
+            }
         }
         span.ctx = .Some(new_span_context(span.parent))
     }
@@ -176,6 +178,10 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
         }
         let began = s.live.len() < config.max_live_spans
         if began { let _ = s.live.insert(key, LiveSpan { data: move data, start_ns: now }) }
+        if !began {
+            let job = std.tasks.job_id()
+            for i in 0..s.opening.len() { if s.opening[i].job == job { s.opening[i].is_refused = true } }
+        }
         let lost = evicted + (if began { 0 } else { 1 })
         let first = lost > 0 && !s.live_warned
         if lost > 0 { s.live_warned = true }
@@ -246,7 +252,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
 /// fields name their own. The log underneath gets the fields alone.
 priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> Option<std.log.SpanOpen>
     needs { std.Log, Services } {
-    let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
+    let (below, is_refused) = begin_below(c, level, target, outer, name, fields)
     // Spans of the HTTP client or `Reporter` would become spans to send, without end.
     let records = !is_outside(c)
     match move below {
@@ -259,7 +265,7 @@ priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<
             .Some(move open)
         },
         .None => {
-            if !records || !wants_span(c, level) { return .None }
+            if !records || is_refused || !wants_span(c, level) { return .None }
             let config = tracing(c) ?? return .None
             let ctx = new_span(outer) ?? return .None
             let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
@@ -268,6 +274,26 @@ priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<
             .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
         },
     }
+}
+
+/// A span that a layer of this client asks the log underneath to begin, on the task `job`.
+@derive(Copy)
+priv struct Opening { job: u64, is_refused: bool = false }
+
+/// Begins the span underneath. Also returns whether a layer there had no room for it and counted it
+/// as lost, which the one above must not do again.
+priv fn begin_below(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> (Option<std.log.SpanOpen>, bool) needs { std.Log } {
+    if !std.Log.enabled(level, target) { return (.None, false) }
+    let job = std.tasks.job_id()
+    c.traces.with { mut s => s.opening.push(Opening { job }) }
+    let below = std.Log.begin_span(level, target, outer, name, fields)
+    let is_refused = c.traces.with { mut s =>
+        // The last one of this task: those that the log underneath added are gone.
+        let i = s.opening.len()
+        while i > 0 && s.opening[i - 1].job != job { i -= 1 }
+        if i == 0 { false } else if s.opening.try_remove(i - 1) is .Some(own) { own.is_refused } else { false }
+    }
+    (move below, is_refused)
 }
 
 /// The parent that the log underneath gave the span, which may not be the one it was asked for.

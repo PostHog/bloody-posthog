@@ -37,6 +37,7 @@ pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend,
     defer leave_request(client, context)
 
     fn active() -> Option<std.log.SpanContext> { span_of_request(root, context) }
+    fn state_of(span: std.log.SpanContext) -> str { state_for(span, context) }
     fn enabled(level: std.log.Level, target: str) -> bool {
         (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
     }

@@ -152,18 +152,26 @@ pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): htt
 }
 
 /// Below `http.Client.Redirects`, which sends the request again for each redirect. `asked` is where
-/// the program itself sent something.
+/// the program itself sent something. Of a batch, the first wave is what it sent, and nothing says
+/// which of the requests a later one belongs to.
 priv layer HeadersOfEachHop(client: Client, config: TracingHeadersConfig, move asked: Vec<str>): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    let is_begun: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_traced(client, config, for_hop(config, asked, req))? }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
-        execute_traced(client, config, [for_hop(config, asked, req) for req in reqs], max_in_flight)
+        if !is_begun.swap(true, .Relaxed) { return execute_traced(client, config, reqs, max_in_flight) }
+        // With one origin there is no doubt.
+        let known = if asked.len() == 1 { asked.clone() } else { [] }
+        execute_traced(client, config, [for_hop(config, known, req) for req in reqs], max_in_flight)
     }
     ..
 }
 
 priv fn origins_of(reqs: [http.ClientRequest]) -> Vec<str> {
     let out: Vec<str> = []
-    for req in reqs { if (try std.url.parse(req.url)) is .Ok(url) { out.push(url.origin()) } }
+    for req in reqs {
+        if (try std.url.parse(req.url)) is .Ok(url) { if !out.contains(url.origin()) { out.push(url.origin()) } }
+    }
     out
 }
 

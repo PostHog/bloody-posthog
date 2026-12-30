@@ -15,6 +15,8 @@ priv struct OpenSpan {
 /// say so for the tasks that are forked inside of them.
 pub shareable service ActiveSpan default ActiveSpan.None {
     fn active() -> Option<std.log.SpanContext>;
+    /// The W3C `tracestate` that came with `span`, the span of a caller. Empty without one.
+    fn state_of(_span: std.log.SpanContext) -> str { "" }
 }
 
 /// A forked task begins outside of every span.

@@ -281,6 +281,8 @@ The public fields, variants and operations of the types above:
 /// say so for the tasks that are forked inside of them.
 pub shareable service ActiveSpan default ActiveSpan.None {
     fn active() -> Option<std.log.SpanContext>;
+    /// The W3C `tracestate` that came with `span`, the span of a caller. Empty without one.
+    fn state_of(_span: std.log.SpanContext) -> str { "" }
 }
 
 /// Sees each event before it is queued, with the defaults and the SDK's own values filled in.

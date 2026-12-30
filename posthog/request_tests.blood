@@ -239,7 +239,7 @@ priv fn redacted_request(c: Client) needs { Services, std.Log } {
             let nested = json(r#"{"email":"a@example.com"}"#)
             let _ = c.capture_log(LogRecord.new("nested").with("$$exception_list", nested))
             let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested))
-            let _ = c.capture(Event.new("user-1", "$$exception").with("$$exception_list", json(r#"[{"type":"Own","value":"v","email":"a@example.com"}]"#)))
+            let _ = c.capture(Event.new("user-1", "$$exception").with("$$exception_list", json(r#"[{"type":"Own","value":"v","email":"a@example.com","more":{"value":"secret","type":"t"},"mechanism":{"handled":true,"value":"secret"}}]"#)))
             let _ = c.capture(named("Nested").with("$$exception_list", nested))
             let _ = c.add_span_event("sent", [.Str("email", "a@example.com"), .Str("ok", "event")])
             let _ = c.add_span_link(new_span_context(), [.Str("email", "a@example.com")])
@@ -262,7 +262,7 @@ test "Redact removes what it names from everything that is sent" {
         assert e.property("list") == .Some(json(r#"[{"ok":["in a list"]}]"#)) && e.property("$$set") == .Some(json(r#"{"ok":"person"}"#)) && e.property("Email").is_some()
         let list = std.json.encode(error.property("$$exception_list").unwrap_or(.Null))
         assert list.contains("\"value\":\"failed\"") && error.property("value").is_none()
-        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_list").unwrap_or(.Null)) == r#"[{"type":"Own","value":"v"}]"#
+        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_list").unwrap_or(.Null)) == r#"[{"type":"Own","value":"v","more":{"type":"t"},"mechanism":{"handled":true}}]"#
         let steps = std.json.encode(error.property("$$exception_steps").unwrap_or(.Null))
         assert steps.contains("\"ok\":\"step\"")
         assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.links.len() == 1 && span.attribute("ok").is_some()
@@ -317,6 +317,7 @@ test "a BeforeSend layer that ends with `..` passes on the rest" {
 
 priv fn request_with_state(c: Client, tracing: TracingContext) needs { Services, std.Log, std.tasks.Tasks } {
     provide { Request(c, tracing) } {
+        let _ = c.capture_span(SpanRecord.new("early", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }))
         scope {
             let task = fork { std.Log.with_span("task") {} }
             std.tasks.Task.join_ok(move task)
@@ -336,7 +337,7 @@ test "the spans of a request have the tracestate of its caller" {
         let c = traced_client()
         request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
         let _ = c.shutdown()
-        assert ["${s.name}:${s.trace_state}" for s in Test.spans()] == ["task:vendor=abc", "db:vendor=abc", "read:vendor=abc", "GET /:vendor=abc", "other:"]
+        assert ["${s.name}:${s.trace_state}" for s in Test.spans()] == ["early:vendor=abc", "task:vendor=abc", "db:vendor=abc", "read:vendor=abc", "GET /:vendor=abc", "other:"]
     }
 }
 
@@ -377,5 +378,26 @@ test "a request of the program to itself does not change the span that sent it" 
         call_itself(c)
         let _ = c.shutdown()
         assert Test.spans().len() == 1 && Test.spans()[0].events.is_empty() && Test.spans()[0].status == "unset"
+    }
+}
+
+priv fn too_many(c: Client) needs { Services, std.Log } {
+    provide { Traces(c) } {
+        provide { Request(c, distinct_id: "user-1") } {
+            let one = std.Log.span("one")
+            let two = std.Log.span("two")
+            assert one.is_active() && !two.is_active()
+            two.end()
+            one.end()
+        }
+    }
+}
+
+test "a span without room is lost once, however many layers there are" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_live_spans: 1 }))
+        too_many(c)
+        let _ = c.shutdown()
+        assert Test.lost_spans() == [SpanLoss { count: 1, reason: .TooManyOpenSpans }] && Test.spans().len() == 1
     }
 }
