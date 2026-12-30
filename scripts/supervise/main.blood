@@ -47,6 +47,16 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
             for i in 0..1024 { hog.push(Vec.filled<u8>(1 << 20, (i % 200 + 1).to_u8())) }
             hog.len().to_u8()
         },
+        // What a program can tell of its stderr. The shell keeps the status for the end.
+        "terminal" => {
+            if !windows { start(["/bin/sh", "-c", "test -t 2 && echo terminal $$(stty size <&2) >&2 || echo no terminal >&2"]) }
+            empty[3]
+        },
+        // A little more than a terminal on macOS holds while nobody reads it.
+        "flood" => {
+            for i in 0..80 { std.sys.Stdio.eprintln("line-$i-0123456789") }
+            empty[3]
+        },
         "caught" => {
             report([posthog.Event.exception(PayError.Declined)])
             0
@@ -56,6 +66,20 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
             0
         },
         _ => 7,
+    }
+}
+
+fn log_a_step(crash: posthog.CrashContext) needs { std.sys.Env, std.sys.Fs, posthog.Services } {
+    let client = posthog.Client.new(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", runtime: .Some(.Client))
+    log_checkout(client, crash)
+    let _ = client.shutdown()
+}
+
+fn log_checkout(client: posthog.Client, crash: posthog.CrashContext) needs { std.sys.Fs, posthog.Services } {
+    provide { std.Log.Null } {
+        provide { posthog.LogExceptions(client) } {
+            provide { posthog.CrashSteps(client, crash) } { std.Log.info("checkout started", [.Uint("items", 3)]) }
+        }
     }
 }
 
@@ -105,6 +129,7 @@ pub fn main() -> u8 fails { PayError } {
                     crash.add_step("opened cart")
                     crash.add_step("paying ☃")
                     if std.sys.Env.var("WITH_CONTEXT") == .Some("clear") { crash.clear() }
+                    if std.sys.Env.var("WITH_CONTEXT") == .Some("logs") { log_a_step(crash) }
                     run()?
                 }
             }

@@ -1,0 +1,43 @@
+namespace posthog.native
+
+priv const MAX_TERMINAL_PATH: u64 = 128
+priv const TERMINAL_READ_BYTES: u64 = 16 * 1024
+
+/// The calls behind `Terminal`.
+@target(os: "macos", os: "linux")
+priv shareable extern service Pty {
+    fn open(mut reader: i32, @ptr mut path: [u8], capacity: u64) -> i32 = "posthog_terminal_open";
+    fn read(reader: i32, @ptr mut into: [u8], capacity: u64, timeout_ms: i32) -> i64 = "posthog_terminal_read";
+    fn close(descriptor: i32) -> i32 = "close";
+}
+
+/// Gives a supervised program a terminal as its stderr on macOS and Linux when this process has
+/// one, and does nothing elsewhere.
+pub layer Terminal: posthog.Terminal needs { Pty } {
+    fn open() -> Option<posthog.ChildTerminal> {
+        if std.os.target() is .MacOs || std.os.target() is .Linux { open_terminal() } else { .None }
+    }
+    fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> {
+        if std.os.target() is .MacOs || std.os.target() is .Linux { read_terminal(reader, mut into, timeout_ns) } else { .Some(0) }
+    }
+    fn close(descriptor: i32) {
+        if std.os.target() is .MacOs || std.os.target() is .Linux { let _ = Pty.close(descriptor) }
+    }
+}
+
+priv fn open_terminal() -> Option<posthog.ChildTerminal> needs { Pty } {
+    let path = Vec.filled<u8>(MAX_TERMINAL_PATH, 0)
+    let reader: i32 = -1
+    let writer = Pty.open(mut reader, mut path.view_of_mut(), MAX_TERMINAL_PATH)
+    if writer < 0 { return .None }
+    let end = std.bytes.find_byte(path, 0, path.len(), 0)
+    .Some(posthog.ChildTerminal { path: std.text.from_utf8_lossy(path.view_of()[..end]), reader, writer })
+}
+
+priv fn read_terminal(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> needs { Pty } {
+    let chunk = Vec.filled<u8>(TERMINAL_READ_BYTES, 0)
+    let count = Pty.read(reader, mut chunk.view_of_mut(), TERMINAL_READ_BYTES, (timeout_ns / 1_000_000).to_i32())
+    if count < 0 { return .None }
+    into.push_bytes(chunk.view_of()[..count.to_u64()])
+    .Some(count.to_u64())
+}

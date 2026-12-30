@@ -106,6 +106,12 @@ for (const how of ["trap", "failure", "abort"]) {
 await run("trap", [process.argv[2]], { WITH_CONTEXT: "clear" });
 check("logout clears the person and steps", events.length === 1 && events[0].options?.process_person_profile === false &&
   !("$exception_steps" in events[0].properties), events);
+if (!windows) {
+  await run("trap", [process.argv[2]], { WITH_CONTEXT: "logs" });
+  const steps = events[0]?.properties.$exception_steps;
+  check("log records are crash steps", events.length === 1 && steps?.length === 3 && steps[2].$message === "checkout started" &&
+    steps[2].items === 3 && steps[2].$level === "info", events);
+}
 await run("ordinary", [process.argv[2]], { WITH_CONTEXT: "yes" });
 check("ordinary exit discards crash context", events.length === 0, events);
 
@@ -115,6 +121,35 @@ const quiet = await run("trap", [process.argv[2]], { [windows ? "Blood_Backtrace
 check("trap with backtraces turned off: the backtrace is still printed", quiet.status === 101 && quiet.stderr.includes("backtrace:"), quiet);
 const noisy = await run("noisy");
 check("noisy: a process left behind does not hold up the report", noisy.status === 101 && noisy.exceptions.length === 1 && noisy.seconds < 25, noisy);
+
+// Runs a program with a terminal of 91 columns as its stderr, and prints what arrives there, after
+// STALL seconds in which nobody reads it, as after Ctrl-S.
+const terminal = `
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+reader, writer = pty.openpty()
+fcntl.ioctl(writer, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 91, 0, 0))
+program = subprocess.Popen(sys.argv[1:], stderr=writer)
+time.sleep(float(os.environ.get("STALL", "0")))
+ended = False
+while True:
+    if select.select([reader], [], [], 0.05)[0]: sys.stderr.buffer.write(os.read(reader, 65536))
+    elif ended: break
+    else: ended = program.poll() is not None
+sys.exit(program.wait())`;
+if (!windows) {
+  for (const [name, command] of [["terminal", [process.argv[2]]], ["wrapped terminal", [process.argv[3], process.argv[2]]]]) {
+    const seen = await run("terminal", ["python3", "-c", terminal, ...command], { POSTHOG_PROJECT_TOKEN: "phc_test" });
+    check(`${name}: the program has one of the same size, and its crash is reported once`, seen.status === 101 && seen.exceptions.length === 1 &&
+      seen.exceptions[0].type === "bounds_check" && seen.exceptions[0].stacktrace?.frames.length > 1 &&
+      seen.stderr.startsWith("started kept -\r\nterminal 33 91\r\nblood trap: ") && !seen.stderr.includes("\r\r"), seen);
+  }
+  const ordinary = await run("ordinary", ["python3", "-c", terminal, process.argv[2]]);
+  check("terminal: nothing is lost when the program ends at once", ordinary.status === 7 && ordinary.stderr === "started kept -\r\n", ordinary);
+  const stalled = await run("flood", ["python3", "-c", terminal, process.argv[2]], { STALL: "3" });
+  check("terminal: a stopped one loses nothing", stalled.status === 101 && stalled.exceptions[0]?.type === "bounds_check" && stalled.stderr.includes("line-79-0123456789\r\nblood trap: "), { ...stalled, stderr: stalled.stderr.slice(-300) });
+  const noTerminal = await run("terminal");
+  check("a pipe stays a pipe", noTerminal.stderr.includes("no terminal\n") && noTerminal.exceptions.length === 1, noTerminal);
+}
 
 // A signal is passed on. Windows has none, and ends both.
 const stopped = await stop([process.argv[2]]);
@@ -147,6 +182,12 @@ if (process.argv.includes("--oom")) {
   // A program without a supervisor of its own. The wrapper refuses the mock server's plain HTTP.
   const plain = await run("const hog = []; for (;;) hog.push(Buffer.alloc(1 << 20, 1));", service(wrapper, process.execPath, "-e"));
   check("posthog-supervise reports a program that ran out of memory", plain.stderr.includes("1 event(s) lost") && plain.stderr.includes("http_not_allowed"), plain);
+  // Linux ends every process of the group, as Kubernetes asks for, except the supervisor.
+  const group = 'echo 1 > "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.oom.group" && exec "$0" "$@"';
+  for (const [name, command] of [["group oom", [supervised]], ["wrapped group oom", [wrapper, supervised]]]) {
+    const seen = await run("oom", service("-p", "OOMPolicy=continue", "sh", "-c", group, ...command));
+    check(`${name}: one exception is reported`, seen.status === 137 && seen.exceptions.length === 1 && seen.exceptions[0].type === "OutOfMemory", seen);
+  }
   const calm = await run("ignored", service(wrapper, "/usr/bin/true"));
   check("posthog-supervise reports nothing for one that did not", calm.status === 0 && calm.stderr === "", calm);
   const killed = await run("kill", service(supervised));

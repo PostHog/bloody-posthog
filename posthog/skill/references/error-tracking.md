@@ -83,8 +83,8 @@ pub fn main() -> u8 {
 - Events still queued in the program at the crash are lost. With `run` those are the last few seconds.
 - By default the report has no person or steps. Put what is true for the whole program in `defaults`.
 - On Linux with control groups v2, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. Other `SIGKILL`s are not reported, unless another process of the same control group ran out of memory in about the ten seconds before.
-- **Kubernetes kills the whole container by default, the first copy too, so nothing is reported.** The kubelet setting `singleProcessOOMKill: true` changes that. systemd's `OOMPolicy=kill` does the same as Kubernetes, but is not its default.
-- The program's stderr is a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
+- **Kubernetes kills the whole container by default, the first copy too, so nothing is reported.** Two things change that: a container that runs as root with the capability `SYS_RESOURCE`, with which the first copy protects itself, or the kubelet setting `singleProcessOOMKill: true`. Ask the user before adding a capability. With systemd's `OOMPolicy=kill`, which is not its default, the report may be lost.
+- On macOS and Linux the program's stderr is a terminal when that of the first copy is, and otherwise a pipe. On Windows it is always a pipe, so tools that check for a terminal turn colors off. `BLOOD_BACKTRACE` is removed.
 - On Windows a crash is an exception such as `EXCEPTION_ACCESS_VIOLATION`, with the status 101. Ending the first copy ends the second too.
 - Do not call it on WebAssembly.
 
@@ -92,7 +92,17 @@ For a **single-user process** on macOS or Linux only, `posthog.supervise_with_co
 
 - `crash.set_user("user-1")` starts over with that distinct id and no steps. `crash.clear()` on logout forgets both; so does a blank id or one over 1024 UTF-8 bytes.
 - `crash.add_step("Opened cart")` records a timestamped message, with or without a user. Blank or oversized messages are ignored. The newest 32 KiB go into `$exception_steps`.
-- Never use it to identify a request: the context is process-wide. No client events or logs are copied. Use only safe text and opaque ids. The supervisor's `BeforeSend` can still redact the report.
+- `posthog.CrashSteps(client, crash)` makes `std.Log` records of `info` and above steps too, with their fields. Its client needs `runtime: .Some(.Client)`; on a server client it records nothing and warns once. Provide it inside `LogExceptions`, not in the same `provide`:
+
+```blood
+fn run_app(client: posthog.Client, crash: posthog.CrashContext) needs { posthog.Services, std.Log, std.sys.Fs } {
+    provide { posthog.LogExceptions(client) } {
+        provide { posthog.CrashSteps(client, crash) } { std.Log.info("opened cart") }
+    }
+}
+```
+
+- Never use it to identify a request: the context is process-wide. No client events are copied, and logs only by `CrashSteps`. Use only safe text and opaque ids. The supervisor's `BeforeSend` can still redact the report.
 - Each update writes synchronously to a private file in `/tmp` unlinked before use. If setup fails, crashes are still reported without context. Helpers using the context need `std.sys.Fs`, and `add_step` also needs `std.sys.Clock`.
 
 To report crashes of a program you cannot change, build `posthog-supervise` from a checkout of the SDK and put it in front:

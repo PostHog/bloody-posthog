@@ -13,14 +13,46 @@ priv const HELLO: str = "posthog-supervised "
 priv const POLL_NS: u64 = 100_000_000
 /// Reads after the program ended, for what is left in the pipe.
 priv const MAX_LAST_READS: u64 = 100
+/// The same as `POLL_NS` for a terminal on macOS, which does not tell that the program ended.
+priv const TERMINAL_POLL_NS: u64 = 10_000_000
 
 /// What `supervise` needs besides `Services`. `posthog.native.Live` provides it.
-pub bundle SupervisorServices = { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, Environment }
+pub bundle SupervisorServices = { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, Environment, Terminal }
 
 /// Changes this process's environment variables, which takes a call into the operating system.
 /// The `posthog.native` package has the layer.
 pub shareable service Environment {
     fn unset(name: str);
+}
+
+/// A terminal for the stderr of the supervised program, so that it still sees one when this
+/// process has one. Without it, that stderr is a pipe. `posthog.native.Live` has the layer for
+/// macOS and Linux.
+pub shareable service Terminal default Terminal.None {
+    /// Opens a terminal of the size of the one that is this process's stderr, or returns `None`
+    /// when that is not a terminal.
+    fn open() -> Option<ChildTerminal>;
+    /// Appends what the program wrote to `into` and returns how much, 0 when nothing has the
+    /// terminal open any more, or `None` when nothing came in time. Also passes on a new size.
+    fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
+    fn close(descriptor: i32);
+}
+
+/// The two ends of a terminal that `Terminal.open` made, as file descriptors.
+pub struct ChildTerminal {
+    /// Where the program opens it.
+    pub path: str,
+    pub reader: i32,
+    /// Keeps its settings until the program has it open, and on macOS what the program wrote last.
+    /// -1 once closed.
+    pub writer: i32,
+}
+
+/// No terminal: the program's stderr is a pipe.
+pub layer Terminal.None: Terminal {
+    fn open() -> Option<ChildTerminal> { .None }
+    fn read(_reader: i32, mut _into: std.bytes.Bytes, _timeout_ns: u64) -> Option<u64> { .Some(0) }
+    fn close(_descriptor: i32) {}
 }
 
 /// Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash
@@ -46,13 +78,13 @@ pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } f
 /// Runs the program in a copy and returns its status, or `None` when this process is to run it.
 priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
     let .Some((ended, held)) = watch_copy("1") else { return .None }
-    defer close_signals(move held)
+    defer let_go(move held)
     report_exit(move config, ended.exit, ended.stderr, ended.greeting, ended.oom_killed)
     .Some(exit_status(ended.exit))
 }
 
 /// The marker is `1`, or the random name of the private crash context file.
-priv fn watch_copy(marker: str) -> Option<(Ended, Option<std.sys.SignalWatcher>)> needs { Services, SupervisorServices } {
+priv fn watch_copy(marker: str) -> Option<(Ended, Held)> needs { Services, SupervisorServices } {
     if std.os.target() is .Wasm { return .None }
     if std.sys.Env.var(SUPERVISED).is_some() {
         greet()
@@ -61,12 +93,13 @@ priv fn watch_copy(marker: str) -> Option<(Ended, Option<std.sys.SignalWatcher>)
     let wrapped = std.sys.Env.var(WRAPPED).is_some()
     Environment.unset(WRAPPED)
     let kills = count_oom_kills()
-    let child = start_copy(marker) ?? return .None
+    let (child, terminal) = start_copy(marker) ?? return .None
+    let score = survive_group_kill(kills)
     // Tells the wrapper to leave the report to this process.
     if wrapped { std.sys.Stdio.eprintln("$HELLO${address_text(std.sys.Process.pid().to_u64())}") }
     let signals = open_signals()
-    let ended = watch(move child, signals, move kills)
-    let held: Option<std.sys.SignalWatcher> = if ended.oom_killed { move signals } else { close_signals(move signals); .None }
+    let ended = watch(move child, move terminal, signals, move kills)
+    let held = hold(move signals, ended.oom_killed, move score)
     .Some((move ended, move held))
 }
 
@@ -78,15 +111,16 @@ priv fn watch_copy(marker: str) -> Option<(Ended, Option<std.sys.SignalWatcher>)
 pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let kills = count_oom_kills()
-    let child = start(std.sys.argv_command(command), WRAPPED, .Capture)?
+    let (child, terminal) = start(std.sys.argv_command(command), WRAPPED)?
+    let score = survive_group_kill(kills)
     let pid = child.pid().to_u64()
     let signals = open_signals()
     // The operating system only knows the load address while the program is still running.
     let image = StackTrace.program_image(child.pid())
-    let ended = watch(move child, signals, move kills, .Some(pid))
-    let held: Option<std.sys.SignalWatcher> = if ended.oom_killed { move signals } else { close_signals(move signals); .None }
+    let ended = watch(move child, move terminal, signals, move kills, .Some(pid))
+    let held = hold(move signals, ended.oom_killed, move score)
     let status = report_program(move config, pid, move ended, move image)
-    close_signals(move held)
+    let_go(move held)
     status
 }
 
@@ -111,14 +145,15 @@ priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
     std.sys.Stdio.eprintln("$HELLO${address_text(address)}")
 }
 
-priv fn start_copy(marker: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn start_copy(marker: str) -> (std.sys.IoChild, Option<ChildTerminal>) needs { std.sys.Process, std.sys.Env, Terminal } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = std.os.args()
-    start(move command, SUPERVISED, .Capture, marker)?
+    start(move command, SUPERVISED, marker)?
 }
 
-/// Starts `command` with `mark` set in its environment.
-priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Stream, marker: str = "1") -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+/// Starts `command` with `mark` set in its environment. Its stderr is the terminal returned with it,
+/// or else its pipe.
+priv fn start(move command: std.sys.Command, mark: str, marker: str = "1") -> (std.sys.IoChild, Option<ChildTerminal>) needs { std.sys.Process, std.sys.Env, Terminal } fails { std.sys.IoError } {
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
@@ -128,6 +163,31 @@ priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Str
     }
     env.push("$mark=$marker")
     command.env = .Some(env)
+    let terminal = Terminal.open()
+    let stderr: std.sys.Stream = if terminal is .Some(t) { .File { path: t.path.clone(), append: true } } else { .Capture }
+    let child = try { spawn(command, move stderr)? } catch {
+        e => {
+            close_terminal(terminal)
+            fail e
+        },
+    }
+    let .Some(t) = terminal else { return (move child, .None) }
+    // Linux then says when the program has ended. macOS would drop what this process has not read
+    // about a second after that, which a stopped terminal (Ctrl-S) can cause.
+    if !(std.os.target() is .MacOs) {
+        Terminal.close(t.writer)
+        t.writer = -1
+    }
+    (move child, .Some(t))
+}
+
+priv fn close_terminal(terminal: Option<ChildTerminal>) needs { Terminal } {
+    let .Some(t) = terminal else { return }
+    if t.writer >= 0 { Terminal.close(t.writer) }
+    Terminal.close(t.reader)
+}
+
+priv fn spawn(command: std.sys.Command, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr, reset_sigpipe: false,
         // On Windows a group ends with the process that made it. Without one, stopping this process,
@@ -150,8 +210,27 @@ priv fn open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals 
     try { .Some(std.sys.Signals.open(watched_signals())?) } catch { std.sys.IoError { .. } => .None }
 }
 
-/// Call it after the report of an out-of-memory kill and not before: systemd answers such a kill
-/// with a `SIGTERM` to what is left of the service, which is this process.
+/// What this process keeps until the crash is reported.
+priv linear struct Held {
+    signals: Option<std.sys.SignalWatcher>,
+    /// See `survive_group_kill`. Linux may still be ending the group when the copy is gone.
+    score: Option<str>,
+}
+
+/// Keeps the signals only after an out-of-memory kill, which systemd answers with a `SIGTERM` to
+/// what is left of the service: this process.
+priv fn hold(move signals: Option<std.sys.SignalWatcher>, oom_killed: bool, move score: Option<str>) -> Held needs { std.sys.Signals } {
+    if oom_killed { return Held { signals: move signals, score: move score } }
+    close_signals(move signals)
+    Held { signals: .None, score: move score }
+}
+
+priv fn let_go(move held: Held) needs { std.sys.Signals, std.sys.Fs } {
+    let Held { signals, score } = move held
+    if score is .Some(previous) { let _ = set_oom_score(previous) }
+    close_signals(move signals)
+}
+
 priv fn close_signals(move signals: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
     if move signals is .Some(watcher) {
         // One that is still waiting would end this process before it returns the status.
@@ -161,9 +240,9 @@ priv fn close_signals(move signals: Option<std.sys.SignalWatcher>) needs { std.s
 }
 
 /// Passes the copy's stderr on, and signals to it, until it ends.
-priv fn watch(move child: std.sys.IoChild, signals: Option<std.sys.SignalWatcher>, move kills: OomKills, expected: Option<u64> = .None) -> Ended
+priv fn watch(move child: std.sys.IoChild, move terminal: Option<ChildTerminal>, signals: Option<std.sys.SignalWatcher>, move kills: OomKills, expected: Option<u64> = .None) -> Ended
     needs { SupervisorServices, std.sys.Clock } {
-    let relay = Relay { expected }
+    let relay = Relay { expected, terminal: move terminal }
     let exit: Option<std.sys.Exit> = .None
     let open = true
     while exit.is_none() {
@@ -179,11 +258,13 @@ priv fn watch(move child: std.sys.IoChild, signals: Option<std.sys.SignalWatcher
     let oom_killed = exit == .Some(.Signal { number: 9 }) && oom_kills_rose(kills)
     // Bounded, because a process that the copy started may write forever.
     relay.idle = 0
+    relay.ended = true
     for _ in 0..MAX_LAST_READS {
         if !open || relay.idle > 0 { break }
         open = read_some(mut child, mut relay)
     }
     finish_relay(mut relay)
+    close_terminal(relay.terminal)
     let ended = exit.unwrap_or(.Unknown)
     release(move child)
     Ended { exit: ended, stderr: std.text.from_utf8_lossy(relay.kept), greeting: relay.greeting, oom_killed }
@@ -246,27 +327,45 @@ priv fn forward(watcher: std.sys.SignalWatcher, pid: u32) needs { std.sys.Signal
 priv struct Relay {
     /// The only number to wait for, when others may be greeted too.
     expected: Option<u64> = .None,
+    /// Where to read from instead of the pipe.
+    terminal: Option<ChildTerminal> = .None,
     kept: std.bytes.Bytes = std.bytes.Bytes.new(),
     chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Bytes held back while they may still be the greeting.
     held: std.bytes.Bytes = std.bytes.Bytes.new(),
     greeted: bool = false,
     greeting: Option<u64> = .None,
+    /// What the program wrote is all there, and a terminal has no more to wait for.
+    ended: bool = false,
     /// Reads in a row that found nothing.
     idle: u64 = 0,
 }
 
 /// Returns whether there may be more.
-priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { std.sys.Stdio } {
+priv fn read_some(mut child: std.sys.IoChild, mut relay: Relay) -> bool needs { std.sys.Stdio, Terminal } {
     relay.chunk.clear()
+    if relay.terminal is .Some(t) {
+        let read = Terminal.read(t.reader, mut relay.chunk, if t.writer < 0 { POLL_NS } else if relay.ended { 0 } else { TERMINAL_POLL_NS })
+        if read.is_none() { return read_nothing(mut relay) }
+        return read_chunk(mut relay, read ?? 0)
+    }
     let count = try { child.read_stderr_within(mut relay.chunk, POLL_NS)? } catch {
         std.sys.IoError { kind, .. } => {
-            relay.idle = relay.idle + 1
-            // A greeting arrives whole, so this is only text that starts like one.
-            pass_all(mut relay)
+            let _ = read_nothing(mut relay)
             return kind == .TimedOut
         },
     }
+    read_chunk(mut relay, count)
+}
+
+priv fn read_nothing(mut relay: Relay) -> bool needs { std.sys.Stdio } {
+    relay.idle = relay.idle + 1
+    // A greeting arrives whole, so this is only text that starts like one.
+    pass_all(mut relay)
+    true
+}
+
+priv fn read_chunk(mut relay: Relay, count: u64) -> bool needs { std.sys.Stdio } {
     relay.idle = 0
     if count == 0 { return false }
     relay_chunk(mut relay)

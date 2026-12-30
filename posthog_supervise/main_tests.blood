@@ -2,7 +2,7 @@ namespace posthog_supervise
 
 priv bundle Fakes = {
     posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.StackTrace.None, posthog.OsInfo.None,
-    KeepsEnvironment, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture,
+    KeepsEnvironment, posthog.Terminal.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture,
     std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Signals.Live,
 }
 

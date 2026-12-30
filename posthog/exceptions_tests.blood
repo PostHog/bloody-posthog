@@ -260,6 +260,47 @@ test "a kill for memory is one that Linux counted in the last seconds" {
     }
 }
 
+test "a kill in a control group below is not the program's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/app\n")?
+        put_oom_kills("/app", 3)?
+        std.sys.write_text("/sys/fs/cgroup/app/memory.events.local", "oom_kill 1\n")?
+        let kills = count_oom_kills()
+        put_oom_kills("/app", 4)?
+        assert !oom_kills_rose(kills)
+        std.sys.write_text("/sys/fs/cgroup/app/memory.events.local", "oom_kill 2\n")?
+        assert oom_kills_rose(kills)
+    }
+}
+
+test "the supervisor protects itself only where Linux kills the whole group" {
+    for (own, above, expected) in [("0", "0", "0"), ("1", "0", "-1000"), ("0", "1", "-1000")] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.write_text("/proc/self/cgroup", "0::/pod/app\n")?
+            put_oom_kills("/pod/app", 0)?
+            std.sys.write_text("/sys/fs/cgroup/pod/app/memory.oom.group", "$own\n")?
+            std.sys.write_text("/sys/fs/cgroup/pod/memory.oom.group", "$above\n")?
+            // A write in place leaves what is longer, unlike in `/proc`.
+            std.sys.write_text(OOM_SCORE, "0")?
+            let previous = survive_group_kill(count_oom_kills())
+            assert std.sys.Fs.read_text(OOM_SCORE)? == expected
+            assert previous == (if expected == "0" { .None } else { .Some("0") })
+        }
+    }
+}
+
+test "without the score file the supervisor stays as it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/\n")?
+        put_oom_kills("", 0)?
+        std.sys.write_text("/sys/fs/cgroup/memory.oom.group", "1\n")?
+        assert survive_group_kill(count_oom_kills()).is_none()
+    }
+}
+
 test "a kill while the count could not be read is not taken for a recent one" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/proc/self")?
@@ -409,10 +450,11 @@ test "the end of another program is reported without this program's image" {
 
 test "a watched program is told so, and always prints its backtrace" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Env.Test, std.sys.SystemProcess } {
+    provide { std.sys.Env.Test, std.sys.SystemProcess, Terminal.None } {
         std.sys.Env.Test.set("BLOOD_BACKTRACE", "7")
-        let watched = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), WRAPPED, .Inherit)?
-        assert exit_status(watched.wait()?) == 11
+        let (watched, terminal) = start(std.sys.argv_command(["/bin/sh", "-c", "exit \"$${BLOOD_BACKTRACE:-1}$$POSTHOG_WRAPPED\""]), WRAPPED)?
+        let exit = watched.wait()?
+        assert terminal.is_none() && exit_status(exit) == 11
     }
 }
 
