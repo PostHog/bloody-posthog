@@ -322,6 +322,11 @@ test "a trap on Windows is put on the frame of its function" {
     let trap = "bounds_check in demo:demo.work at main.blood:4"
     assert trap_frames(trap, "  #0 __blood_trap_bounds + 0x4 (0x10)\n  #1 demo_demo.work + 0x20 (0x20)\n  #2 mainCRTStartup + 0x9 (0x30)\n")
         == "0x10 __blood_trap_bounds system, 0x20 demo.work main.blood:4, 0x30 mainCRTStartup system"
+    // Without the PDB file nothing tells the frames of the runtime from the others.
+    let frames = last_report("blood trap: $trap\nbacktrace:\n  #0 a.exe+0x10 (0x10)\n  #1 a.exe+0x20 (0x20)\n", "blood trap: ").map({ move r => r.1.clone() }) ?? []
+    place_trap(mut frames, "bounds_check", "demo:demo.work", "main.blood:4")
+    assert [f.address for f in frames] == [0x10, 0x10, 0x20]
+    assert frames[0].function == "demo.work" && frames[0].line == 4 && frames[0].inline && !frames[1].inline && frames[1].function.is_empty()
 }
 
 test "an uncaught failure is read by name" {

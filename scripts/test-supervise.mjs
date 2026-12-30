@@ -95,8 +95,10 @@ function checkWindowsStack(name, event) {
     offsets.every((offset) => offset > 0n && offset < BigInt(image?.image_size ?? 0)), { image, frames });
   const found = spawnSync("llvm-symbolizer", ["--relative-address", "--no-inlines", "--functions=linkage", `--obj=${process.argv[2]}`, ...offsets.map((offset) => `0x${offset.toString(16)}`)], { encoding: "utf8" });
   const functions = (found.stdout ?? "").split(/\r?\n\r?\n/).filter(Boolean).map((block) => block.split(/\r?\n/)[0]);
-  console.log(`  ${image?.image_vmaddr} loaded at ${image?.image_addr}\n${(found.stdout ?? String(found.error)).replace(/^/gm, "    ")}`);
-  check(`${name}: the PDB file names the program's functions`, functions.length === frames.length && functions.some((f) => f.includes("supervised.")), { functions, error: String(found.error), stderr: found.stderr });
+  const [main, run] = ["main", "run"].map((f) => functions.findIndex((found) => found.includes(`supervised_supervised.${f}`)));
+  // PostHog lists the innermost frame last. That of a caught error is where it was captured.
+  check(`${name}: the PDB file names the program's functions`, functions.length === frames.length && main >= 0 && run === main + 1 &&
+    (!/^caught( |$)/.test(name) || run === functions.length - 1), { functions, error: String(found.error), stderr: found.stderr });
 }
 
 const cases = [
@@ -157,6 +159,10 @@ if (windows) {
   for (const how of ["caught", "trap"]) {
     await run(how, [alone]);
     checkWindowsStack(`${how} without the PDB file`, events[0]);
+    if (how === "trap") {
+      const site = events[0]?.properties.$exception_list[0].stacktrace?.frames.at(-1);
+      check("trap without the PDB file: its function, file and line are kept", site?.function === "supervised.run" && site.filename.endsWith("main.blood") && site.lineno > 0 && site.inline, site);
+    }
     const seen = await run(how, [unnamed]);
     check(`${how} without a PDB record: reported without addresses`, seen.exceptions.length === 1 && !events[0].properties.$debug_images &&
       !JSON.stringify(seen.exceptions).includes("instruction_addr") && (how === "trap" || !seen.exceptions[0].stacktrace), events);
