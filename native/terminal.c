@@ -5,7 +5,7 @@ extern int isatty(int fd);
 extern int posix_openpt(int flags);
 extern int grantpt(int fd);
 extern int unlockpt(int fd);
-extern char *ptsname(int fd);
+extern int ptsname_r(int fd, char *into, size capacity);
 extern int open(const char *path, int flags, ...);
 extern int close(int fd);
 extern int fcntl(int fd, int command, ...);
@@ -41,12 +41,7 @@ static void copy_size(int to) {
 static int prepare(int reader, char *path, size capacity) {
     fcntl(reader, SET_DESCRIPTOR_FLAGS, CLOSE_ON_EXEC);
     if (grantpt(reader) != 0 || unlockpt(reader) != 0) return -1;
-    const char *name = ptsname(reader);
-    if (!name) return -1;
-    size length = 0;
-    while (name[length]) length++;
-    if (length >= capacity) return -1;
-    for (size i = 0; i <= length; i++) path[i] = name[i];
+    if (ptsname_r(reader, path, capacity) != 0) return -1;
     int writer = open(path, READ_WRITE | NO_CONTROLLING_TERMINAL);
     if (writer < 0) return -1;
     fcntl(writer, SET_DESCRIPTOR_FLAGS, CLOSE_ON_EXEC);

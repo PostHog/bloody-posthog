@@ -287,6 +287,8 @@ test "the supervisor protects itself only where Linux kills the whole group" {
             let previous = survive_group_kill(count_oom_kills())
             assert std.sys.Fs.read_text(OOM_SCORE)? == expected
             assert previous == (if expected == "0" { .None } else { .Some("0") })
+            // The first call undoes it, not one that found it done.
+            if expected == "-1000" { assert survive_group_kill(count_oom_kills()).is_none() }
         }
     }
 }

@@ -592,7 +592,7 @@ pub fn main() -> u8 {
 Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events.local` of the control group (`memory.events` before Linux 5.2), rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in about the ten seconds before a `kill -9`, the report is wrong. There is no report:
 
 - When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. There are two ways around it:
-  - Run the container as root with the capability `SYS_RESOURCE`. The first copy then protects itself, by lowering its own `oom_score_adj` to -1000, and reports the kill. The program is not protected. For another user the added capability has no effect.
+  - Run the container as root with the capability `SYS_RESOURCE`. The first copy then protects itself, by lowering its own `oom_score_adj` to -1000, and reports the kill. The program is not protected, unless your code calls `supervise_program` for a second one while the first runs. For another user the added capability has no effect.
   - The kubelet setting `singleProcessOOMKill: true` makes the kernel kill only one process.
 - With systemd's `OOMPolicy=kill`, which is not the default, the report may be lost even with that capability, because systemd ends the first copy itself.
 - With control groups v1, and on macOS and Windows, where nothing says why the program was killed.

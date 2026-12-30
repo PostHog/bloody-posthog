@@ -107,7 +107,8 @@ priv fn watch_copy(marker: str) -> Option<(Ended, Held)> needs { Services, Super
 /// the program, looked up on `PATH`, and its arguments. Returns the program's status, and fails
 /// only when it cannot be started.
 ///
-/// Leaves the report to a program that calls `supervise` itself.
+/// Leaves the report to a program that calls `supervise` itself. Run one program at a time in a
+/// process: see "Out of memory" in the README.
 pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8
     needs { Services, SupervisorServices } fails { std.sys.IoError } {
     let kills = count_oom_kills()
