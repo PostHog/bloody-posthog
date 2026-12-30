@@ -1,0 +1,205 @@
+/// One span that has ended: what `Client.capture_span` takes and `BeforeSend` sees.
+namespace posthog
+
+/// What a span stands for, from the point of view of this program.
+@derive(Copy, Eq, Show)
+pub enum SpanKind {
+    /// Work inside the program.
+    Internal,
+    /// Answers a request.
+    Server,
+    /// Sends a request.
+    Client,
+    /// Puts a message in a queue.
+    Producer,
+    /// Handles a message of a queue.
+    Consumer,
+}
+
+/// Something that happened during a span.
+priv struct SpanEvent { name: str, time_ns: u64, attributes: Vec<Entry>, dropped: u32 = 0 }
+
+/// A span of the same or another trace that this one has to do with.
+priv struct SpanLink { ctx: std.log.SpanContext, attributes: Vec<Entry>, dropped: u32 = 0 }
+
+/// One span that has ended, with times of your own, for `Client.capture_span`. Around work that the
+/// program does now, `std.Log.with_span` inside the `Request` or `Traces` layer is simpler.
+///
+///     let _ = client.capture_span(
+///         posthog.SpanRecord.new("import", began, ended).with_kind(.Consumer).with("rows", 3u64)
+///     )
+///
+/// `BeforeSend.before_send_span` gets one too. It can read the ids and not change them, because
+/// other spans name them as their parent.
+pub struct SpanRecord {
+    /// `None` until the span is captured, for one that got no `with_context`.
+    priv ctx: Option<std.log.SpanContext> = .None,
+    priv parent: Option<std.log.SpanContext> = .None,
+    priv trace_state: str = "",
+    priv name: str,
+    priv kind: SpanKind = .Internal,
+    priv start_ns: u64 = 0,
+    priv end_ns: u64 = 0,
+    priv attributes: Vec<Entry> = [],
+    priv dropped_attributes: u32 = 0,
+    priv events: Vec<SpanEvent> = [],
+    priv dropped_events: u32 = 0,
+    priv links: Vec<SpanLink> = [],
+    priv dropped_links: u32 = 0,
+    priv status: std.log.SpanStatus = .Unset,
+    priv status_message: str = "",
+}
+
+/// A span that is captured inside the open span of its task, unless `with_parent` or
+/// `with_context` says otherwise. Keep the name constant: PostHog groups by it.
+pub fn SpanRecord.new(name: str, start: std.time.Timestamp, end: std.time.Timestamp) -> SpanRecord {
+    SpanRecord { name: name.clone(), start_ns: unix_ns(start), end_ns: unix_ns(end) }
+}
+
+/// The ids of a new span inside `parent`, or in a trace of its own without one. Give them to a
+/// record with `with_context`, when other spans need them as their parent before it has ended.
+///
+///     let whole = posthog.new_span_context()
+///     let part = posthog.SpanRecord.new("read", began, ended).with_parent(whole)
+pub fn new_span_context(parent: Option<std.log.SpanContext> = .None) -> std.log.SpanContext needs { std.sys.Clock, std.sys.Random } {
+    // An id is only refused when it is 0.
+    loop { if new_span(parent) is .Some(ctx) { return ctx } }
+}
+
+priv fn unix_ns(at: std.time.Timestamp) -> u64 { std.num.max(at.ns, 0).to_u64() }
+
+/// Sets the ids of the span itself, such as those of `new_span_context`.
+pub fn SpanRecord.with_context(move s: SpanRecord, context: std.log.SpanContext) -> SpanRecord {
+    s.ctx = .Some(context)
+    s
+}
+/// Sets the span around this one, which gives a record without `with_context` its trace.
+pub fn SpanRecord.with_parent(move s: SpanRecord, parent: std.log.SpanContext) -> SpanRecord {
+    s.parent = .Some(parent)
+    s
+}
+/// Sets the W3C `tracestate` that belongs to the trace.
+pub fn SpanRecord.with_trace_state(move s: SpanRecord, trace_state: str) -> SpanRecord {
+    s.trace_state = trace_state.clone()
+    s
+}
+/// Sets the kind, which is `Internal` without it.
+pub fn SpanRecord.with_kind(move s: SpanRecord, kind: SpanKind) -> SpanRecord {
+    s.kind = kind
+    s
+}
+/// Sets how the work went, and for an `Error` what went wrong.
+pub fn SpanRecord.with_status(move s: SpanRecord, status: std.log.SpanStatus, message: str = "") -> SpanRecord {
+    s.status = status
+    s.status_message = if status == .Error { message.clone() } else { "" }
+    s
+}
+/// Adds something that happened during the span.
+pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord {
+    s.events.push(SpanEvent { name: name.clone(), time_ns: unix_ns(at), attributes: copy_entries(attributes.entries) })
+    s
+}
+/// Adds a link to another span, such as the one that put this message in the queue.
+pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord {
+    s.links.push(SpanLink { ctx: to, attributes: copy_entries(attributes.entries) })
+    s
+}
+/// Sets each of `attributes`, also numbers that are not finite.
+pub fn SpanRecord.with_attributes(move s: SpanRecord, attributes: LogAttributes) -> SpanRecord {
+    for e in attributes.entries { put_entry(mut s.attributes, e.key, e.value.clone()) }
+    s
+}
+/// Says how many attributes, events and links another tracer left out already.
+pub fn SpanRecord.with_dropped_counts(move s: SpanRecord, attributes: u32, events: u32, links: u32) -> SpanRecord {
+    s.dropped_attributes = attributes
+    s.dropped_events = events
+    s.dropped_links = links
+    s
+}
+
+/// The name.
+pub fn SpanRecord.name(s: SpanRecord) -> str { s.name.clone() }
+/// Replaces the name.
+pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord {
+    s.name = name.clone()
+    s
+}
+/// `internal`, `server`, `client`, `producer` or `consumer`.
+pub fn SpanRecord.kind(s: SpanRecord) -> str { kind_name(s.kind) }
+/// `unset`, `ok` or `error`.
+pub fn SpanRecord.status(s: SpanRecord) -> str { status_name(s.status) }
+/// What went wrong, for a span that says so.
+pub fn SpanRecord.status_message(s: SpanRecord) -> str { s.status_message.clone() }
+/// Replaces what went wrong, for a span with the status `error`. An empty text removes it.
+pub fn SpanRecord.with_status_message(move s: SpanRecord, message: str) -> SpanRecord {
+    if s.status == .Error { s.status_message = message.clone() }
+    s
+}
+/// The trace, as 32 hexadecimal digits. To keep a share of all traces, decide by this id, so that
+/// the spans of one trace stay together. Empty before the span is captured, without `with_context`.
+pub fn SpanRecord.trace_id(s: SpanRecord) -> str { if s.ctx is .Some(ctx) { ctx.trace_id.to_hex() } else { "" } }
+/// The span, as 16 hexadecimal digits. Empty like `trace_id`.
+pub fn SpanRecord.span_id(s: SpanRecord) -> str { if s.ctx is .Some(ctx) { ctx.span_id.to_hex() } else { "" } }
+/// The span around it, as 16 hexadecimal digits, or `None` for the first span of a trace.
+pub fn SpanRecord.parent_span_id(s: SpanRecord) -> Option<str> {
+    if s.parent is .Some(p) { .Some(p.span_id.to_hex()) } else { .None }
+}
+/// How long the span took, in nanoseconds.
+pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64 { std.u64.saturating_sub(s.end_ns, s.start_ns) }
+/// An attribute's value.
+pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<std.json.Value> { entry_value(s.attributes, key) }
+/// Sets an attribute, from any `std.Json` value. A list or an object arrives as its JSON text,
+/// which is how PostHog stores it, and `null` removes the attribute.
+pub fn SpanRecord.with<T: std.Json>(move s: SpanRecord, key: str, value: T) -> SpanRecord {
+    match log_value(value) {
+        .Null => { let _ = take_entry(mut s.attributes, key) },
+        found => put_entry(mut s.attributes, key, found.clone()),
+    }
+    s
+}
+/// Removes an attribute, also from the events and links of the span, such as
+/// `exception.stacktrace`.
+pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord {
+    let _ = take_entry(mut s.attributes, key)
+    for i in 0..s.events.len() { let _ = take_entry(mut s.events[i].attributes, key) }
+    for i in 0..s.links.len() { let _ = take_entry(mut s.links[i].attributes, key) }
+    s
+}
+/// Removes the events of the span.
+pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord {
+    s.events = []
+    s
+}
+
+/// In the order of their numbers in OTLP, which start at 1.
+priv const KINDS: [(SpanKind, str); 5] = [
+    (.Internal, "internal"), (.Server, "server"), (.Client, "client"), (.Producer, "producer"), (.Consumer, "consumer"),
+]
+
+priv fn kind_name(kind: SpanKind) -> str {
+    match kind { .Internal => "internal", .Server => "server", .Client => "client", .Producer => "producer", .Consumer => "consumer" }
+}
+
+priv fn kind_of(name: str) -> Option<SpanKind> {
+    let wanted = std.text.ascii_lower_str(name.trim())
+    for (kind, known) in KINDS { if known == wanted { return .Some(kind) } }
+    .None
+}
+
+priv fn status_name(status: std.log.SpanStatus) -> str { match status { .Unset => "unset", .Ok => "ok", .Error => "error" } }
+
+/// Adds the fields of a span. `otel.kind` is its kind instead.
+priv fn put_span_fields(mut s: SpanRecord, fields: [std.log.Field]) {
+    for field in fields {
+        if field.key() == KIND_FIELD {
+            if field is .Str(_, name) { if kind_of(name) is .Some(kind) { s.kind = kind; continue } }
+        }
+        put_entry(mut s.attributes, field.key().to_owned(), field_value(field))
+    }
+}
+
+priv fn field_entries(fields: [std.log.Field]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for field in fields { put_entry(mut out, field.key().to_owned(), field_value(field)) }
+    out
+}

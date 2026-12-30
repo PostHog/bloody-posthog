@@ -11,9 +11,20 @@ priv struct OpenSpan {
     is_below: bool,
 }
 
+/// The span that a forked task belongs to while it has none open itself. `Request` and `LogSpan`
+/// say so for the tasks that are forked inside of them.
+pub shareable service ActiveSpan default ActiveSpan.None {
+    fn active() -> Option<std.log.SpanContext>;
+}
+
+/// A forked task begins outside of every span.
+pub layer ActiveSpan.None: ActiveSpan {
+    fn active() -> Option<std.log.SpanContext> { .None }
+}
+
 /// Begins a span for a layer over `std.Log`, in the log underneath when that keeps spans.
 priv fn open_span(c: Client, level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen>
-    needs { std.Log, std.sys.Clock, std.sys.Random } {
+    needs { std.Log, std.sys.Clock, std.sys.Random, ActiveSpan } {
     let outer = if parent is .Some { parent } else { current_span(c) }
     let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
     match move below {
@@ -37,8 +48,8 @@ priv fn close_span(c: Client, move open: std.log.SpanOpen, status: std.log.SpanS
     else { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
-/// The innermost open span of this task.
-priv fn current_span(c: Client) -> Option<std.log.SpanContext> { active_span(c.spans, .None) }
+/// The innermost open span of this task, or the one that it was forked in.
+priv fn current_span(c: Client) -> Option<std.log.SpanContext> needs { ActiveSpan } { active_span(c.spans, ActiveSpan.active()) }
 
 priv fn active_span(spans: std.sync.Mutex<OpenSpans>, inherited: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
     let job = std.tasks.job_id()

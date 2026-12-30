@@ -145,7 +145,7 @@ priv fn manual_checkout(client: Client) needs { std.Log, Services } {
 }
 
 test "BeforeSend sees the steps and fields, and can remove them" {
-    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(config())
         log_checkout(c)
         manual_checkout(c)
@@ -221,7 +221,7 @@ priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.T
 
 test "a background flush goes idle although its reporter and HTTP client log errors" {
     let refusals = [reply(401, "") for _ in 0..100u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
         let c = Client.new(Config { flush_at: 1, flush_interval_ms: 20, ..config() })
         log_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1

@@ -1,14 +1,14 @@
 namespace posthog
 
 /// What a function that captures or flushes needs. `Live` provides it.
-pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace, OsInfo }
+pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace, OsInfo, ActiveSpan }
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
 /// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
 ///
 /// Errors have no stack trace, and `supervise` is not provided for. Both need the `posthog.native`
 /// package, whose `posthog.native.Live` takes the place of this bundle.
-pub bundle Live = { http.Client.Host, tls.Unaudited, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files }
+pub bundle Live = { http.Client.Host, tls.Unaudited, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files, ActiveSpan.None }
 
 priv struct State {
     queue: std.VecDeque<Queued>,
@@ -22,6 +22,9 @@ priv struct State {
     outside: Vec<u64> = [],
     /// A request layer is forwarding these tasks' records to the log underneath it.
     forwarding: Vec<u64> = [],
+    /// `Logs` or `Request` sends the record that these tasks pass to the log underneath, so nothing
+    /// there sends it again.
+    echoing: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
     /// Events that PostHog accepted, and events lost while sending, since the client was made.
@@ -141,7 +144,7 @@ pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, s
         project_token: token,
         host,
         logs: std.sync.Mutex.new(LogState { queue: std.VecDeque.new<QueuedLog>(), batch_limit: config.logs.max_batch_size }),
-        traces: std.sync.Mutex.new(TraceState { queue: std.VecDeque.new<otel.SpanData>(), batch_limit: span_batch }),
+        traces: std.sync.Mutex.new(TraceState { queue: std.VecDeque.new<SpanRecord>(), batch_limit: span_batch }),
         config: move config,
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },

@@ -342,16 +342,10 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
         (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
-        if !client.enabled || log_level(level) < client.config.logs.layer_min_level { return }
-        // Logged by the HTTP client or `Reporter`: see `call_out`.
-        if is_outside(client) { return }
-        let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
-        if !blank(target) { put_entry(mut record.context, "log_target", text_value(target)) }
-        let span = if ctx is .Some { ctx } else { current_span(client) }
-        if span is .Some(found) { record = record.with_trace(found) }
-        // Sending here would wait for the network, and for itself when the HTTP client logs.
-        if submit_log(client, move record) == .Queued { let _ = wake_background(client, .Logs) }
+        let sends = wants_record(client, level)
+        if std.Log.enabled(level, target) { pass_below(client, level, target, ctx, msg, fields, sends, false) }
+        if !sends || is_echo(client) { return }
+        queue_record(client, level, target, if ctx is .Some { ctx } else { current_span(client) }, msg, fields, TracingContext {})
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         open_span(client, level, target, parent, name, fields)
@@ -359,15 +353,53 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { close_span(client, move open, status, fields) }
 }
 
+/// Queues a record of `std.Log`, about the person and the session of `context` unless it names its own.
+priv fn queue_record(c: Client, level: std.log.Level, target: str, span: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], context: TracingContext) needs { Services } {
+    let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
+        .with_distinct_id(context.distinct_id).with_session_id(context.session_id)
+    if !blank(target) { put_entry(mut record.context, "log_target", text_value(target)) }
+    if span is .Some(found) { record = record.with_trace(found) }
+    // Sending here would wait for the network, and for itself when the HTTP client logs.
+    if submit_log(c, move record) == .Queued { let _ = wake_background(c, .Logs) }
+}
+
+/// Whether the layers send a record of `level`. Not one of the HTTP client or `Reporter`: see `call_out`.
+priv fn wants_record(c: Client, level: std.log.Level) -> bool {
+    c.enabled && log_level(level) >= c.config.logs.layer_min_level && !is_outside(c)
+}
+
+/// Whether a layer above sends the record that this task passes on now.
+priv fn is_echo(c: Client) -> bool { c.state.with { mut s => s.echoing.contains(std.tasks.job_id()) } }
+
+/// Hands a record to the log underneath. What the layer above sends itself, as a log record or as
+/// an exception, the layers of the same client below do not send again.
+priv fn pass_below(c: Client, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], sent: bool, captured: bool) needs { std.Log } {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        if sent { s.echoing.push(job) }
+        if captured { s.forwarding.push(job) }
+    }
+    std.Log.emit(level, target, ctx, msg, fields)
+    c.state.with { mut s =>
+        if sent { forget_job(mut s.echoing, job) }
+        if captured { forget_job(mut s.forwarding, job) }
+    }
+}
+
+priv fn forget_job(mut jobs: Vec<u64>, job: u64) { if jobs.find_index({ id => id == job }) is .Some(i) { let _ = jobs.try_remove(i) } }
+
 /// Carries a span into the tasks forked inside this layer. Provide it inside `Logs`, around
-/// the work that shares the span. An explicit context or a span opened inside wins.
+/// the work that shares the span. An explicit context or a span opened inside wins. Exceptions and
+/// `TracingHeaders` in those tasks have the span too.
 ///
 ///     let span = std.Log.span("checkout")
 ///     provide { posthog.LogSpan(span.context()) } { run_tasks() }
 ///     span.end()
-pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { std.Log } {
+pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log, ActiveSpan needs { std.Log, ActiveSpan } {
     let spans: std.sync.Mutex<OpenSpans> = std.sync.Mutex.new<OpenSpans>(OpenSpans {})
 
+    fn active() -> Option<std.log.SpanContext> { if context is .Some { context } else { ActiveSpan.active() } }
+    fn enabled(level: std.log.Level, target: str) -> bool { std.Log.enabled(level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let active = if ctx is .Some { ctx } else { active_span(spans, context) }
         std.Log.emit(level, target, active, msg, fields)
@@ -382,7 +414,6 @@ pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { st
         let _ = pop_span(spans, open.ctx)
         std.Log.end_span(move open, status, fields)
     }
-    ..
 }
 
 /// Wraps the `std.Log` underneath and links every record to the person and the session of

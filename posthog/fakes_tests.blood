@@ -55,7 +55,7 @@ priv fn reply_with(status: u16, name: str, value: str, body: str) -> http.StubRe
 
 priv fn config() -> Config { Config { project_token: "phc_test", disable_geoip: false, compression: .None } }
 
-priv bundle Fakes = { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
+priv bundle Fakes = { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test }
 
 priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } {
     let requests = http.ClientStubCtrl.requests()

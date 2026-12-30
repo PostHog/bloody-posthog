@@ -115,7 +115,7 @@ priv fn send_once(c: Client, pipe: Pipe, url: str, body: [u8], request_id: str, 
     let sdk = "$LIB_NAME/$LIB_VERSION"
     try {
         let request = http.ClientRequest.post(url)
-            .with_header("Content-Type", if pipe == .Traces { "application/x-protobuf" } else { "application/json" })?
+            .with_header("Content-Type", "application/json")?
             .with_header("User-Agent", sdk)?
             .with_header("PostHog-Sdk-Info", sdk)?
             .with_bytes_body(body.to_vec())

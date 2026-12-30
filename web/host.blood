@@ -23,7 +23,7 @@ priv const FAILED_TIMEOUT: i32 = -2
 priv const FAILED_URL: i32 = -3
 
 /// What a browser `main` or export provides instead of `posthog.Live`.
-pub bundle Live = { Browser, Clock, Random, Env, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, posthog.OsInfo.None, std.tasks.PoolTasks }
+pub bundle Live = { Browser, Clock, Random, Env, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, posthog.OsInfo.None, posthog.ActiveSpan.None, std.tasks.PoolTasks }
 
 /// The time of the JavaScript host.
 pub layer Clock: std.sys.Clock needs { Browser } {

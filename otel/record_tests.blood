@@ -1,0 +1,29 @@
+namespace posthog.otel
+
+test "a span of the otel package arrives whole" {
+    provide { posthog.Test } {
+        let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+        let caller = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+        let span = tracer.start_span("charge", .Client, .Some(otel.TraceContext { span: caller }), 1_000)
+        span.set_int("retries", 2)
+        span.set_str("provider", "stripe")
+        span.set_float("ratio", std.f64.NAN)
+        let samples: Vec<f64> = [0.5, std.f64.INFINITY]
+        span.set_attribute("samples", .FloatArray(samples))
+        span.set_status(.Error("insufficient funds"))
+        span.add_event("exception", 1_500, [otel.Attribute.str("exception.type", "CardDeclined")])
+        let ids = span.context.span
+        let .Some(done) = span.finish(2_000) else { fail NotFound {} }
+        done.links.push(otel.Link { context: otel.TraceContext { span: caller }, attributes: [otel.Attribute.str("why", "queued by")] })
+        let client = posthog.Client.new(project_token: "phc_test", traces: .Some(posthog.TracesConfig {}))
+        assert client.capture_span(record(done)).is_queued()
+        assert client.shutdown().is_complete()
+        let s = posthog.Test.spans()[0].clone()
+        assert s.name == "charge" && s.kind == "client" && s.status == "error" && s.status_message == "insufficient funds"
+        assert s.trace_id == caller.trace_id.to_hex() && s.span_id == ids.span_id.to_hex() && s.parent_span_id == caller.span_id.to_hex()
+        assert s.start.ns == 1_000 && s.end.ns == 2_000
+        assert std.json.encode(s.attributes) == r#"{"retries":2,"provider":"stripe","ratio":"NaN","samples":"[0.5,\"Infinity\"]"}"#
+        assert s.events.len() == 1 && s.events[0].timestamp.ns == 1_500 && std.json.encode(s.events[0].attributes) == r#"{"exception.type":"CardDeclined"}"#
+        assert s.links.len() == 1 && s.links[0].span_id == caller.span_id.to_hex()
+    }
+}

@@ -1,0 +1,156 @@
+/// Spans as the JSON of OpenTelemetry, OTLP/HTTP, and the limits that they have to fit.
+namespace posthog
+
+/// The value as PostHog stores it: a list or an object is its JSON text.
+priv fn flat_value(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { .. } | .Object { .. } => {
+            let out = std.bytes.Bytes.new()
+            push_value(mut out, value)
+            text_value(std.text.from_utf8_lossy(out))
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Cuts a text off after `max` bytes, between two characters.
+priv fn cut_text(value: std.json.Value, max: u64) -> std.json.Value {
+    if value is .Str { value: text } {
+        if text.len() > max { return .Str { value: cut(text, max) } }
+    }
+    value.clone()
+}
+
+/// The attributes within the limits, and how many that cost. The earliest win. The ids that link a
+/// span to a person and a session are left out of the limits: part of an id could be the id of
+/// someone else.
+priv fn bounded(attributes: Vec<Entry>, max: u64, max_length: u64) -> (Vec<Entry>, u32) {
+    let kept: Vec<Entry> = []
+    let dropped: u32 = 0
+    let limit = max
+    for a in attributes {
+        if a.key.is_empty() || a.value is .Null { continue }
+        let is_id = a.key == DISTINCT_ID || a.key == SESSION_ID
+        if is_id { limit = limit.saturating_add(1) }
+        if kept.len() >= limit { dropped = dropped.saturating_add(1); continue }
+        let value = flat_value(a.value)
+        kept.push(Entry { key: a.key.clone(), value: if is_id { move value } else { cut_text(value, max_length) } })
+    }
+    (kept, dropped)
+}
+
+/// Makes the span fit the limits, and repairs what would make PostHog refuse its whole request.
+priv fn fit_span(mut s: SpanRecord, config: TracesConfig, now_ns: u64) {
+    if blank(s.name) { s.name = "unknown" }
+    if s.start_ns > MAX_TIME_NS { s.start_ns = now_ns }
+    if s.end_ns > MAX_TIME_NS { s.end_ns = now_ns }
+    s.end_ns = std.num.max(s.start_ns, s.end_ns)
+    let max_length = config.max_attribute_value_length
+    s.status_message = cut(s.status_message, max_length)
+    let (attributes, dropped) = bounded(s.attributes, config.max_attributes_per_span, max_length)
+    s.attributes = attributes
+    s.dropped_attributes = s.dropped_attributes.saturating_add(dropped)
+    if s.events.len() > config.max_events_per_span {
+        s.dropped_events = s.dropped_events.saturating_add((s.events.len() - config.max_events_per_span).to_u32())
+        while s.events.len() > config.max_events_per_span { let _ = s.events.try_pop() }
+    }
+    for i in 0..s.events.len() {
+        if blank(s.events[i].name) { s.events[i].name = "unknown" }
+        if s.events[i].time_ns > MAX_TIME_NS { s.events[i].time_ns = now_ns }
+        let (kept, lost) = bounded(s.events[i].attributes, MAX_PART_ATTRIBUTES, max_length)
+        s.events[i].attributes = kept
+        s.events[i].dropped = s.events[i].dropped.saturating_add(lost)
+    }
+    if s.links.len() > MAX_LINKS {
+        s.dropped_links = s.dropped_links.saturating_add((s.links.len() - MAX_LINKS).to_u32())
+        while s.links.len() > MAX_LINKS { let _ = s.links.try_pop() }
+    }
+    for i in 0..s.links.len() {
+        let (kept, lost) = bounded(s.links[i].attributes, MAX_PART_ATTRIBUTES, max_length)
+        s.links[i].attributes = kept
+        s.links[i].dropped = s.links[i].dropped.saturating_add(lost)
+    }
+}
+
+priv fn cut(text: str, max: u64) -> str { if text.len() > max { text[0..text.floor_char_boundary(max)].clone() } else { text.clone() } }
+
+priv fn traces_envelope(resource: Vec<Entry>, spans: Vec<SpanRecord>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + spans.len() * 512)
+    out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":")
+    push_attributes(mut out, resource)
+    out.push_str("},\"scopeSpans\":[{\"scope\":{")
+    push_text_field(mut out, "name", LIB_NAME)
+    out.push_byte(',')
+    push_text_field(mut out, "version", LIB_VERSION)
+    out.push_str("},\"spans\":[")
+    let first = true
+    for s in spans {
+        let .Some(ctx) = s.ctx else { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_span_json(mut out, s, ctx)
+    }
+    out.push_str("]}]}]}")
+    out
+}
+
+priv fn push_span_json(mut out: std.bytes.Bytes, s: SpanRecord, ctx: std.log.SpanContext) {
+    out.push_byte('{')
+    push_ids(mut out, ctx)
+    if s.parent is .Some(p) { out.push_byte(','); push_text_field(mut out, "parentSpanId", p.span_id.to_hex()) }
+    if !s.trace_state.is_empty() { out.push_byte(','); push_text_field(mut out, "traceState", s.trace_state) }
+    out.push_str(",\"flags\":${wire_flags(ctx.flags, if s.parent is .Some(p) { p.is_remote } else { false })},")
+    push_text_field(mut out, "name", s.name)
+    let kind: u64 = match s.kind { .Internal => 1, .Server => 2, .Client => 3, .Producer => 4, .Consumer => 5 }
+    out.push_str(",\"kind\":$kind,\"startTimeUnixNano\":\"${s.start_ns}\",\"endTimeUnixNano\":\"${s.end_ns}\",\"attributes\":")
+    push_attributes(mut out, s.attributes)
+    push_dropped(mut out, "droppedAttributesCount", s.dropped_attributes)
+    if !s.events.is_empty() {
+        out.push_str(",\"events\":[")
+        for i in 0..s.events.len() {
+            out.push_str(if i > 0 { ",{" } else { "{" })
+            out.push_str("\"timeUnixNano\":\"${s.events[i].time_ns}\",")
+            push_text_field(mut out, "name", s.events[i].name)
+            out.push_str(",\"attributes\":")
+            push_attributes(mut out, s.events[i].attributes)
+            push_dropped(mut out, "droppedAttributesCount", s.events[i].dropped)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    push_dropped(mut out, "droppedEventsCount", s.dropped_events)
+    if !s.links.is_empty() {
+        out.push_str(",\"links\":[")
+        for i in 0..s.links.len() {
+            out.push_str(if i > 0 { ",{" } else { "{" })
+            push_ids(mut out, s.links[i].ctx)
+            out.push_str(",\"flags\":${wire_flags(s.links[i].ctx.flags, s.links[i].ctx.is_remote)},\"attributes\":")
+            push_attributes(mut out, s.links[i].attributes)
+            push_dropped(mut out, "droppedAttributesCount", s.links[i].dropped)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    push_dropped(mut out, "droppedLinksCount", s.dropped_links)
+    match s.status {
+        .Unset => (),
+        .Ok => out.push_str(",\"status\":{\"code\":1}"),
+        .Error => {
+            out.push_str(",\"status\":{\"code\":2")
+            if !s.status_message.is_empty() { out.push_byte(','); push_text_field(mut out, "message", s.status_message) }
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+}
+
+priv fn push_ids(mut out: std.bytes.Bytes, ctx: std.log.SpanContext) {
+    push_text_field(mut out, "traceId", ctx.trace_id.to_hex())
+    out.push_byte(',')
+    push_text_field(mut out, "spanId", ctx.span_id.to_hex())
+}
+
+priv fn push_dropped(mut out: std.bytes.Bytes, key: str, count: u32) { if count > 0 { out.push_str(",\"$key\":$count") } }
+
+/// The W3C flags, and OpenTelemetry's bits for a parent that is known to be in another service.
+priv fn wire_flags(flags: u8, is_remote: bool) -> u32 { flags.to_u32() | 0x100 | (if is_remote { 0x200u32 } else { 0 }) }

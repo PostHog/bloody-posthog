@@ -279,6 +279,11 @@ priv layer Moved: http.Client needs { http.Client, http.ClientStubCtrl } {
         http.ClientStubCtrl.set_default_reply(.Some(if first { reply_with(307, "Location", "https://b.test/", "") } else { ok("") }))
         http.Client.open(req)?
     }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let first = reqs.any({ r => r.url.contains("a.test") })
+        http.ClientStubCtrl.set_default_reply(.Some(if first { reply_with(307, "Location", "https://b.test/", "") } else { ok("") }))
+        http.Client.execute_all(reqs, max_in_flight)
+    }
     ..
 }
 
@@ -295,5 +300,26 @@ test "a redirect to another host does not take the headers along" {
         let _ = c.shutdown()
         assert http.ClientStubCtrl.requests()[1].url.starts_with("https://b.test")
         assert tracing_of(0) == "user-1|s-1||00-$TRACE-$SPAN-01" && tracing_of(1) == "|||"
+    }
+}
+
+priv fn call_with_redirects(client: Client, all_at_once: bool) needs { Services } {
+    let config = TracingHeadersConfig { context: inbound(), tracing_headers: ["a.test"], trace_propagation_targets: ["a.test"], redirects: .Some(.{}) }
+    provide { TracingHeaders(client, config) } {
+        if all_at_once { let _ = http.Client.execute_all([http.ClientRequest.get("https://a.test/")], 1) } else { get("https://a.test/") }
+    }
+}
+
+test "TracingHeaders follows redirects itself, and decides for each host" {
+    for all_at_once in [false, true] {
+        for disabled in [false, true] {
+            provide { Fakes, http.Client.Stub(.empty()), Moved } {
+                let c = Client.new(Config { disabled, ..config() })
+                call_with_redirects(c, all_at_once)
+                let _ = c.shutdown()
+                assert http.ClientStubCtrl.requests().len() == 2 && http.ClientStubCtrl.requests()[1].url.starts_with("https://b.test")
+                assert tracing_of(0) == (if disabled { "|||" } else { "user-1|s-1||00-$TRACE-$SPAN-01" }) && tracing_of(1) == "|||"
+            }
+        }
     }
 }

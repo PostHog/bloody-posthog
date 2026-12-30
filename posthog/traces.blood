@@ -1,208 +1,14 @@
-/// PostHog's distributed tracing: the spans of `std.Log`, and those of Blood's `otel` package.
+/// PostHog's distributed tracing: the spans of `std.Log`, and those that a program describes itself.
 namespace posthog
 
 /// PostHog reads times as signed 64-bit nanoseconds, and refuses the whole request for a later one.
 priv const MAX_TIME_NS: u64 = 0x7fff_ffff_ffff_ffff
 priv const DAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000
 /// OpenTelemetry's default for the attributes of one event or link, and for the links of a span.
-priv const MAX_PART_ATTRIBUTES: u32 = 128
+priv const MAX_PART_ATTRIBUTES: u64 = 128
 priv const MAX_LINKS: u64 = 128
 /// The field that sets a span's kind, as other OpenTelemetry bridges for logs name it.
 priv const KIND_FIELD: str = "otel.kind"
-
-/// One span that has ended, as `BeforeSend.before_send_span` sees it. Its ids can be read and not
-/// changed, because other spans name them as their parent.
-pub struct SpanRecord { priv data: otel.SpanData }
-
-/// The name.
-pub fn SpanRecord.name(s: SpanRecord) -> str { s.data.name.clone() }
-/// Replaces the name.
-pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord {
-    s.data.name = name.clone()
-    s
-}
-/// `internal`, `server`, `client`, `producer`, `consumer` or `unspecified`.
-pub fn SpanRecord.kind(s: SpanRecord) -> str { kind_name(s.data.kind) }
-/// `unset`, `ok` or `error`.
-pub fn SpanRecord.status(s: SpanRecord) -> str { status_name(s.data.status) }
-/// What went wrong, for a span of the `otel` package that says so.
-pub fn SpanRecord.status_message(s: SpanRecord) -> str { status_text(s.data.status) }
-/// Replaces what went wrong, for a span with the status `error`. An empty text removes it.
-pub fn SpanRecord.with_status_message(move s: SpanRecord, message: str) -> SpanRecord {
-    if s.data.status is .Error(_) { s.data.status = .Error(message.clone()) }
-    s
-}
-/// The trace, as 32 hexadecimal digits. To keep a share of all traces, decide by this id, so that
-/// the spans of one trace stay together.
-pub fn SpanRecord.trace_id(s: SpanRecord) -> str { s.data.context.span.trace_id.to_hex() }
-/// The span, as 16 hexadecimal digits.
-pub fn SpanRecord.span_id(s: SpanRecord) -> str { s.data.context.span.span_id.to_hex() }
-/// The span around it, as 16 hexadecimal digits, or `None` for the first span of a trace.
-pub fn SpanRecord.parent_span_id(s: SpanRecord) -> Option<str> {
-    if s.data.parent_span_id is .Some(id) { .Some(id.to_hex()) } else { .None }
-}
-/// How long the span took, in nanoseconds.
-pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64 { s.data.duration_ns() }
-/// An attribute's value.
-pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<std.json.Value> {
-    for a in s.data.attributes { if a.key == key { return .Some(json_of(a.value)) } }
-    .None
-}
-/// Sets an attribute, from any `std.Json` value. A list or an object becomes its JSON text, which
-/// is how PostHog stores it, and `null` removes the attribute.
-pub fn SpanRecord.with<T: std.Json>(move s: SpanRecord, key: str, value: T) -> SpanRecord {
-    match attr_of(log_value(value)) {
-        .Some(found) => { let _ = otel.upsert_attribute(mut s.data.attributes, key, found, std.u32.MAX, 0) },
-        .None => s.data.attributes = without_attribute(s.data.attributes, key),
-    }
-    s
-}
-/// Removes an attribute, also from the events and links of the span, such as
-/// `exception.stacktrace`.
-pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord {
-    s.data.attributes = without_attribute(s.data.attributes, key)
-    for i in 0..s.data.events.len() { s.data.events[i].attributes = without_attribute(s.data.events[i].attributes, key) }
-    for i in 0..s.data.links.len() { s.data.links[i].attributes = without_attribute(s.data.links[i].attributes, key) }
-    s
-}
-/// Removes the events of the span. Only a span of the `otel` package has any.
-pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord {
-    s.data.events = []
-    s
-}
-
-priv fn without_attribute(attributes: Vec<otel.Attribute>, key: str) -> Vec<otel.Attribute> {
-    [a.clone() for a in attributes if a.key != key]
-}
-
-priv fn kind_name(kind: otel.SpanKind) -> str {
-    match kind {
-        .Unspecified => "unspecified",
-        .Internal => "internal",
-        .Server => "server",
-        .Client => "client",
-        .Producer => "producer",
-        .Consumer => "consumer",
-    }
-}
-
-priv fn kind_of(name: str) -> Option<otel.SpanKind> {
-    let wanted = std.text.ascii_lower_str(name.trim())
-    for kind in [otel.SpanKind.Internal, .Server, .Client, .Producer, .Consumer] {
-        if kind_name(kind) == wanted { return .Some(kind) }
-    }
-    .None
-}
-
-priv fn status_name(status: otel.SpanStatus) -> str { match status { .Unset => "unset", .Ok => "ok", .Error(_) => "error" } }
-
-priv fn status_text(status: otel.SpanStatus) -> str { if status is .Error(message) { message.clone() } else { "" } }
-
-/// The value for OTLP, where a number that does not fit is text. `None` for `null`.
-priv fn attr_of(value: std.json.Value) -> Option<otel.AttrValue> {
-    match value {
-        .Null => .None,
-        .Bool { value: b } => .Some(.Bool(b)),
-        .Str { value: s } => .Some(.Str(s.clone())),
-        .Number { value: n } => .Some(number_of(n.text)),
-        .List { .. } | .Object { .. } => {
-            let out = std.bytes.Bytes.new()
-            push_value(mut out, value)
-            .Some(.Str(std.text.from_utf8_lossy(out)))
-        },
-    }
-}
-
-priv fn number_of(text: str) -> otel.AttrValue {
-    if text.contains(".") || text.contains("e") || text.contains("E") {
-        if !is_finite_number(text) { return .Str(if text.starts_with("-") { "-Infinity" } else { "Infinity" }) }
-        return .Float(std.num.parse_f64(text) ?? return .Str(text.clone()))
-    }
-    try { otel.AttrValue.Int(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .Str(text.clone()) }
-}
-
-priv fn json_of(value: otel.AttrValue) -> std.json.Value {
-    match value {
-        .Bool(b) => bool_value(b),
-        .Int(n) => int_value(n),
-        .Float(n) => log_float(n),
-        .Str(s) => text_value(s),
-        .BoolArray(items) => to_value(items) ?? .Null,
-        .IntArray(items) => to_value(items) ?? .Null,
-        .FloatArray(items) => to_value(items) ?? .Null,
-        .StrArray(items) => to_value(items) ?? .Null,
-        .Bytes(items) => to_value(items) ?? .Null,
-    }
-}
-
-/// Adds the fields of a span. `otel.kind` is its kind instead.
-priv fn put_span_fields(mut data: otel.SpanData, fields: [std.log.Field]) {
-    for field in fields {
-        if field.key() == KIND_FIELD {
-            if field is .Str(_, name) { if kind_of(name) is .Some(kind) { data.kind = kind; continue } }
-        }
-        if attr_of(field_value(field)) is .Some(value) { let _ = otel.upsert_attribute(mut data.attributes, field.key().to_owned(), value, std.u32.MAX, 0) }
-    }
-}
-
-/// The attributes within the limits, and how many that cost. The earliest win, and the last value of
-/// a repeated key. The ids that link a span to a person and a session are left out of the limits:
-/// part of an id could be the id of someone else.
-priv fn bounded(attributes: Vec<otel.Attribute>, max: u32, max_length: u32) -> (Vec<otel.Attribute>, u32) {
-    let kept: Vec<otel.Attribute> = []
-    let dropped: u32 = 0
-    let limit = max
-    for a in attributes {
-        if a.key.is_empty() { continue }
-        let is_id = a.key == DISTINCT_ID || a.key == SESSION_ID
-        if is_id { limit = limit.saturating_add(1) }
-        let value = if a.value is .Float(n) { if n.is_finite() { a.value.clone() } else { attr_of(log_float(n)) ?? continue } } else { a.value.clone() }
-        if !otel.upsert_attribute(mut kept, a.key, value, limit, if is_id { 0 } else { max_length }) { dropped += 1 }
-    }
-    (kept, dropped)
-}
-
-priv fn fit_part(mut attributes: Vec<otel.Attribute>, mut dropped_count: u32, max_length: u32) {
-    let (kept, dropped) = bounded(attributes, MAX_PART_ATTRIBUTES, max_length)
-    attributes = kept
-    dropped_count = dropped_count.saturating_add(dropped)
-}
-
-/// Leaves one value for each key, so that `BeforeSend` sees the one that is sent.
-priv fn without_repeats(attributes: Vec<otel.Attribute>) -> Vec<otel.Attribute> {
-    let (kept, _) = bounded(attributes, std.u32.MAX, 0)
-    kept
-}
-
-/// Makes the span fit the limits, and repairs what would make PostHog refuse its whole request.
-priv fn fit_span(mut s: otel.SpanData, config: TracesConfig, now_ns: u64) {
-    if blank(s.name) { s.name = "unknown" }
-    if s.start_time_unix_nano > MAX_TIME_NS { s.start_time_unix_nano = now_ns }
-    if s.end_time_unix_nano > MAX_TIME_NS { s.end_time_unix_nano = now_ns }
-    s.end_time_unix_nano = std.num.max(s.start_time_unix_nano, s.end_time_unix_nano)
-    let max_length = limit_of(config.max_attribute_value_length)
-    let (attributes, dropped) = bounded(s.attributes, limit_of(config.max_attributes_per_span), max_length)
-    s.attributes = attributes
-    s.dropped_attributes_count = s.dropped_attributes_count.saturating_add(dropped)
-    if s.events.len() > config.max_events_per_span {
-        s.dropped_events_count = s.dropped_events_count.saturating_add((s.events.len() - config.max_events_per_span).to_u32())
-        s.events = s.events.slice(0, config.max_events_per_span)
-    }
-    for i in 0..s.events.len() {
-        if blank(s.events[i].name) { s.events[i].name = "unknown" }
-        if s.events[i].time_unix_nano > MAX_TIME_NS { s.events[i].time_unix_nano = now_ns }
-        fit_part(mut s.events[i].attributes, mut s.events[i].dropped_attributes_count, max_length)
-    }
-    if s.links.len() > MAX_LINKS {
-        s.dropped_links_count = s.dropped_links_count.saturating_add((s.links.len() - MAX_LINKS).to_u32())
-        s.links = s.links.slice(0, MAX_LINKS)
-    }
-    for i in 0..s.links.len() { fit_part(mut s.links[i].attributes, mut s.links[i].dropped_attributes_count, max_length) }
-    // A request has one scope, and it names the SDK.
-    s.scope = otel.Scope.new(LIB_NAME, LIB_VERSION)
-}
-
-priv fn limit_of(value: u64) -> u32 { std.num.min(value, std.u32.MAX.to_u64()).to_u32() }
 
 /// What `Client.capture_span` did with a span.
 @derive(Copy, Eq, Show)
@@ -221,15 +27,17 @@ pub enum SpanCaptured {
 /// Whether the span was queued. `false` for a span that will not be sent.
 pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool { c == .Queued }
 
-/// Queues a span of Blood's `otel` package and says what became of it, for what `std.Log` spans
-/// cannot carry: events, links, a status message, or times of your own. Never fails.
+/// Queues a span that has ended and says what became of it, for work with times of your own. Never
+/// fails.
 ///
-///     if span.finish_now() is .Some(done) { let _ = client.capture_span(done) }
+///     let _ = client.capture_span(posthog.SpanRecord.new("import", began, ended).with("rows", 3u64))
 ///
-/// A span that was not sampled does not get here: `finish` returns `None` for it. The span that
-/// fills the queue to `TracesConfig.max_export_batch_size` sends it before returning, unless `run`
-/// or `with_background_flush` does it on another task.
-pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services } {
+/// Without `SpanRecord.with_context` it gets ids here, inside `SpanRecord.with_parent` or else the
+/// open span of the task. For a span of Blood's `otel` package, `posthog.otel.record` in the
+/// `posthog.otel` package makes the record. The span that fills the queue to
+/// `TracesConfig.max_export_batch_size` sends it before returning, unless `run` or
+/// `with_background_flush` does it on another task.
+pub fn Client.capture_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Services } {
     warn_traces_off(c)
     // An outage can leave the queue full, and then no span is accepted that would send it.
     send_spans_if_due(c)
@@ -265,24 +73,25 @@ priv fn warn_traces_off(c: Client) needs { Reporter } {
 }
 
 /// Queues `span`, and says whether it did.
-priv fn submit_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services } {
+priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Services } {
     let .Some(config) = tracing(c) else { return .Disabled }
-    let context = span.context.clone()
-    let parent = span.parent_span_id
-    span.attributes = without_repeats(span.attributes)
-    for i in 0..span.events.len() { span.events[i].attributes = without_repeats(span.events[i].attributes) }
-    for i in 0..span.links.len() { span.links[i].attributes = without_repeats(span.links[i].attributes) }
-    let .Some(SpanRecord { data }) = BeforeSend.before_send_span(SpanRecord { data: move span }) else {
+    if span.ctx is .None {
+        if span.parent is .None { span.parent = current_span(c) }
+        span.ctx = .Some(new_span_context(span.parent))
+    }
+    let (ctx, parent, trace_state) = (span.ctx, span.parent, span.trace_state.clone())
+    let .Some(data) = BeforeSend.before_send_span(move span) else {
         report_debug(c, "BeforeSend dropped a span")
         return .Dropped
     }
     // `BeforeSend` may have returned the record of another span.
-    data.context = context
-    data.parent_span_id = parent
+    data.ctx = ctx
+    data.parent = parent
+    data.trace_state = move trace_state
     let now_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     if blank(data.name) { report_debug(c, "a span without a name is sent as `unknown`") }
     fit_span(mut data, config, now_ns)
-    if now_ns > data.start_time_unix_nano && now_ns - data.start_time_unix_nano > DAY_NS {
+    if now_ns > data.start_ns && now_ns - data.start_ns > DAY_NS {
         report_debug(c, "a span began more than a day ago; PostHog shows it at the time it arrives")
     }
     let (queued, is_newly_full, unnamed) = c.traces.with { mut s =>
@@ -309,7 +118,7 @@ priv fn submit_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs {
 
 /// A span of the `Traces` layer that has not ended.
 priv struct LiveSpan {
-    data: otel.SpanData,
+    data: SpanRecord,
     /// When it began, on the monotonic clock.
     start_ns: u64,
 }
@@ -320,17 +129,19 @@ priv fn live_key(trace_id: std.log.TraceId, span_id: std.log.SpanId) -> std.log.
 }
 
 /// Starts to record the span `ctx`, and returns whether there was room for it.
-priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent_id: Option<std.log.SpanId>, is_remote: bool, name: str, fields: [std.log.Field]) -> bool
+priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> bool
     needs { Services } {
-    let data = otel.SpanData { context: otel.TraceContext { span: ctx }, parent_span_id: parent_id, parent_locality: if is_remote { .Remote } else { .Local }, name: name.clone() }
+    let data = SpanRecord { ctx: .Some(ctx), parent, name: name.clone() }
     put_span_fields(mut data, fields)
+    if !blank(context.distinct_id) { fill_entry(mut data.attributes, DISTINCT_ID, text_value(context.distinct_id)) }
+    if !blank(context.session_id) { fill_entry(mut data.attributes, SESSION_ID, text_value(context.session_id)) }
     let now = std.sys.Clock.now()
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     let (began, evicted, first) = c.traces.with { mut s =>
-        data.start_time_unix_nano = wall_ns
+        data.start_ns = wall_ns
         // On the clock of its parent, so that it does not seem to begin before it.
-        if parent_id is .Some(id) {
-            if s.live.get_view(live_key(ctx.trace_id, id)) is .Some(p) { data.start_time_unix_nano = p.data.start_time_unix_nano + std.u64.saturating_sub(now, p.start_ns) }
+        if parent is .Some(outer) {
+            if s.live.get_view(live_key(ctx.trace_id, outer.span_id)) is .Some(p) { data.start_ns = p.data.start_ns + std.u64.saturating_sub(now, p.start_ns) }
         }
         let evicted: u64 = 0
         if s.live.len() >= config.max_live_spans {
@@ -362,8 +173,10 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
     let now = std.sys.Clock.now()
     let .Some(LiveSpan { data, start_ns }) = c.traces.with({ mut s => s.live.remove(live_key(ctx.trace_id, ctx.span_id)) }) else { return }
     put_span_fields(mut data, fields)
-    data.end_time_unix_nano = data.start_time_unix_nano + std.u64.saturating_sub(now, start_ns)
-    data.status = match status { .Unset => .Unset, .Ok => .Ok, .Error => .Error("") }
+    data.end_ns = data.start_ns + std.u64.saturating_sub(now, start_ns)
+    // An end without a status leaves the one of `set_span_error`.
+    if status != .Unset { data.status = status }
+    if data.status != .Error { data.status_message = "" }
     // Sending here would wait for the network.
     if submit_span(c, move data) == .Queued { let _ = wake_background(c, .Traces) }
 }
@@ -371,6 +184,7 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
 /// Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes:
 /// those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`. Records and spans still
 /// reach the log underneath. It sends nothing until `Config.traces` is set.
+/// For the spans, logs and exceptions of one request, `Request` does all of it.
 ///
 ///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
 ///         provide { posthog.Traces(client) } {
@@ -396,30 +210,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let outer = if parent is .Some { parent } else { current_span(client) }
-        let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
-        // Spans of the HTTP client or `Reporter` would become spans to send, without end.
-        let records = !is_outside(client)
-        match move below {
-            .Some(open) => {
-                // Whatever its level: a span inside it may be sent, and would miss its parent.
-                if records && tracing(client) is .Some(config) {
-                    let is_remote = if outer is .Some(p) { p.is_remote && open.parent_id == .Some(p.span_id) } else { false }
-                    let _ = begin_live(client, config, open.ctx, open.parent_id, is_remote, name, fields)
-                }
-                push_span(client.spans, OpenSpan { ctx: open.ctx, is_below: true })
-                .Some(move open)
-            },
-            .None => {
-                if !records || !wants_span(client, level) { return .None }
-                let config = tracing(client) ?? return .None
-                let ctx = new_span(outer) ?? return .None
-                let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
-                let is_remote = if outer is .Some(p) { p.is_remote } else { false }
-                if !begin_live(client, config, ctx, parent_id, is_remote, name, fields) { return .None }
-                push_span(client.spans, OpenSpan { ctx, is_below: false })
-                .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
-            },
-        }
+        record_span(client, level, target, outer, name, fields, TracingContext {})
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
         end_live(client, open.ctx, status, fields)
@@ -427,8 +218,107 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
     }
 }
 
+/// Begins a span that is sent once it ends, about the person and the session of `context` unless its
+/// fields name their own. The log underneath gets the fields alone.
+priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> Option<std.log.SpanOpen>
+    needs { std.Log, Services } {
+    let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
+    // Spans of the HTTP client or `Reporter` would become spans to send, without end.
+    let records = !is_outside(c)
+    match move below {
+        .Some(open) => {
+            // Whatever its level: a span inside it may be sent, and would miss its parent.
+            if records && tracing(c) is .Some(config) {
+                let _ = begin_live(c, config, open.ctx, parent_of(open, outer), name, fields, context)
+            }
+            push_span(c.spans, OpenSpan { ctx: open.ctx, is_below: true })
+            .Some(move open)
+        },
+        .None => {
+            if !records || !wants_span(c, level) { return .None }
+            let config = tracing(c) ?? return .None
+            let ctx = new_span(outer) ?? return .None
+            let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
+            if !begin_live(c, config, ctx, outer, name, fields, context) { return .None }
+            push_span(c.spans, OpenSpan { ctx, is_below: false })
+            .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
+        },
+    }
+}
+
+/// The parent that the log underneath gave the span, which may not be the one it was asked for.
+priv fn parent_of(open: std.log.SpanOpen, outer: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    let id = open.parent_id?
+    if outer is .Some(p) { if p.span_id == id { return outer } }
+    .Some(std.log.SpanContext { trace_id: open.ctx.trace_id, span_id: id, flags: open.ctx.flags, is_remote: false })
+}
+
 /// The spans that `Logs` would give ids to by itself are among them, so none is a parent that
 /// PostHog never gets.
 priv fn wants_span(c: Client, level: std.log.Level) -> bool {
     tracing(c).is_some() && (level >= .Info || log_level(level) >= c.config.logs.layer_min_level)
+}
+
+/// Adds something that happened to an open `std.Log` span, with the time of this call: `span`, or
+/// the open span of this task. Returns whether there is one that the `Request` or `Traces` layer of
+/// this client will send, and that has room for it: see `TracesConfig.max_events_per_span`.
+///
+///     std.Log.with_span("charge") {
+///         let _ = client.add_span_event("retry", [.Uint("attempt", 2)])
+///     }
+pub fn Client.add_span_event(c: Client, name: str, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services } {
+    let max = if tracing(c) is .Some(config) { config.max_events_per_span } else { return false }
+    let now = std.sys.Clock.now()
+    let event = SpanEvent { name: name.clone(), time_ns: 0, attributes: field_entries(fields) }
+    change_live(c, span) { mut live =>
+        if live.data.events.len() >= max {
+            live.data.dropped_events = live.data.dropped_events.saturating_add(1)
+            return false
+        }
+        // On the clock of the span, so that it lies inside of it.
+        live.data.events.push(SpanEvent { time_ns: live.data.start_ns + std.u64.saturating_sub(now, live.start_ns), ..event.clone() })
+        true
+    }
+}
+
+/// Links an open `std.Log` span to another one, such as the span that put this message in the
+/// queue: `span`, or the open span of this task. Returns whether there is one, like
+/// `add_span_event`, and it has fewer than 128 links.
+pub fn Client.add_span_link(c: Client, to: std.log.SpanContext, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services } {
+    let attributes = field_entries(fields)
+    change_live(c, span) { mut live =>
+        if live.data.links.len() >= MAX_LINKS {
+            live.data.dropped_links = live.data.dropped_links.saturating_add(1)
+            return false
+        }
+        live.data.links.push(SpanLink { ctx: to, attributes: copy_entries(attributes) })
+        true
+    }
+}
+
+/// Gives an open `std.Log` span the status `error`, and says what went wrong: `span`, or the open
+/// span of this task. The span keeps both when its block does not fail, and only
+/// `Span.end_with(.Ok, ..)` replaces them. Returns whether there is one, like `add_span_event`.
+///
+///     std.Log.with_span("charge") {
+///         if declined { let _ = client.set_span_error("insufficient funds") }
+///     }
+pub fn Client.set_span_error(c: Client, message: str, span: Option<std.log.SpanContext> = .None) -> bool needs { Services } {
+    change_live(c, span) { mut live =>
+        live.data.status = .Error
+        live.data.status_message = message.clone()
+        true
+    }
+}
+
+/// Runs `change` on the open span `span`, or on that of this task, and returns `false` without one.
+priv fn change_live(c: Client, span: Option<std.log.SpanContext>, change: |mut LiveSpan| -> bool from {}) -> bool needs { ActiveSpan } {
+    let ctx = if span is .Some(given) { given } else { current_span(c) ?? return false }
+    let key = live_key(ctx.trace_id, ctx.span_id)
+    c.traces.with { mut s =>
+        let .Some(live) = s.live.remove(key) else { return false }
+        let changed = change(mut live)
+        let _ = s.live.insert(key, move live)
+        changed
+    }
 }

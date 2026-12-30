@@ -181,3 +181,32 @@ test "binary output without line breaks is cut and never traps" {
         lines.len() == 3 && pending.len() < MAX_PRINTED_BYTES
     }
 }
+
+/// Prints like log.Stderr.
+priv layer Prints: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level >= .Info }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) { std.sys.Stdio.eprintln(msg) }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn printing_log_inside(c: Client) needs { Services, std.sys.Stdio } {
+    provide { LogsStdio(c, .{}) } {
+        provide { Prints } {
+            provide { Logs(c) } {
+                std.Log.info("once")
+                std.sys.Stdio.eprintln("printed")
+            }
+        }
+    }
+}
+
+test "the lines of a log that prints do not arrive twice, whatever the order of the layers" {
+    provide { Test, std.sys.Stdio.Capture } {
+        let c = Client.new(project_token: "phc_test")
+        printing_log_inside(c)
+        let _ = c.shutdown()
+        let bodies = [l.body.clone() for l in Test.logs()]
+        assert bodies == ["once", "printed"]
+    }
+}

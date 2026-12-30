@@ -4,7 +4,7 @@ namespace posthog
 priv const TRACES_PATH: str = "/i/v1/traces"
 
 priv struct TraceState {
-    queue: std.VecDeque<otel.SpanData>,
+    queue: std.VecDeque<SpanRecord>,
     in_flight: u64 = 0,
     /// The spans that have not ended, by `live_key`.
     live: Map<std.log.SpanContext, LiveSpan> = Map.new(),
@@ -52,24 +52,20 @@ priv fn complete_traces(move t: TracesConfig, logs: LogsConfig) -> TracesConfig 
 }
 
 /// What describes the program, in the same words as for logs.
-priv fn trace_resource(config: TracesConfig, os_version: Option<str>) -> otel.Resource {
+priv fn trace_resource(config: TracesConfig, os_version: Option<str>) -> Vec<Entry> {
     let same = LogsConfig {
         service_name: config.service_name.clone(),
         service_version: config.service_version.clone(),
         environment: config.environment.clone(),
         resource_attributes: LogAttributes { entries: copy_entries(config.resource_attributes.entries) },
     }
-    let attributes: Vec<otel.Attribute> = []
-    for e in resource_of(same, os_version) {
-        if attr_of(e.value) is .Some(value) { let _ = otel.upsert_attribute(mut attributes, e.key, value, std.u32.MAX, limit_of(config.max_attribute_value_length)) }
-    }
-    otel.Resource.new(move attributes)
+    [Entry { key: e.key.clone(), value: cut_text(flat_value(e.value), config.max_attribute_value_length) } for e in resource_of(same, os_version)]
 }
 
 /// Takes the next request's spans off the queue, at most `max`.
-priv fn take_spans(c: Client, max: u64) -> Vec<otel.SpanData> {
+priv fn take_spans(c: Client, max: u64) -> Vec<SpanRecord> {
     c.traces.with { mut s =>
-        let batch: Vec<otel.SpanData> = []
+        let batch: Vec<SpanRecord> = []
         while batch.len() < std.num.min(max, s.batch_limit) {
             if s.queue.pop_front() is .Some(span) { batch.push(move span) } else { break }
         }
@@ -79,7 +75,7 @@ priv fn take_spans(c: Client, max: u64) -> Vec<otel.SpanData> {
 }
 
 /// Puts the spans of a request that failed back ahead of the others. Their room was kept.
-priv fn return_spans(c: Client, move batch: Vec<otel.SpanData>) {
+priv fn return_spans(c: Client, move batch: Vec<SpanRecord>) {
     c.traces.with { mut s =>
         s.in_flight = 0
         while batch.try_pop() is .Some(span) { s.queue.push_front(move span) }
@@ -126,8 +122,8 @@ priv fn drain_spans(c: Client, config: TracesConfig, deadline: Deadline, mut not
         if batch.is_empty() { return .None }
         let count = batch.len()
         size = count
-        let plain = otel.encode_spans_proto(resource, batch)
-        let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { move plain }
+        let plain = traces_envelope(resource, batch)
+        let body: Vec<u8> = if c.config.compression is .Gzip { std.compress.gzip.compress(plain) } else { plain.into_vec() }
         let retry_after: Option<u64> = .None
         let (reason, retryable) = match send(c, .Traces, body, "", attempt, deadline) {
             .Cancelled => {
