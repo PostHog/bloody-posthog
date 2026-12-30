@@ -2,4 +2,5 @@ Migration { rules: [
     .Note { symbol: "posthog.Client.capture_span", message: "takes a posthog.SpanRecord since 0.15.0: for a span of the otel package, add the posthog.otel package and pass `posthog.otel.record(done)`", origin: .Git }
     .Note { symbol: "posthog.OsInfo.None", message: "a program that provides the services one by one also provides posthog.ActiveSpan.None since 0.15.0", origin: .Git }
     .Note { symbol: "posthog.OsInfo.Files", message: "a program that provides the services one by one also provides posthog.ActiveSpan.None since 0.15.0", origin: .Git }
+    .Note { symbol: "posthog.LossReason", message: "has a new case since 0.15.0, .SendInProgress: a `match` without `_` needs an arm for it, and a flush that stops waiting for another task's send reports it instead of .ShutdownCancelled", origin: .Git }
 ] }

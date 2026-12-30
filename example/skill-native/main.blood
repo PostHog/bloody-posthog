@@ -40,7 +40,9 @@ pub fn main() -> u8 {
 /// with the person and in the trace of the caller. Leave it out, with `logs` and `traces` above, for
 /// events alone.
 pub fn handle_request(client: posthog.Client, user_id: str, tracing: posthog.TracingContext) -> bool needs { posthog.Services, std.Log } {
-    provide { posthog.Request(client, distinct_id: user_id.clone(), session_id: tracing.session_id.clone(), trace: tracing.trace) } {
+    // The person is the one that the program knows, not the one that the headers name.
+    let context = posthog.TracingContext { distinct_id: user_id.clone(), ..tracing.clone() }
+    provide { posthog.Request(client, context) } {
         std.Log.with_span("POST /checkout", [.Str("otel.kind", "server")]) {
             std.Log.info("checkout started")
             checkout(client, user_id, 0)

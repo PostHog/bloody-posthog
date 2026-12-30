@@ -1,5 +1,5 @@
 /// The headers that link what services do for one request: PostHog's own, with the person and the
-/// session, and the `traceparent` of W3C Trace Context.
+/// session, and the `traceparent` and `tracestate` of W3C Trace Context.
 namespace posthog
 
 priv const DISTINCT_ID_HEADER: str = "X-POSTHOG-DISTINCT-ID"
@@ -7,6 +7,7 @@ priv const SESSION_ID_HEADER: str = "X-POSTHOG-SESSION-ID"
 /// posthog-js sends it. This SDK has no window, and never passes on the one of another session.
 priv const WINDOW_ID_HEADER: str = "X-POSTHOG-WINDOW-ID"
 priv const TRACEPARENT_HEADER: str = "traceparent"
+priv const TRACESTATE_HEADER: str = "tracestate"
 
 /// The longest id that is taken from a header, in characters.
 priv const MAX_HEADER_ID: u64 = 1_000
@@ -19,21 +20,26 @@ pub struct TracingContext {
     pub session_id: str = "",
     /// The span that the request was sent from.
     pub trace: Option<std.log.SpanContext> = .None,
+    /// What tracing systems say about `trace`, as the W3C `tracestate`: `vendor=abc,other=def`.
+    pub trace_state: str = "",
 }
 
 /// Reads the tracing headers of a request with `header`, which gets a name and returns the value,
 /// in any letter case. A header that is missing, or a `traceparent` that is not valid, is left out.
-/// Ids lose control characters, surrounding spaces and what is past 1000 characters.
+/// Ids lose control characters, surrounding spaces and what is past 1000 characters. A `tracestate`
+/// is only read with a valid `traceparent`, and one over 512 characters loses whole entries.
 ///
 ///     let tracing = posthog.TracingContext.read() { name => request.header(name) }
 ///
 /// **Anyone can send these headers.** Use them for analytics only, never to decide who somebody is
 /// or what they may do.
 pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext {
+    let trace: Option<std.log.SpanContext> = if header(TRACEPARENT_HEADER) is .Some(raw) { std.log.SpanContext.parse_traceparent(raw) } else { .None }
     TracingContext {
         distinct_id: header_id(header(DISTINCT_ID_HEADER)),
         session_id: header_id(header(SESSION_ID_HEADER)),
-        trace: if header(TRACEPARENT_HEADER) is .Some(raw) { std.log.SpanContext.parse_traceparent(raw) } else { .None },
+        trace,
+        trace_state: if trace is .Some { clean_trace_state(header(TRACESTATE_HEADER) ?? "") } else { "" },
     }
 }
 
@@ -92,11 +98,13 @@ priv fn closest_span(c: Client, given: Option<std.log.SpanContext>) -> Option<st
 pub struct TracingHeadersConfig {
     /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
     pub context: TracingContext = TracingContext {},
-    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
-    /// host: no port, no path, and not its subdomains.
+    /// The hosts that get the person and the session, without port and path: `api.example.com` for
+    /// that exact host, or `*.example.com` for every subdomain of `example.com`, but not for
+    /// `example.com` itself. **A wildcard trusts whoever runs any of the subdomains.**
     pub tracing_headers: Vec<str> = [],
-    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
-    /// for that scheme and port only.
+    /// The hosts that get a `traceparent` and a `tracestate`: `api.example.com`, or
+    /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
+    /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
     /// Follows redirects, and decides about the headers again for the host of each. Do not provide
     /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
@@ -113,13 +121,20 @@ pub struct TracingHeadersConfig {
 ///
 /// The `traceparent` is the open `std.Log` span of the `Traces`, `Logs` or `LogExceptions` layer, then
 /// `TracingContext.trace`, then a new trace for each request. One that the request has already
-/// stays. The person and the session replace those that the request has.
+/// stays. The person and the session replace those that the request has. A request in the trace of
+/// the context also gets `TracingContext.trace_state`, unless it has a `traceparent` already.
+///
+/// Hosts that can never match, such as `*.com`, go to `Reporter.warn`, the first time that a client
+/// has any.
 ///
 /// To follow redirects, set `TracingHeadersConfig.redirects`, so that the host of each is checked
-/// too. It never makes a request fail because of a header, does not touch those of the SDK, and does nothing for a client that
-/// is disabled.
-pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+/// too. It never makes a request fail because of a header, does not touch those of the SDK, and adds
+/// nothing for a client that is disabled.
+pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    let unusable: Vec<str> = unusable_hosts(config)
+
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        warn_unusable_hosts(client, unusable)
         // The SDK does not follow redirects of its own requests by itself: see `send`.
         if is_outside(client) { return http.Client.open(req)? }
         let .Some(policy) = config.redirects else { return open_traced(client, config, req)? }
@@ -127,6 +142,7 @@ pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): htt
         provide { HeadersOfEachHop(client, config), http.Client.Redirects(policy) } { http.Client.open(req)? }
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        warn_unusable_hosts(client, unusable)
         if is_outside(client) { return http.Client.execute_all(reqs, max_in_flight) }
         let .Some(policy) = config.redirects else { return execute_traced(client, config, reqs, max_in_flight) }
         provide { HeadersOfEachHop(client, config), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
@@ -170,16 +186,91 @@ priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest)
     if !ids && !trace { return .None }
     let out = copy_request(req)
     if ids { set_ids(mut out.headers, config.context) }
-    if trace && outgoing_span(c, config.context.trace) is .Some(span) { out.headers.set(TRACEPARENT_HEADER, span.to_traceparent()) ?? () }
+    if trace && outgoing_span(c, config.context.trace) is .Some(span) { set_trace(mut out.headers, span, config.context) }
     .Some(move out)
 }
 
-priv fn is_host(allowed: str, host: str) -> bool { !host.is_empty() && std.text.ascii_lower_str(allowed.trim()) == host }
+/// Replaces the trace. A `tracestate` belongs to one trace, so one of another trace is left out.
+priv fn set_trace(mut headers: http.ClientHeaders, span: std.log.SpanContext, context: TracingContext) {
+    headers.remove(TRACESTATE_HEADER)
+    headers.set(TRACEPARENT_HEADER, span.to_traceparent()) ?? return
+    let state = state_for(span, context)
+    if !state.is_empty() { headers.set(TRACESTATE_HEADER, state) ?? () }
+}
+
+priv fn is_host(allowed: str, host: str) -> bool {
+    let name = std.text.ascii_lower_str(allowed.trim())
+    if !name.contains("*") { return !host.is_empty() && name == host }
+    is_wildcard(name) && host.len() >= name.len() && host.ends_with(name.replace("*", ""))
+}
+
+/// Whether `name` is `*.` and a domain of two labels or more: `*.com` would be everyone. The last
+/// one is not a number, because the parts of an IP address are not subdomains.
+priv fn is_wildcard(name: str) -> bool {
+    let labels = name.split(".")
+    if labels.len() < 3 || labels[0] != "*" { return false }
+    for i in 1..labels.len() { if labels[i].is_empty() || labels[i].contains("*") { return false } }
+    let last = labels[labels.len() - 1]
+    for i in 0..last.len() { if last.byte(i) < '0' || last.byte(i) > '9' { return true } }
+    false
+}
 
 priv fn is_target(target: str, host: str, origin: str) -> bool {
     if !target.contains("://") { return is_host(target, host) }
     let url = std.url.parse(target) ?? return false
-    url.origin() == origin
+    if !url.host.contains("*") { return url.origin() == origin }
+    // The same origin, but for the host.
+    is_host(url.host, host) && url.origin().replace(url.host, host) == origin
+}
+
+/// The entries that no request can match, as a warning may name them.
+priv fn unusable_hosts(config: TracingHeadersConfig) -> Vec<str> {
+    let out = [without_secrets(host) for host in config.tracing_headers if !is_usable_host(host)]
+    for target in config.trace_propagation_targets {
+        let usable = if target.contains("://") { is_usable_origin(target) } else { is_usable_host(target) }
+        if !usable { out.push(without_secrets(target)) }
+    }
+    out
+}
+
+/// An entry can be a whole URL by mistake, with a password or a token in it.
+priv fn without_secrets(entry: str) -> str {
+    if entry.contains("@") { return "(an entry with `@`)" }
+    let scheme = entry.find("://") ?? 0
+    let start = if scheme > 0 && host_end(entry, 0) == scheme + 1 { scheme + 3 } else { 0 }
+    let end = host_end(entry, start)
+    if end == entry.len() { entry.clone() } else { "${entry[0..end]}..." }
+}
+
+/// Where the path, the query or the fragment begins, from `start`.
+priv fn host_end(entry: str, start: u64) -> u64 {
+    for i in start..entry.len() {
+        let b = entry.byte(i)
+        if b == '/' || b == '\\' || b == '?' || b == '#' { return i }
+    }
+    entry.len()
+}
+
+priv fn is_usable_origin(target: str) -> bool {
+    let url = std.url.parse(target) ?? return false
+    !url.host.is_empty() && (!url.host.contains("*") || is_wildcard(url.host))
+}
+
+priv fn is_usable_host(allowed: str) -> bool {
+    let name = std.text.ascii_lower_str(allowed.trim())
+    if name.contains("*") && !is_wildcard(name) { return false }
+    let url = std.url.parse("https://$name") ?? return false
+    url.host == name
+}
+
+priv fn warn_unusable_hosts(c: Client, hosts: Vec<str>) needs { Reporter } {
+    if hosts.is_empty() || !c.enabled || is_outside(c) { return }
+    let first = c.traces.with { mut s =>
+        let first = !s.hosts_warned
+        s.hosts_warned = true
+        first
+    }
+    if first { report_warning(c, "`TracingHeaders` has hosts that match no request: ${std.text.join(hosts, ", ")}. Use `example.com` for that host, or `*.example.com` for every subdomain of it") }
 }
 
 /// Replaces the ids. When one cannot be a header, there is none: a session alone would keep the

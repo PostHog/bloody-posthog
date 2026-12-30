@@ -69,3 +69,16 @@ priv fn span_node(text: str) -> std.json.Value fails { NotFound, std.json.Bad } 
 }
 
 priv fn json_of(n: std.json.Value, key: str) -> str { if (try n.get(key)) is .Ok(v) { std.json.encode(v) } else { "absent" } }
+
+test "a tracestate is valid for the SDK when it is for the otel package" {
+    let long = std.text.from_utf8_lossy(Vec.filled<u8>(256, 'x'))
+    let system = "abcdefghijklmn"
+    for raw in [
+        "vendor=abc", " a=1 ,\tb=2,, ", "", ",", "a", "=1", "a=", "a= ", "a= x", "a=b=c", "A=1", "1a=1", "a_-*/9=1", "a.b=1", "a=1,a=2", "a=\t", "a=x\ty",
+        "t@sys=1", "1t@sys=1", "@sys=1", "t@=1", "t@1s=1", "t@s@s=1", "t@$system=1", "t@${system}o=1", "$long=1", "x$long=1", "a=$long", "a=x$long", "a =1", "é=1", "a=1\r\n",
+    ] {
+        let ours = posthog.TracingContext.read({ name => if name == "tracestate" { .Some(raw.clone()) } else if name == "traceparent" { .Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") } else { .None } })
+        let theirs = otel.parse_tracestate(raw) ?? otel.TraceState.empty()
+        assert ours.trace_state == theirs.to_header()
+    }
+}

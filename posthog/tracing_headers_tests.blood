@@ -323,3 +323,172 @@ test "TracingHeaders follows redirects itself, and decides for each host" {
         }
     }
 }
+
+priv fn state_from(traceparent: str, tracestate: str) -> str {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("traceparent", traceparent.clone())
+    headers.insert("tracestate", tracestate.clone())
+    read_from(headers).trace_state
+}
+
+test "a tracestate is read with its trace, and a bad one does not cost the trace" {
+    let trace = "00-$TRACE-$SPAN-01"
+    for (raw, clean) in [
+        ("vendor=abc,t@other=d e", "vendor=abc,t@other=d e"), (" a=1 ,\tb=2,, ", "a=1,b=2"), ("", ""), ("no-value", ""),
+        ("a=1,a=2", ""), ("a=1\r\nx-injected: 1", ""), ("a=é", ""),
+    ] {
+        assert state_from(trace, raw) == clean
+    }
+    assert state_from("garbage", "vendor=abc") == "" && inbound().trace_state == ""
+    let headers: Map<str, str> = Map.new()
+    headers.insert("traceparent", trace.clone())
+    headers.insert("tracestate", "no-value")
+    assert read_from(headers).trace.is_some()
+    let many = ["k$i=v" for i in 0..33u64]
+    assert state_from(trace, std.text.join(many, ",")) == ""
+    assert state_from(trace, std.text.join(many.slice(0, 32), ",")) == std.text.join(many.slice(0, 32), ",")
+}
+
+priv fn entry(key: str, len: u64) -> str { "$key=${std.text.from_utf8_lossy(Vec.filled<u8>(len - key.len() - 1, 'x'))}" }
+
+test "a long tracestate loses whole entries, first the large ones and then the last" {
+    let trace = "00-$TRACE-$SPAN-01"
+    let small = [entry("k$i", 100) for i in 0..6u64]
+    assert state_from(trace, std.text.join(small, ",")) == std.text.join(small.slice(0, 5), ",")
+    let (large, larger) = (entry("a", 150), entry("z", 200))
+    let rest = std.text.join(small.slice(0, 3), ",")
+    // 302 + 151 + 201 characters: without the last large one it fits.
+    assert state_from(trace, "$large,$rest,$larger") == "$large,$rest"
+    // One large entry is enough to lose, so the small ones after it stay.
+    assert state_from(trace, std.text.join([small[0].clone(), large, small[1].clone(), small[2].clone(), small[3].clone()], ",")) == std.text.join(small.slice(0, 4), ",")
+    let exact = std.text.join([entry("a", 128), entry("b", 128), entry("c", 128), entry("d", 125)], ",")
+    assert exact.len() == 512 && state_from(trace, exact) == exact
+}
+
+priv fn with_state(state: str, flags: str = "01") -> TracingContext { TracingContext { trace_state: state.clone(), ..inbound(flags) } }
+
+test "the tracestate goes with the trace of the context, to the targets only" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let urls: Vec<str> = ["https://a.test/", "https://b.test/"]
+        call_hosts(c, TracingHeadersConfig { context: with_state("vendor=abc"), tracing_headers: ["b.test"], trace_propagation_targets: ["a.test"] }, urls)
+        call_hosts(c, TracingHeadersConfig { context: with_state("a=1\r\nx: 1"), trace_propagation_targets: ["a.test"] }, urls)
+        call_hosts(c, TracingHeadersConfig { context: TracingContext { trace_state: "vendor=abc" }, trace_propagation_targets: ["a.test"] }, urls)
+        let _ = c.shutdown()
+        assert header(0, "tracestate") == "vendor=abc" && header(0, "traceparent") == "00-$TRACE-$SPAN-01"
+        for i in 1..6u64 { assert header(i, "tracestate") == "" }
+        assert header(2, "traceparent") == "00-$TRACE-$SPAN-01" && header(4, "traceparent") != ""
+    }
+}
+
+priv fn call_with_own(client: Client, own: Vec<(str, str)>) needs { Services } {
+    provide { TracingHeaders(client, context: with_state("vendor=abc"), trace_propagation_targets: ["a.test"]) } {
+        let request = http.ClientRequest.get("https://a.test/")
+        for (name, value) in own { request = request.with_header(name, value) ?? return }
+        let _ = http.Client.execute(request) ?? return
+    }
+}
+
+test "a request keeps its own trace whole, and loses a tracestate without one" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_with_own(c, [("traceparent", "own"), ("tracestate", "own=1")])
+        call_with_own(c, [("traceparent", "own")])
+        call_with_own(c, [("tracestate", "own=1")])
+        let _ = c.shutdown()
+        assert header(0, "traceparent") == "own" && header(0, "tracestate") == "own=1"
+        assert header(1, "traceparent") == "own" && header(1, "tracestate") == ""
+        assert header(2, "traceparent") == "00-$TRACE-$SPAN-01" && header(2, "tracestate") == "vendor=abc"
+    }
+}
+
+test "a tracestate of the request does not stay with a new trace" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        provide_without_state(c)
+        let _ = c.shutdown()
+        assert header(0, "traceparent") == "00-$TRACE-$SPAN-01" && header(0, "tracestate") == ""
+    }
+}
+
+priv fn provide_without_state(client: Client) needs { Services } {
+    provide { TracingHeaders(client, context: inbound(), trace_propagation_targets: ["a.test"]) } {
+        let request = http.ClientRequest.get("https://a.test/").with_header("tracestate", "own=1") ?? return
+        let _ = http.Client.execute(request) ?? return
+    }
+}
+
+priv fn call_in_two_traces(client: Client) needs { std.Log, Services } {
+    let tracing = with_state("vendor=abc")
+    provide { Logs(client) } {
+        provide { TracingHeaders(client, context: with_state("vendor=abc"), trace_propagation_targets: ["a.test"]) } {
+            let same = std.Log.span_at(.Info, "", tracing.trace, "same")
+            get("https://a.test/")
+            same.end()
+            let other = std.Log.span("other")
+            get("https://a.test/")
+            other.end()
+        }
+    }
+}
+
+test "a span in another trace does not take the tracestate along" {
+    provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_in_two_traces(c)
+        let _ = c.shutdown()
+        assert header(0, "traceparent").contains(TRACE) && !header(0, "traceparent").contains(SPAN) && header(0, "tracestate") == "vendor=abc"
+        assert header(1, "traceparent") != "" && !header(1, "traceparent").contains(TRACE) && header(1, "tracestate") == ""
+    }
+}
+
+test "a wildcard is every subdomain, and nothing else" {
+    for (allowed, host, matches) in [
+        ("*.example.com", "api.example.com", true), (" *.EXAMPLE.com ", "a.b.example.com", true), ("*.corp.internal", "db.corp.internal", true),
+        ("*.example.com", "example.com", false), ("*.example.com", ".example.com", false), ("*.example.com", "evilexample.com", false),
+        ("*.example.com", "api.example.com.evil.test", false), ("*.example.com", "", false),
+        ("*", "a.test", false), ("*.", "a.", false), ("*.com", "example.com", false), ("*.internal", "db.internal", false), ("*.com.", "example.com.", false),
+        ("*example.com", "evilexample.com", false), ("api.*", "api.test", false), ("*.*.com", "a.b.com", false), ("a.*.example.com", "a.b.example.com", false),
+        ("*.0.0.1", "127.0.0.1", false), ("example.com", "api.example.com", false),
+    ] {
+        assert is_host(allowed, host) == matches
+        assert is_target(allowed, host, "https://$host") == matches
+    }
+}
+
+test "both lists take wildcards, and one with a scheme is for that scheme and port" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        call_hosts(c, TracingHeadersConfig { context: inbound(), tracing_headers: ["*.example.com"], trace_propagation_targets: ["https://*.example.com:8443", "https://*.b.test"] }, [
+            "https://api.example.com:8443/", "https://api.example.com/", "http://api.example.com:8443/", "https://example.com:8443/",
+            "https://x.y.b.test:443/", "https://api.example.com@evil.test:8443/",
+        ])
+        let _ = c.shutdown()
+        let trace = "00-$TRACE-$SPAN-01"
+        assert [tracing_of(i) for i in 0..6u64] == ["user-1|s-1||$trace", "user-1|s-1||", "user-1|s-1||", "|||", "|||$trace", "|||"]
+    }
+}
+
+priv fn config_of(hosts: Vec<str>, targets: Vec<str>) -> TracingHeadersConfig {
+    TracingHeadersConfig { tracing_headers: hosts.clone(), trace_propagation_targets: targets.clone() }
+}
+
+test "hosts that match nothing are named once" {
+    assert unusable_hosts(config_of([" API.example.com ", "*.example.com", "localhost", "127.0.0.1", "[::1]"], ["a.test", "https://a.test:8443", "https://*.a.test", "http://[::1]:80"])).is_empty()
+    let bad: Vec<str> = ["*", "*.com", "https://a.test", "a.test:80", ""]
+    assert unusable_hosts(config_of(bad, [])) == bad
+    let bad_targets: Vec<str> = ["*.com", "https://*.com", "https://*", "https://api.*", "a.test:80", "https://"]
+    assert unusable_hosts(config_of([], bad_targets)) == bad_targets
+    let secret: Vec<str> = ["user:hunter2@a.test", "a.test/path?token=hunter2", "https://a.test/path?token=hunter2", "https://a.test?token=hunter2", "a.test#hunter2", "a.test/hunter2?next=https://b.test", "a.test?hunter2://b", "a.test\\hunter2"]
+    assert unusable_hosts(config_of(secret, [])) == ["(an entry with `@`)", "a.test...", "https://a.test...", "https://a.test...", "a.test...", "a.test...", "a.test...", "a.test..."]
+    provide { Test } {
+        let c = Client.new(project_token: "phc_test")
+        call_hosts(c, config_of(["*.com"], []), ["https://a.com/", "https://b.com/"])
+        call_hosts(c, config_of(["*.com"], []), ["https://a.com/"])
+        let off = Client.new(disabled: true)
+        call_hosts(off, config_of(["*.com"], []), ["https://a.com/"])
+        let _ = off.shutdown()
+        assert Test.warnings().len() == 1 && Test.warnings()[0].contains("match no request: *.com.")
+        let _ = c.shutdown()
+    }
+}

@@ -77,6 +77,8 @@ pub struct TestSpan {
     pub span_id: str,
     /// Empty for the first span of a trace.
     pub parent_span_id: str,
+    /// The W3C `tracestate`, empty for a span without one.
+    pub trace_state: str = "",
     pub start: std.time.Timestamp,
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.
@@ -403,6 +405,7 @@ priv fn keep_spans(mut s: TestServer, root: std.json.DocNode) -> bool {
             trace_id: text_or(span, "traceId", ""),
             span_id: text_or(span, "spanId", ""),
             parent_span_id: text_or(span, "parentSpanId", ""),
+            trace_state: text_or(span, "traceState", ""),
             start: otlp_time(span, "startTimeUnixNano"),
             end: otlp_time(span, "endTimeUnixNano"),
             attributes: otlp_object(span.get("attributes")),

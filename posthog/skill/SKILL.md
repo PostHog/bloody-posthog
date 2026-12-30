@@ -142,7 +142,7 @@ The layers of one client never send the same record or span twice, however they 
 | `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
 | `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
 | `linear_not_consumed` on `client` | pass it to `posthog.run`, or `defer client.shutdown()` |
-| `live_view` when moving a client into `run` with flags that borrow it | evaluate inside `run`. `with_background_flush` can use flags evaluated earlier |
+| `live_view` when moving a client into `run` with flags that borrow it | evaluate inside `run`, or bring them in with `flags.detach()` and `client.attach_flags(kept)`. `with_background_flush` can use flags evaluated earlier |
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
@@ -164,7 +164,7 @@ The layers of one client never send the same record or span twice, however they 
 | `flush_at` | 100 | queued events that trigger a send |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush`, and not on WebAssembly |
 | `max_batch_size` | 100 | |
-| `max_queue_size` | 10000 | new events are dropped beyond it |
+| `max_queue_size` | 10000 | **new** events are dropped beyond it, so that one returned as `.Queued` never makes room for another. Logs drop the oldest, spans the new ones |
 | `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | for each attempt, `0` for no request timeout |
 | `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
@@ -179,7 +179,7 @@ The layers of one client never send the same record or span twice, however they 
 | `debug` | `false` | writes every request and its answer to stderr |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, such as a desktop app. Without it, PostHog treats the program as a server and leaves out flags limited to clients |
 
-Avoid flushing the same client from a task that your HTTP client waits for. A second `flush` stops waiting if a send makes no progress for the request timeout plus a second (about 16 seconds when the timeout is `0`). It reports `stopped: .Some(.ShutdownCancelled)` without cancelling the request.
+Avoid flushing the same client from a task that your HTTP client waits for. A second `flush` stops waiting if a send makes no progress for the request timeout plus a second (about 16 seconds when the timeout is `0`). It reports `stopped: .Some(.SendInProgress)`, also if the request is just slow. The request keeps running, and what is queued stays queued: flush again later.
 
 Environment variables, on native platforms only:
 

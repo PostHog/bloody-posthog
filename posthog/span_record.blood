@@ -78,9 +78,10 @@ pub fn SpanRecord.with_parent(move s: SpanRecord, parent: std.log.SpanContext) -
     s.parent = .Some(parent)
     s
 }
-/// Sets the W3C `tracestate` that belongs to the trace.
+/// Sets the W3C `tracestate` that belongs to the trace. One that is not valid is left out. A record
+/// that gets the open span of its task as its parent has the state of that one.
 pub fn SpanRecord.with_trace_state(move s: SpanRecord, trace_state: str) -> SpanRecord {
-    s.trace_state = trace_state.clone()
+    s.trace_state = clean_trace_state(trace_state)
     s
 }
 /// Sets the kind, which is `Internal` without it.
@@ -188,9 +189,11 @@ priv fn kind_of(name: str) -> Option<SpanKind> {
 
 priv fn status_name(status: std.log.SpanStatus) -> str { match status { .Unset => "unset", .Ok => "ok", .Error => "error" } }
 
-/// Adds the fields of a span. `otel.kind` is its kind instead.
+/// Adds the fields of a span. `otel.kind` is its kind instead, and `begin_live` reads
+/// `otel.trace_state`.
 priv fn put_span_fields(mut s: SpanRecord, fields: [std.log.Field]) {
     for field in fields {
+        if field.key() == TRACE_STATE_FIELD { continue }
         if field.key() == KIND_FIELD {
             if field is .Str(_, name) { if kind_of(name) is .Some(kind) { s.kind = kind; continue } }
         }

@@ -211,12 +211,15 @@ fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errn
     if tracer.start_now("charge", .Client).finish_now() is .Some(done) { let _ = client.capture_span(done) }
 }
 
+fn is_cancelled(reason: posthog.LossReason) -> bool { reason is .ShutdownCancelled }
+
 pub fn main() fails { std.os.Errno } {
     provide { posthog.Live } {
         provide { posthog.OsInfo.None } {
             let client = posthog.Client.new(project_token: "phc_test")
             defer client.shutdown()
             charge(client)?
+            if client.flush().stopped is .Some(reason) { let _ = is_cancelled(reason) }
         }
     }
 }
@@ -228,7 +231,7 @@ blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.14.0"
 blood rewrite "$root/posthog/skill/migrations/to-0.15.0.rules" --apply | tee "$work/notes"
-for symbol in posthog.Client.capture_span posthog.OsInfo.None; do
+for symbol in posthog.Client.capture_span posthog.OsInfo.None posthog.LossReason; do
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.14.0 program"

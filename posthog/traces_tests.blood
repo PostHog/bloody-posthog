@@ -700,3 +700,37 @@ test "a record without ids is inside its parent, or the open span of its task" {
         assert spans[5].parent_span_id == "" && spans[5].trace_id != spans[2].trace_id
     }
 }
+
+priv fn spans_with_state(client: Client, tracing: TracingContext) needs { std.Log, Services } {
+    provide { Traces(client) } {
+        let request = std.Log.span_at(.Info, "", tracing.trace, "request", [.Str("otel.trace_state", tracing.trace_state)])
+        std.Log.with_span("child", [.Str("otel.trace_state", "other=1")]) { std.Log.with_span("grandchild") {} }
+        request.end()
+        std.Log.with_span("root", [.Str("otel.trace_state", tracing.trace_state)]) {}
+    }
+}
+
+test "a span that continues a trace has its tracestate, as do those inside it" {
+    let trace = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    for (given, sent) in [("vendor=abc,other=def", "vendor=abc,other=def"), ("no-value", ""), ("", "")] {
+        provide { Test, std.Log.Null } {
+            let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+            spans_with_state(c, TracingContext { trace, trace_state: given.clone() })
+            let _ = c.shutdown()
+            let spans = Test.spans()
+            assert [s.name.clone() for s in spans] == ["grandchild", "child", "request", "root"]
+            assert [s.trace_state.clone() for s in spans] == [sent.clone(), sent.clone(), sent.clone(), ""]
+            for s in spans { assert s.attribute("otel.trace_state") == .None }
+        }
+    }
+}
+
+test "capture_span sends the tracestate of its span" {
+    provide { Test } {
+        let span = some_span("a").with_trace_state(" vendor=abc ,")
+        let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
+        assert c.capture_span(span) == .Queued
+        let _ = c.shutdown()
+        assert Test.spans()[0].trace_state == "vendor=abc"
+    }
+}

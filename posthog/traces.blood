@@ -9,6 +9,8 @@ priv const MAX_PART_ATTRIBUTES: u64 = 128
 priv const MAX_LINKS: u64 = 128
 /// The field that sets a span's kind, as other OpenTelemetry bridges for logs name it.
 priv const KIND_FIELD: str = "otel.kind"
+/// The field with the W3C `tracestate` of the caller, for a span that continues its trace.
+priv const TRACE_STATE_FIELD: str = "otel.trace_state"
 
 /// What `Client.capture_span` did with a span.
 @derive(Copy, Eq, Show)
@@ -76,7 +78,10 @@ priv fn warn_traces_off(c: Client) needs { Reporter } {
 priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Services } {
     let .Some(config) = tracing(c) else { return .Disabled }
     if span.ctx is .None {
-        if span.parent is .None { span.parent = current_span(c) }
+        if span.parent is .None {
+            span.parent = current_span(c)
+            if span.parent is .Some(p) && span.trace_state.is_empty() { span.trace_state = state_of_live(c, p) }
+        }
         span.ctx = .Some(new_span_context(span.parent))
     }
     let (ctx, parent, trace_state) = (span.ctx, span.parent, span.trace_state.clone())
@@ -128,6 +133,11 @@ priv fn live_key(trace_id: std.log.TraceId, span_id: std.log.SpanId) -> std.log.
     std.log.SpanContext { trace_id, span_id, flags: 0, is_remote: false }
 }
 
+/// The `tracestate` that the open span `ctx` has.
+priv fn state_of_live(c: Client, ctx: std.log.SpanContext) -> str {
+    c.traces.with { mut s => if s.live.get_view(live_key(ctx.trace_id, ctx.span_id)) is .Some(live) { live.data.trace_state.clone() } else { "" } }
+}
+
 /// Starts to record the span `ctx`, and returns whether there was room for it.
 priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> bool
     needs { Services } {
@@ -135,13 +145,19 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
     put_span_fields(mut data, fields)
     if !blank(context.distinct_id) { fill_entry(mut data.attributes, DISTINCT_ID, text_value(context.distinct_id)) }
     if !blank(context.session_id) { fill_entry(mut data.attributes, SESSION_ID, text_value(context.session_id)) }
+    // A span inside one of this program has the state of that one.
+    let is_remote = if parent is .Some(p) { p.is_remote } else { false }
+    if is_remote { data.trace_state = trace_state_field(fields) ?? state_for(ctx, context) }
     let now = std.sys.Clock.now()
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     let (began, evicted, first) = c.traces.with { mut s =>
         data.start_ns = wall_ns
         // On the clock of its parent, so that it does not seem to begin before it.
         if parent is .Some(outer) {
-            if s.live.get_view(live_key(ctx.trace_id, outer.span_id)) is .Some(p) { data.start_ns = p.data.start_ns + std.u64.saturating_sub(now, p.start_ns) }
+            if s.live.get_view(live_key(ctx.trace_id, outer.span_id)) is .Some(p) {
+                data.start_ns = p.data.start_ns + std.u64.saturating_sub(now, p.start_ns)
+                if !is_remote { data.trace_state = p.data.trace_state.clone() }
+            }
         }
         let evicted: u64 = 0
         if s.live.len() >= config.max_live_spans {
@@ -194,7 +210,8 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
 ///
 /// A span is inside the open span of its task. One that fails has the status `error`. A forked task
 /// does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`,
-/// or with the one that `std.log.SpanContext.parse_traceparent` reads from a request.
+/// or with the one that `TracingContext.read` finds in a request. The field `otel.trace_state`
+/// takes its `trace_state`, which the spans inside that one inherit.
 ///
 /// Spans of `Info` and above are sent, and those below that `LogsConfig.layer_min_level` or the log
 /// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.

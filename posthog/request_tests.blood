@@ -269,3 +269,28 @@ test "a BeforeSend layer that ends with `..` passes on the rest" {
         assert Test.logs()[0].attribute("email").is_some() && Test.spans()[0].attribute("email").is_some()
     }
 }
+
+priv fn request_with_state(c: Client, tracing: TracingContext) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, tracing) } {
+        scope {
+            let task = fork { std.Log.with_span("task") {} }
+            std.tasks.Task.join_ok(move task)
+        }
+        std.Log.with_span("GET /") {
+            std.Log.with_span("db") {}
+            let _ = c.capture_span(SpanRecord.new("read", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }))
+        }
+        // In a trace of its own.
+        std.Log.span_at(.Info, "", .Some(new_span_context()), "other").end()
+    }
+}
+
+test "the spans of a request have the tracestate of its caller" {
+    provide { Test, std.Log.Null } {
+        let trace = a_caller()?
+        let c = traced_client()
+        request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
+        let _ = c.shutdown()
+        assert ["${s.name}:${s.trace_state}" for s in Test.spans()] == ["task:vendor=abc", "db:vendor=abc", "read:vendor=abc", "GET /:vendor=abc", "other:"]
+    }
+}
