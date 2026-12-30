@@ -2,7 +2,7 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
-## Unreleased
+## 0.13.0 - 2026-12-30
 
 - Changed: on servers (the default), `LogExceptions` still reports errors but no longer shares log steps across requests. To include steps, provide `posthog.ExceptionSteps(client)` once per request. Single-user clients keep their existing behavior.
 - Added: provide `posthog.LogSpan(span.context())` around a fork to carry its trace into child tasks.
@@ -13,7 +13,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `posthogInstance` runs concurrent WebAssembly requests in separate instances, flushes a retained client on a host timer and can report escaping traps through an independent host callback. Node 24 and later can also run WASI Preview 1 libraries with JSPI and `posthog-wasi.js`.
 - Docs: flags evaluated before `with_background_flush` can be read inside it. Evaluate inside `run` instead when it takes ownership of the client.
 - Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. A `SIGKILL` for another reason is still not reported, unless another process of the same control group ran out of memory just before. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
-- Changed: `posthog.SupervisorServices` includes `std.sys.Fs`. A `main` that provides `posthog.native.Live` does not change. A function that names the services of `supervise` one by one, or a test that provides them so, needs `std.sys.Fs` too.
+- Changed: `posthog.SupervisorServices` includes `std.sys.Fs`, and `posthog.native.StackTrace` needs it too. A `main` that provides `posthog.native.Live` does not change. If you wire these services individually, add `std.sys.Fs`.
 - Fixed: at shutdown, a client counts the whole time that it waited for its background flush. Where timers run late, as on Windows, it could wait a little longer than `shutdown_timeout_ms`.
 - Added: tracing headers, which link the events, logs and errors of several services. `posthog.TracingContext.read` takes the person, the session and the trace from a request (`X-POSTHOG-DISTINCT-ID`, `X-POSTHOG-SESSION-ID` and the W3C `traceparent`), and `Event.with_tracing` puts them on an event. The `posthog.TracingHeaders` layer sends the headers to the hosts that you list, and to none without a list.
 - Added: an exception that is captured inside a `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer has `$trace_id` and `$span_id`.
