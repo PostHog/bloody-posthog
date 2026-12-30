@@ -14,8 +14,9 @@ A desktop app or command-line tool on a person's own device is a client, not a s
 
 Events and flags work in full. For errors:
 
-- Caught errors have a type and message, but no stack trace. PostHog cannot read PDB files yet.
-- `supervise` reports traps, crashes and uncaught failures, with the `posthog.native` package. The report has the function, file and line of a trap. Other functions need a build with `--symbols` and its PDB file next to the program.
+- Caught errors have a type and message. With `posthog.native` and a build with `--symbols` they also have a stack trace, of which PostHog shows only the addresses: it cannot read PDB files yet, so there is nothing to upload. The PDB files of Blood 0.0.27 have function names, but no source files or lines.
+- `supervise` reports traps, crashes and uncaught failures, with the `posthog.native` package. The report has the function, file and line of a trap. Other frames need a build with `--symbols`, and have names only with its PDB file next to the program.
+- `posthog-supervise` sends only the frames that have a name.
 
 ## WebAssembly
 

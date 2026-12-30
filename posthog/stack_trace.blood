@@ -3,18 +3,18 @@ namespace posthog
 /// The running program's own binary, as its debug symbols identify it.
 @derive(Eq)
 pub struct BinaryImage {
-    /// `macho` or `elf`.
+    /// `macho`, `elf` or `pe`.
     pub format: str,
     pub debug_id: str,
     pub load_address: u64,
-    /// The address the binary was linked for.
+    /// The address the binary was linked for. Windows replaces it in memory with `load_address`.
     pub link_address: u64,
     pub size: u64,
     pub arch: str,
 }
 
 /// Reads the call stack, for the stack traces of errors. `Live` has none: the `posthog.native`
-/// package reads them on macOS and Linux, and `posthog.native.Live` provides that.
+/// package reads them on macOS, Linux and Windows, and `posthog.native.Live` provides that.
 pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;

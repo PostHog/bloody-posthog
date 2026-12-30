@@ -36,7 +36,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Logs | yes | yes | yes | yes |
 | Traces | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
-| Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
+| Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | the same, but addresses only | no |
 | Crash reports | with `posthog.native` | with `posthog.native` | with `posthog.native` | escaping traps via host `captureCrash` |
 | Sending in the background | yes | yes | yes | with `app.background` on a JSPI instance |
 | Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |

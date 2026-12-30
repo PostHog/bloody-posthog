@@ -31,6 +31,8 @@ priv struct StackFrame {
     /// Inlined into the frame after it, which has the same address.
     inline: bool = false,
     in_app: bool = true,
+    /// A crash on Windows told only the module, so this may be a function of the runtime.
+    module_only: bool = false,
 }
 
 /// Properties only the SDK sets on an exception.

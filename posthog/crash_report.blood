@@ -77,8 +77,10 @@ priv fn ends_in_exception(stderr: str) -> bool {
 /// Reads the crash of a Windows program, which has an exception code instead of a signal.
 priv fn read_exception(stderr: str) -> Option<CrashReport> {
     let (line, frames) = last_report(stderr, EXCEPTION) ?? return .None
-    let (code, _) = split_once(line, " ")
-    // The rest of the line is an address, which differs from one run to the next.
+    let (code, rest) = split_once(line, " ")
+    // The rest of the line is the address that crashed, which differs from one run to the next.
+    // It is also the first frame, and the only one that is not the address after a call.
+    if frames.len() > 0 && frame_address(rest) == .Some(frames[0].address) { frames[0].address += 1 }
     let kind = exception_name(code)
     .Some(CrashReport { kind: kind.clone(), value: "$kind (0x$code)", mechanism: "exception", source: "blood.crash", frames })
 }
@@ -147,16 +149,18 @@ priv fn read_frame(line: str) -> Option<StackFrame> {
     let (_, text) = split_once(line[3..line.len()].clone(), " ")
     let (symbol, hex) = split_once(text, " (0x")
     let on_windows = symbol.contains(" + 0x")
+    let module_only = !on_windows && symbol.contains("+0x")
     if on_windows { symbol = split_once(symbol, " + 0x").0 }
-    if hex.is_empty() || symbol.contains("+0x") { symbol = "" }
+    if hex.is_empty() || module_only { symbol = "" }
     let address = frame_address(if hex.is_empty() { text } else { "0x$hex" }) ?? return .None
     if address == std.u64.MAX { return .None }
     let function = function_name(symbol)
     // An instance of a generic function, which has a hash, may have the program's code inlined.
     // Windows also names its own functions, which have no namespace.
     let in_app = (!is_system(symbol) || function != symbol) && (!on_windows || symbol.contains("."))
-    // The runtime prints the address of each call, and PostHog reads each as the one after.
-    .Some(StackFrame { address: address + 1, function, in_app })
+    // PostHog reads each address as the one after a call. The runtime prints those on Windows, and
+    // the address of the call itself elsewhere.
+    .Some(StackFrame { address: if on_windows || module_only { address } else { address + 1 }, function, in_app, module_only })
 }
 
 /// The runtime cuts the symbols it prints at this length, hash included.
@@ -208,10 +212,16 @@ priv fn place_trap(mut frames: Vec<StackFrame>, kind: str, place: str, location:
         }
     }
     for i in 0..frames.len() {
-        let StackFrame { address, function: physical, in_app: physical_in_app, .. } = frames[i].clone()
+        let StackFrame { address, function: physical, in_app: physical_in_app, module_only, .. } = frames[i].clone()
         if is_trap_helper(physical) { continue }
         if !physical.is_empty() {
             // It was inlined. PostHog replaces this frame when debug symbols say the same.
+            frames.insert(i, StackFrame { address, inline: true, ..site }) ?? ()
+            return
+        }
+        // On Windows the first frames are always the runtime's. Debug symbols will say so, and must
+        // not replace the only place that has the file and the line.
+        if module_only {
             frames.insert(i, StackFrame { address, inline: true, ..site }) ?? ()
             return
         }

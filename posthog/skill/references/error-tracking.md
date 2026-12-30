@@ -5,7 +5,7 @@ Blood has no exceptions, and nothing is captured automatically. There are three 
 | What | How | Where |
 |---|---|---|
 | A failure you catch | `capture_exception` | everywhere |
-| Its stack trace | the `posthog.native` package | macOS and Linux |
+| Its stack trace | the `posthog.native` package | macOS and Linux, and addresses only on Windows |
 | A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS, Linux and Windows |
 | A kill because memory ran out | the same | Linux |
 | `std.Log.error` | the `posthog.LogExceptions` layer | everywhere |
@@ -150,11 +150,12 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 - Release the exact binary that this command built. Building again, even from the same source, needs another upload.
 - In your own code, provide `posthog.native.Live`. A program run by `posthog-supervise` does not need the SDK.
-- Without `--symbols`, caught errors on Linux have no stack trace at all.
+- Without `--symbols`, caught errors on Linux and Windows have no stack trace at all.
 - On Linux, `strip` only after uploading.
 - `--include-source` uploads your source code. Ask the user first.
-- Stack traces work on macOS and Linux. For Alpine and other musl systems, build with `--target x86_64-unknown-linux-musl` or `--target aarch64-unknown-linux-musl`.
-- Caught errors on Windows and WebAssembly have the type and message only. Crash reports on Windows have the functions that the program itself can name. Uploading symbols of either does not help.
+- Readable stack traces work on macOS and Linux. For Alpine and other musl systems, build with `--target x86_64-unknown-linux-musl` or `--target aarch64-unknown-linux-musl`.
+- On Windows, PostHog shows only the addresses of a caught error's frames, because it cannot read PDB files yet. Crash reports also have the functions that the program itself can name. Do not try to upload the PDB file.
+- Caught errors on WebAssembly have the type and message only. Uploading symbols does not help.
 
 ## Check that it works
 
