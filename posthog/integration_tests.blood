@@ -1378,8 +1378,9 @@ priv layer ForkingHttp(client: Client): http.Client needs { http.Client, Service
 
 priv fn flush_in_task(client: Client) needs { Services, std.tasks.Tasks } {
     scope {
-        let task = fork { let _ = client.flush() }
-        std.tasks.Task.join_ok(move task)
+        let task = fork { client.flush() }
+        let report = std.tasks.Task.join_ok(move task)
+        assert !report.is_complete() && report.stopped == .Some(.ShutdownCancelled)
     }
 }
 
@@ -1397,6 +1398,32 @@ test "a flush in a task that a send waits for gives up" {
         assert c.pending() == 0
         let _ = c.shutdown()
         assert Recorded.losses().is_empty()
+    }
+}
+
+@timeout(ms: 30_000)
+test "a request without a timeout can wait for a task that flushes the same client" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
+        let _ = c.capture(named("A"))
+        flush_with_forking_http(c)
+        assert c.pending() == 0
+        assert c.shutdown().is_complete()
+        assert http.ClientStubCtrl.request_count() == 1 && names(0) == "A"
+        assert http.ClientStubCtrl.requests()[0].timeout.total_ms == 0
+        assert Recorded.losses().is_empty()
+    }
+}
+
+@timeout(ms: 10_000)
+test "a concurrent flush still waits for a request without a timeout" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
+        let _ = c.capture(named("A"))
+        let report = flush_behind_a_send(c)
+        assert report.sent == 1 && report.is_complete()
+        assert c.shutdown().is_complete()
+        assert http.ClientStubCtrl.request_count() == 1
     }
 }
 

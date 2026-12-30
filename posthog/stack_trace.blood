@@ -19,6 +19,8 @@ pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;
     fn image() -> Option<BinaryImage>;
+    /// The executable of a running child, at its own load address, for `supervise_program`.
+    fn program_image(pid: u32) -> Option<BinaryImage> { .None }
 }
 
 /// No stack traces: errors are reported with their type and message.

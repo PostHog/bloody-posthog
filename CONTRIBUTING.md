@@ -35,6 +35,8 @@ The WebAssembly tests need Clang, `wasm-ld` and something to run in, listed in `
 blood build webcases --release --emit cdylib --target wasm32-unknown-unknown -o cases.wasm
 node scripts/test-web.mjs cases.wasm worker "$(command -v google-chrome)" # or Firefox
 node scripts/test-web.mjs cases.wasm cli node
+blood build webcases --release --emit cdylib --target wasm32-wasip1 -o cases-wasi.wasm
+node scripts/test-web.mjs cases-wasi.wasm wasi node # Node 24 or later
 ```
 
 `compliance` is the adapter for the [SDK test harness](https://github.com/PostHog/posthog-sdk-test-harness):

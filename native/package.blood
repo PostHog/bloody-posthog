@@ -7,7 +7,7 @@ Package {
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
-        symbols: ["backtrace", "_dyld_get_image_header", "memcpy", "getauxval", "unsetenv", "_putenv_s", "posthog_backtrace"]
+        symbols: ["backtrace", "_dyld_get_image_header", "memcpy", "getauxval", "unsetenv", "_putenv_s", "posthog_backtrace", "proc_pidinfo", "proc_pidpath"]
         linux: Link { c_sources: ["stack_trace_linux.c"] }
     }
 }

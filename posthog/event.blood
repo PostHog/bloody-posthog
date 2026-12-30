@@ -18,6 +18,8 @@ pub struct Event {
     priv uuid: Option<str> = .None,
     priv disable_geoip: Option<bool> = .None,
     priv exception: Option<Exception> = .None,
+    /// Only the innermost matching request can attach steps to a manually captured exception.
+    priv step_client: Option<u64> = .None,
     priv fingerprint: str = "",
     /// From `with_tracing`. Only an exception has it on the wire.
     priv trace: Option<std.log.SpanContext> = .None,

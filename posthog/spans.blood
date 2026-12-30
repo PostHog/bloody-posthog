@@ -18,7 +18,7 @@ priv fn open_span(c: Client, level: std.log.Level, target: str, parent: Option<s
     let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
     match move below {
         .Some(open) => {
-            push_span(c, OpenSpan { ctx: open.ctx, is_below: true })
+            push_span(c.spans, OpenSpan { ctx: open.ctx, is_below: true })
             .Some(move open)
         },
         .None => {
@@ -26,29 +26,31 @@ priv fn open_span(c: Client, level: std.log.Level, target: str, parent: Option<s
             // The log underneath keeps no spans, so this one gets its ids here.
             let ctx = new_span(outer) ?? return .None
             let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
-            push_span(c, OpenSpan { ctx, is_below: false })
+            push_span(c.spans, OpenSpan { ctx, is_below: false })
             .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
         },
     }
 }
 
 priv fn close_span(c: Client, move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) needs { std.Log } {
-    if pop_span(c, open.ctx) { std.Log.end_span(move open, status, fields) }
+    if pop_span(c.spans, open.ctx) { std.Log.end_span(move open, status, fields) }
     else { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
 /// The innermost open span of this task.
-priv fn current_span(c: Client) -> Option<std.log.SpanContext> {
+priv fn current_span(c: Client) -> Option<std.log.SpanContext> { active_span(c.spans, .None) }
+
+priv fn active_span(spans: std.sync.Mutex<OpenSpans>, inherited: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
     let job = std.tasks.job_id()
-    c.spans.with { mut s =>
-        let .Some(open) = s.by_job.get_view(job) else { return .None }
-        if open.is_empty() { .None } else { .Some(open[open.len() - 1].ctx) }
+    spans.with { mut s =>
+        let .Some(open) = s.by_job.get_view(job) else { return inherited }
+        if open.is_empty() { inherited } else { .Some(open[open.len() - 1].ctx) }
     }
 }
 
-priv fn push_span(c: Client, span: OpenSpan) {
+priv fn push_span(spans: std.sync.Mutex<OpenSpans>, span: OpenSpan) {
     let job = std.tasks.job_id()
-    c.spans.with { mut s =>
+    spans.with { mut s =>
         let open = s.by_job.remove(job) ?? []
         open.push(span)
         s.by_job.insert(job, move open)
@@ -56,9 +58,9 @@ priv fn push_span(c: Client, span: OpenSpan) {
 }
 
 /// Forgets the span, and returns whether the log underneath has to end it.
-priv fn pop_span(c: Client, ctx: std.log.SpanContext) -> bool {
+priv fn pop_span(spans: std.sync.Mutex<OpenSpans>, ctx: std.log.SpanContext) -> bool {
     let job = std.tasks.job_id()
-    c.spans.with { mut s =>
+    spans.with { mut s =>
         let is_below = true
         let open = s.by_job.remove(job) ?? []
         // Spans usually end in the reverse of the order they began in.

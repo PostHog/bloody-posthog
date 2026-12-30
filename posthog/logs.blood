@@ -36,7 +36,8 @@ pub struct LogAttributes {
 /// No attributes yet. Add them with `with`.
 pub fn LogAttributes.new() -> LogAttributes { LogAttributes {} }
 
-/// Sets an attribute, from any `std.Json` value. `null` leaves it out.
+/// Sets an attribute, from any `std.Json` value. `null` leaves it out. Use `with_float` for a
+/// number that may be NaN or infinite, or `log_float` inside a list or struct.
 pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T) -> LogAttributes {
     put_entry(mut a.entries, key, log_value(value))
     a
@@ -44,7 +45,7 @@ pub fn LogAttributes.with<T: std.Json>(move a: LogAttributes, key: str, value: T
 
 /// Sets an attribute to a number, also one that is not finite. See `LogRecord.with_float`.
 pub fn LogAttributes.with_float(move a: LogAttributes, key: str, value: f64) -> LogAttributes {
-    put_entry(mut a.entries, key, float_value(value))
+    put_entry(mut a.entries, key, log_float(value))
     a
 }
 
@@ -81,8 +82,8 @@ pub fn LogRecord.with_body(move r: LogRecord, body: str) -> LogRecord {
 }
 
 /// Sets an attribute, from any `std.Json` value. A value of the same key is replaced, and `null`
-/// leaves the attribute out. JSON has no numbers that are not finite, so such a number arrives as
-/// `[Unserializable]`: `with_float` sends what it is.
+/// leaves the attribute out. A non-finite float arrives as `[Unserializable]` or, inside a list
+/// or struct, is left out. Use `with_float` for the attribute or `log_float` for a nested number.
 pub fn LogRecord.with<T: std.Json>(move r: LogRecord, key: str, value: T) -> LogRecord {
     put_entry(mut r.attributes, key, log_value(value))
     r
@@ -91,7 +92,7 @@ pub fn LogRecord.with<T: std.Json>(move r: LogRecord, key: str, value: T) -> Log
 /// Sets an attribute to a number, also one that is not finite: those arrive as the text `NaN`,
 /// `Infinity` or `-Infinity`.
 pub fn LogRecord.with_float(move r: LogRecord, key: str, value: f64) -> LogRecord {
-    put_entry(mut r.attributes, key, float_value(value))
+    put_entry(mut r.attributes, key, log_float(value))
     r
 }
 
@@ -198,14 +199,17 @@ priv fn is_on_value(value: Option<FlagValue>) -> bool {
     }
 }
 
-priv fn float_value(value: f64) -> std.json.Value {
+/// A number for a nested log attribute, with NaN and infinities as `NaN`, `Infinity` or `-Infinity`.
+///
+///     posthog.LogRecord.new("sampled").with("values", [posthog.log_float(x) for x in samples])
+pub fn log_float(value: f64) -> std.json.Value {
     if value.is_nan() { return text_value("NaN") }
     if value.is_infinite() { return text_value(if value > 0.0 { "Infinity" } else { "-Infinity" }) }
     to_value(value) ?? .Null
 }
 
-/// The value as JSON, or a mark where JSON cannot hold it. A float only becomes `null` when it is
-/// not finite, and then `null` does not mean that there is no value.
+/// `same_type` identifies a float but does not narrow `T` to let us call `log_float`. JSON writes
+/// the same `null` for NaN and both infinities. Only a bare float rules out a genuine null.
 priv fn log_value<T: std.Json>(value: T) -> std.json.Value {
     let found = to_value(value) ?? text_value(UNSERIALIZABLE)
     let is_float = std.mem.same_type<T, f64>() || std.mem.same_type<T, f32>()
@@ -217,7 +221,7 @@ priv fn field_value(field: std.log.Field) -> std.json.Value {
         .Str(_, value) => .Str { value: value.to_owned() },
         .Int(_, value) => int_value(value),
         .Uint(_, value) => to_value(value) ?? .Null,
-        .Float(_, value) => float_value(value),
+        .Float(_, value) => log_float(value),
         .Bool(_, value) => bool_value(value),
     }
 }
@@ -324,7 +328,7 @@ priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Fie
 ///
 /// A record inside a `std.Log` span has the span's trace. `Traces` sends the spans themselves. Those
 /// below `Info` count only when `LogsConfig.layer_min_level` or the log underneath wants them. A
-/// forked task does not inherit the span: pass its `context()` as `ctx`, or as the parent of a span.
+/// forked task inherits a span with `provide { posthog.LogSpan(span.context()) }` around the fork.
 ///
 /// `LogExceptions` is the other layer, which turns errors into exceptions. A program can provide
 /// both.
@@ -353,6 +357,32 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
         open_span(client, level, target, parent, name, fields)
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { close_span(client, move open, status, fields) }
+}
+
+/// Carries a span into the tasks forked inside this layer. Provide it inside `Logs`, around
+/// the work that shares the span. An explicit context or a span opened inside wins.
+///
+///     let span = std.Log.span("checkout")
+///     provide { posthog.LogSpan(span.context()) } { run_tasks() }
+///     span.end()
+pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { std.Log } {
+    let spans: std.sync.Mutex<OpenSpans> = std.sync.Mutex.new<OpenSpans>(OpenSpans {})
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let active = if ctx is .Some { ctx } else { active_span(spans, context) }
+        std.Log.emit(level, target, active, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let outer = if parent is .Some { parent } else { active_span(spans, context) }
+        let open = std.Log.begin_span(level, target, outer, name, fields)?
+        push_span(spans, OpenSpan { ctx: open.ctx, is_below: true })
+        .Some(move open)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = pop_span(spans, open.ctx)
+        std.Log.end_span(move open, status, fields)
+    }
+    ..
 }
 
 /// Wraps the `std.Log` underneath and links every record to the person and the session of

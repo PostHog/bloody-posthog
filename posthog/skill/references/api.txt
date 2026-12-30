@@ -4,7 +4,8 @@ For the whole documentation of one item: blood show --docs posthog.Client.captur
 native/stack_trace.blood:
   pub layer Environment: posthog.Environment needs { Posix, Ucrt }  // Removes environment variables on macOS, Linux and Windows, and does nothing elsewhere.
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
-  pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
+  pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
+  pub bundle Test  // Like `posthog.Test`, with the running program's real stack traces where supported.
 posthog/before_send.blood:
   pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
   pub layer BeforeSend.None: BeforeSend  // Sends every event, log record and span as it is.
@@ -15,6 +16,7 @@ posthog/client.blood:
   pub struct Client  // Queues events, logs and spans, and sends them in batches.
   pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
   pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
+  pub fn Client.flush_background(c: Client) needs { Services }  // For a timer supplied by the host.
   pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // Takes the settings of `Config` by name.
   pub fn Client.pending(c: Client) -> u64  // Events accepted and not yet delivered or lost.
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
@@ -35,6 +37,12 @@ posthog/config.blood:
   pub struct LogsConfig  // How a `Client` sends log records, as `Config.logs`.
   pub enum Runtime  // Where the program runs.
   pub struct TracesConfig  // How a `Client` sends spans, as `Config.traces`.
+posthog/crash_context.blood:
+  pub struct CrashContext  // Only what the program explicitly provides for a fatal report, not client events or logs.
+  pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, std.sys.Clock }  // Adds a message with the current time.
+  pub fn CrashContext.clear(c: CrashContext) needs { std.sys.Fs }  // Forgets the user and all steps, for example on logout.
+  pub fn CrashContext.set_user(c: CrashContext, distinct_id: str) needs { std.sys.Fs }  // Starts a fresh context for this user, discarding earlier steps.
+  pub fn supervise_with_context(move config: Config = Config {}, body: CrashContext -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Like `supervise`, but gives a single-user program a way to send a distinct id and steps with its crash report.
 posthog/defaults.blood:
   pub struct Defaults  // Properties and options for every event of a client.
   pub fn Defaults.new() -> Defaults  // No defaults yet.
@@ -98,6 +106,7 @@ posthog/flag_request.blood:
   pub fn FlagsError.code(e: FlagsError) -> str  // The error as `$feature_flag_error` names it on a `$feature_flag_called` event.
   pub fn FlagsError.hint(e: FlagsError) -> Option<str>  // What to change, for the errors that have one fix.
 posthog/log.blood:
+  pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, Services }  // Captures `std.Log.error` and keeps the newest 32 KiB of `info` and `warn` steps for the exceptions of one request and its forked tasks.
   pub layer LogExceptions(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it.
 posthog/logs.blood:
   pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs { Services }  // Queues a log record for PostHog's Logs, with the time of this call, and says what became of it.
@@ -130,6 +139,7 @@ posthog/logs.blood:
   pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord  // Sets the W3C trace flags.
   pub fn LogRecord.with_trace_id(move r: LogRecord, trace_id: str) -> LogRecord  // Links the record to a trace, by its 32 hexadecimal digits.
   pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord  // Removes an attribute, also one that `with_distinct_id`, `with_session_id` or `with_flags` set.
+  pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { std.Log }  // Carries a span into the tasks forked inside this layer.
   pub struct Logger  // Captures log records with one call for each level.
   pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Debug`.
   pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Error`.
@@ -140,6 +150,7 @@ posthog/logs.blood:
   pub struct LoggerContext  // What the records of a `Logger` have in common.
   pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
   pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
+  pub fn log_float(value: f64) -> std.json.Value  // A number for a nested log attribute, with NaN and infinities as `NaN`, `Infinity` or `-Infinity`.
 posthog/logs_stdio.blood:
   pub layer LogsStdio(client: Client, streams: StdioLogs): std.sys.Stdio needs { std.sys.Stdio, Services }  // Wraps the `std.sys.Stdio` underneath: everything is still printed, and each line also goes to PostHog's Logs, with the stream (`stdout` or `stderr`) as the attribute `log.iostream`.
   pub struct StdioLogs  // How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.
@@ -221,6 +232,10 @@ posthog/tracing_headers.blood:
   pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
   pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
+web/background.blood:
+  pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services }  // Transfers a client to the JavaScript host.
+  pub fn shutdown(handle: u64) -> bool needs { posthog.Services }  // Consume a handle from the host and report whether the last flush was complete.
+  pub fn tick(handle: u64) -> bool needs { posthog.Services }  // Flush a live handle from the host timer.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
@@ -329,6 +344,10 @@ pub struct Config {
     pub debug: bool = false,
     /// `None` reads `POSTHOG_RUNTIME` (`client` or `server`), and is a server without it.
     pub runtime: Option<Runtime> = .None,
+}
+
+/// Only what the program explicitly provides for a fatal report, not client events or logs.
+pub struct CrashContext {
 }
 
 /// Properties and options for every event of a client. They fill only what an event leaves
@@ -703,6 +722,8 @@ pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;
     fn image() -> Option<BinaryImage>;
+    /// The executable of a running child, at its own load address, for `supervise_program`.
+    fn program_image(pid: u32) -> Option<BinaryImage> { .None }
 }
 
 /// How `LogsStdio` sends each stream: the level of its records, or `None` to leave it out.

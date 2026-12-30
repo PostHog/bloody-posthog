@@ -125,7 +125,7 @@ priv fn json_of(value: otel.AttrValue) -> std.json.Value {
     match value {
         .Bool(b) => bool_value(b),
         .Int(n) => int_value(n),
-        .Float(n) => float_value(n),
+        .Float(n) => log_float(n),
         .Str(s) => text_value(s),
         .BoolArray(items) => to_value(items) ?? .Null,
         .IntArray(items) => to_value(items) ?? .Null,
@@ -156,7 +156,7 @@ priv fn bounded(attributes: Vec<otel.Attribute>, max: u32, max_length: u32) -> (
         if a.key.is_empty() { continue }
         let is_id = a.key == DISTINCT_ID || a.key == SESSION_ID
         if is_id { limit = limit.saturating_add(1) }
-        let value = if a.value is .Float(n) { if n.is_finite() { a.value.clone() } else { attr_of(float_value(n)) ?? continue } } else { a.value.clone() }
+        let value = if a.value is .Float(n) { if n.is_finite() { a.value.clone() } else { attr_of(log_float(n)) ?? continue } } else { a.value.clone() }
         if !otel.upsert_attribute(mut kept, a.key, value, limit, if is_id { 0 } else { max_length }) { dropped += 1 }
     }
     (kept, dropped)
@@ -389,7 +389,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
                     let is_remote = if outer is .Some(p) { p.is_remote && open.parent_id == .Some(p.span_id) } else { false }
                     let _ = begin_live(client, config, open.ctx, open.parent_id, is_remote, name, fields)
                 }
-                push_span(client, OpenSpan { ctx: open.ctx, is_below: true })
+                push_span(client.spans, OpenSpan { ctx: open.ctx, is_below: true })
                 .Some(move open)
             },
             .None => {
@@ -399,7 +399,7 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
                 let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
                 let is_remote = if outer is .Some(p) { p.is_remote } else { false }
                 if !begin_live(client, config, ctx, parent_id, is_remote, name, fields) { return .None }
-                push_span(client, OpenSpan { ctx, is_below: false })
+                push_span(client.spans, OpenSpan { ctx, is_below: false })
                 .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
             },
         }

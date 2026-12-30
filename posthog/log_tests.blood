@@ -18,7 +18,7 @@ priv layer OwnLog: std.Log, Logged {
 priv const STEPS: str = "properties/$$exception_steps"
 
 priv fn log_checkout(client: Client) needs { std.Log, Services } {
-    provide { LogExceptions(client) } {
+    provide { ExceptionSteps(client) } {
         std.Log.trace("ignored")
         std.Log.debug("cart loaded")
         std.Log.info("checkout started", [.Uint("items", 3), .Str("plan", "pro")])
@@ -62,7 +62,7 @@ priv fn log_info(client: Client, message: str, fields: [std.log.Field] = []) nee
 
 test "every exception of the client carries the steps, and other events do not" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
         let _ = c.capture_exception("before any")
         log_info(c, "one")
         log_info(c, " ")
@@ -81,10 +81,11 @@ test "every exception of the client carries the steps, and other events do not" 
 }
 
 priv fn log_reserved(client: Client) needs { std.Log, Services } {
-    provide { LogExceptions(client) } {
+    provide { ExceptionSteps(client) } {
         let fields: [std.log.Field; 5] = [.Str("$$message", "x"), .Uint("$$timestamp", 1), .Str("$$exception_level", "x"), .Str("$$lib", "x"), .Str("ok", "yes")]
         std.Log.info("kept", fields)
         std.Log.error("Timeout", fields)
+        std.Log.warn("out of range", [.Float("high", std.f64.INFINITY), .Float("low", std.f64.NEG_INFINITY)])
         std.Log.error("not a number", [.Float("ratio", std.f64.NAN)])
     }
 }
@@ -99,13 +100,15 @@ test "fields never replace what PostHog reserves" {
         assert at(0, "batch/0/properties/$$exception_level") == "\"error\"" && at(0, "batch/0/properties/$$lib") == "\"posthog-blood\""
         // The text is a message, even where an error's would start with its name.
         assert at(0, "batch/0/properties/$$exception_list/0/type") == "\"Error\""
-        assert at(0, "batch/1/properties/ratio") == "null"
+        assert at(0, "batch/1/properties/ratio") == "\"NaN\""
+        assert at(0, "batch/1/$STEPS/1/high") == "\"Infinity\""
+        assert at(0, "batch/1/$STEPS/1/low") == "\"-Infinity\""
     }
 }
 
 test "steps stay within their budget, the newest last" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
         for i in 0..2_000u64 { log_info(c, "é$i") }
         log_info(c, std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES, 'x')))
         let _ = c.capture_exception("x")
@@ -125,17 +128,35 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
         if event.property("$$exception_steps").is_none() { return .Some(event) }
         .Some(event.without("$$exception_steps").without("order"))
     }
-    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log.without("order")) }
     fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
+}
+
+priv fn manual_checkout(client: Client) needs { std.Log, Services } {
+    provide { Logs(client) } {
+        provide { ExceptionSteps(client) } {
+            std.Log.with_span("checkout") {
+                std.Log.info("payment", [.Str("order", "secret")])
+                let _ = client.capture(Event.exception("manual").with("order", "secret"))
+            }
+            let _ = client.capture_log(LogRecord.new("manual").with("order", "secret"))
+        }
+    }
 }
 
 test "BeforeSend sees the steps and fields, and can remove them" {
     provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(config())
         log_checkout(c)
+        manual_checkout(c)
         let _ = c.shutdown()
-        assert names(0) == "$$exception"
-        assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/0/properties/order") == "absent"
+        assert names(0) == "$$exception,$$exception"
+        for i in 0..2u64 {
+            assert at(0, "batch/$i/$STEPS") == "absent" && at(0, "batch/$i/properties/order") == "absent"
+        }
+        assert bodies(1) == "payment,manual" && !sent(1).contains("secret")
+        let trace = at(1, "$RECORDS/0/traceId")
+        assert trace.len() == 34 && at(0, "batch/1/properties/$$trace_id") == trace
     }
 }
 
@@ -261,7 +282,7 @@ priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Task
 
 test "tasks can log at once" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
         log_from_tasks(c)
         assert c.pending() == 20
         let _ = c.capture_exception("last")
@@ -297,5 +318,126 @@ test "a clock may log while the client reads it" {
         assert capture_with_logging_clock(c).is_queued()
         assert names(0) == "A"
         let _ = c.shutdown()
+    }
+}
+
+priv fn server_errors(client: Client) needs { std.Log, Services } {
+    provide { LogExceptions(client) } {
+        std.Log.info("a previous request")
+        std.Log.warn("another request")
+        std.Log.error("logged")
+        let _ = client.capture_exception("caught")
+    }
+}
+
+test "server LogExceptions captures errors but never keeps unscoped steps" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        server_errors(c)
+        let _ = c.shutdown()
+        assert names(0) == "$$exception,$$exception"
+        assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/1/$STEPS") == "absent"
+        assert Logged.lines().len() == 3
+    }
+}
+
+priv fn request_steps(client: Client, other: Client) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { ExceptionSteps(client) } {
+        std.Log.info("parent")
+        scope {
+            let child = fork {
+                let _ = client.capture_exception("child")
+                std.Log.warn("child")
+            }
+            std.tasks.Task.join_ok(move child)
+        }
+        std.Log.error("logged")
+        let _ = client.capture(Event.exception("manual"))
+        let _ = client.capture(Event.exception("own").with("$$exception_steps", json("[]")))
+        let _ = other.capture_exception("another client")
+    }
+    provide { ExceptionSteps(client) } { let _ = client.capture_exception("next request") }
+    let _ = client.capture_exception("outside")
+}
+
+test "ExceptionSteps shares snapshots with child tasks but not later requests or other clients" {
+    provide { Fakes, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        let other = Client.new(config())
+        request_steps(c, other)
+        let _ = c.shutdown()
+        let _ = other.shutdown()
+        assert names(0) == "$$exception,$$exception,$$exception,$$exception,$$exception,$$exception"
+        assert at(0, "batch/0/$STEPS/0/$$message") == "\"parent\"" && at(0, "batch/0/$STEPS/1") == "absent"
+        for i in 1..3u64 {
+            assert at(0, "batch/$i/$STEPS/0/$$message") == "\"parent\""
+            assert at(0, "batch/$i/$STEPS/1/$$message") == "\"child\"" && at(0, "batch/$i/$STEPS/2") == "absent"
+        }
+        assert at(0, "batch/3/$STEPS") == "[]"
+        assert at(0, "batch/4/$STEPS") == "absent" && at(0, "batch/5/$STEPS") == "absent"
+        assert names(1) == "$$exception" && at(1, "batch/0/$STEPS") == "absent"
+    }
+}
+
+priv fn nested_steps(client: Client) needs { Services, std.Log } {
+    provide { LogExceptions(client) } {
+        provide { ExceptionSteps(client) } {
+            std.Log.info("outer")
+            provide { ExceptionSteps(client) } {
+                let _ = client.capture_exception("empty")
+                std.Log.error("empty too")
+                std.Log.info("inner")
+                std.Log.error("inside")
+            }
+            let _ = client.capture_exception("restored")
+        }
+    }
+}
+
+test "nested ExceptionSteps isolates even an empty scope and forwards each record once" {
+    provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        nested_steps(c)
+        let _ = c.shutdown()
+        assert names(0) == "$$exception,$$exception,$$exception,$$exception"
+        assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/1/$STEPS") == "absent"
+        assert at(0, "batch/2/$STEPS/0/$$message") == "\"inner\"" && at(0, "batch/2/$STEPS/1") == "absent"
+        assert at(0, "batch/3/$STEPS/0/$$message") == "\"outer\"" && at(0, "batch/3/$STEPS/1") == "absent"
+        assert Logged.lines() == ["info  outer 0", "error  empty too 0", "info  inner 0", "error  inside 0"]
+    }
+}
+
+priv fn overlapping_steps(client: Client) needs { Services, std.Log, std.tasks.Tasks } {
+    let first = std.sync.Channel.new<bool>(1)
+    let second = std.sync.Channel.new<bool>(1)
+    scope {
+        let task = fork {
+            provide { ExceptionSteps(client) } {
+                std.Log.info("first")
+                let _ = first.send(true)
+                assert second.recv_timeout(5_000_000_000).is_ok()
+                let _ = client.capture_exception("first request")
+            }
+        }
+        provide { ExceptionSteps(client) } {
+            assert first.recv_timeout(5_000_000_000).is_ok()
+            std.Log.info("second")
+            std.Log.error("second request")
+            let _ = second.send(true)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    std.sync.Channel.release(move first)
+    std.sync.Channel.release(move second)
+}
+
+test "overlapping requests on one client never share steps" {
+    provide { Fakes, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        overlapping_steps(c)
+        let _ = c.shutdown()
+        assert names(0) == "$$exception,$$exception"
+        assert at(0, "batch/0/$STEPS/0/$$message") == "\"second\"" && at(0, "batch/0/$STEPS/1") == "absent"
+        assert at(0, "batch/1/$STEPS/0/$$message") == "\"first\"" && at(0, "batch/1/$STEPS/1") == "absent"
     }
 }

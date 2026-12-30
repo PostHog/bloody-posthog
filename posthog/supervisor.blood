@@ -45,6 +45,14 @@ pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } f
 
 /// Runs the program in a copy and returns its status, or `None` when this process is to run it.
 priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, SupervisorServices } {
+    let .Some((ended, held)) = watch_copy("1") else { return .None }
+    defer close_signals(move held)
+    report_exit(move config, ended.exit, ended.stderr, ended.greeting, ended.oom_killed)
+    .Some(exit_status(ended.exit))
+}
+
+/// The marker is `1`, or the random name of the private crash context file.
+priv fn watch_copy(marker: str) -> Option<(Ended, Option<std.sys.SignalWatcher>)> needs { Services, SupervisorServices } {
     if std.os.target() is .Wasm { return .None }
     if std.sys.Env.var(SUPERVISED).is_some() {
         greet()
@@ -53,15 +61,13 @@ priv fn run_supervised(move config: Config) -> Option<u8> needs { Services, Supe
     let wrapped = std.sys.Env.var(WRAPPED).is_some()
     Environment.unset(WRAPPED)
     let kills = count_oom_kills()
-    let child = start_copy() ?? return .None
+    let child = start_copy(marker) ?? return .None
     // Tells the wrapper to leave the report to this process.
     if wrapped { std.sys.Stdio.eprintln("$HELLO${address_text(std.sys.Process.pid().to_u64())}") }
     let signals = open_signals()
     let ended = watch(move child, signals, move kills)
     let held: Option<std.sys.SignalWatcher> = if ended.oom_killed { move signals } else { close_signals(move signals); .None }
-    report_exit(move config, ended.exit, ended.stderr, ended.greeting, ended.oom_killed)
-    close_signals(move held)
-    .Some(exit_status(ended.exit))
+    .Some((move ended, move held))
 }
 
 /// Runs another program, any Blood binary, and reports how it ends like `supervise`. `command` is
@@ -75,17 +81,18 @@ pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> 
     let child = start(std.sys.argv_command(command), WRAPPED, .Capture)?
     let pid = child.pid().to_u64()
     let signals = open_signals()
+    // The operating system only knows the load address while the program is still running.
+    let image = StackTrace.program_image(child.pid())
     let ended = watch(move child, signals, move kills, .Some(pid))
     let held: Option<std.sys.SignalWatcher> = if ended.oom_killed { move signals } else { close_signals(move signals); .None }
-    let status = report_program(move config, pid, move ended)
+    let status = report_program(move config, pid, move ended, move image)
     close_signals(move held)
     status
 }
 
-priv fn report_program(move config: Config, pid: u64, move ended: Ended) -> u8 needs { Services, std.sys.Env } {
+priv fn report_program(move config: Config, pid: u64, move ended: Ended, move image: Option<BinaryImage> = .None) -> u8 needs { Services, std.sys.Env } {
     let Ended { exit, stderr, greeting, oom_killed } = move ended
-    // Another binary: its addresses mean nothing in this process's image.
-    if greeting != .Some(pid) { report_exit(move config, exit, stderr, .None, oom_killed) }
+    if greeting != .Some(pid) { report_exit(move config, exit, stderr, .None, oom_killed, CrashSnapshot {}, move image) }
     exit_status(exit)
 }
 
@@ -104,14 +111,14 @@ priv fn greet() needs { StackTrace, std.sys.Stdio, Environment } {
     std.sys.Stdio.eprintln("$HELLO${address_text(address)}")
 }
 
-priv fn start_copy() -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn start_copy(marker: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = std.os.args()
-    start(move command, SUPERVISED, .Capture)?
+    start(move command, SUPERVISED, .Capture, marker)?
 }
 
 /// Starts `command` with `mark` set in its environment.
-priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Stream, marker: str = "1") -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let env: Vec<str> = []
     for e in std.sys.Env.vars_bytes() {
         // Reports are only useful with their backtrace.
@@ -119,7 +126,7 @@ priv fn start(move command: std.sys.Command, mark: str, move stderr: std.sys.Str
         if name == "BLOOD_BACKTRACE" || (std.os.target() is .Windows && std.text.ascii_lower_str(name) == "blood_backtrace") { continue }
         env.push("$name=${std.text.from_utf8_lossy(e.value)}")
     }
-    env.push("$mark=1")
+    env.push("$mark=$marker")
     command.env = .Some(env)
     std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr, reset_sigpipe: false,
@@ -199,15 +206,17 @@ priv fn watched_signals() -> Vec<std.sys.Signal> {
 }
 
 /// Reports the end of the program, unless it ended as programs do.
-priv fn report_exit(move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>, oom_killed: bool = false) needs { Services, std.sys.Env } {
+priv fn report_exit(move config: Config, exit: std.sys.Exit, stderr: str, load_address: Option<u64>, oom_killed: bool = false, context: CrashSnapshot = CrashSnapshot {}, move program: Option<BinaryImage> = .None) needs { Services, std.sys.Env } {
     let .Some(crash) = read_crash_report(stderr, exit, oom_killed) else { return }
     let CrashReport { kind, value, mechanism, source, frames } = move crash
-    let image = copy_image(load_address)
+    let image = if load_address.is_some() { copy_image(load_address) } else { move program }
     let client = Client.new(move config)
-    let _ = client.capture(from_exception(Exception {
+    let event = from_exception(Exception {
         kind, value, level: .Fatal, mechanism, source: .Some(source), handled: false,
         frames: own_frames(frames, image), image,
-    }))
+    }).with_distinct_id(context.distinct_id)
+    if context.steps is .Some(steps) { put_entry(mut event.properties, "$$exception_steps", steps.clone()) }
+    let _ = client.capture(move event)
     let _ = client.shutdown()
 }
 

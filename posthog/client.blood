@@ -20,6 +20,8 @@ priv struct State {
     stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
     outside: Vec<u64> = [],
+    /// A request layer is forwarding these tasks' records to the log underneath it.
+    forwarding: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
     /// Events that PostHog accepted, and events lost while sending, since the client was made.
@@ -76,7 +78,9 @@ pub struct Client {
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
-    /// What `Log` recorded for the next exceptions.
+    /// Identifies this client to the request's `ExceptionSteps` layer, even with the same token.
+    priv id: u64,
+    /// Steps for the lifetime of a single-user client. Servers keep them in `ExceptionSteps`.
     priv steps: std.sync.Mutex<Steps>,
     priv spans: std.sync.Mutex<OpenSpans>,
     priv logs: std.sync.Mutex<LogState>,
@@ -145,6 +149,7 @@ pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, s
         debug,
         state: std.sync.Mutex.new(State { queue: std.VecDeque.new<Queued>() }),
         reported: std.sync.Mutex.new(Remembered {}),
+        id: std.sync.next_unique_id(),
         steps: std.sync.Mutex.new(Steps {}),
         spans: std.sync.Mutex.new(OpenSpans {}),
         printed: std.sync.Mutex.new(Printed {}),
@@ -256,6 +261,7 @@ pub fn Captured.is_queued(c: Captured) -> bool { c is .Queued { .. } }
 pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services } {
     // An outage can leave the queue full, and then no event is accepted that would send it.
     if c.state.with({ mut s => is_full(c, s) }) { send_if_due(c) }
+    if c.on_server && event.name == "$$exception" { event.step_client = .Some(c.id) }
     let captured = submit(c, move event, Shape {})
     if captured is .Queued { .. } { send_if_due(c) }
     captured
@@ -309,7 +315,7 @@ priv fn submit(c: Client, move event: Event, shape: Shape) -> Captured needs { S
     }
     link_to_trace(c, mut event)
     let assembled = assemble(move event, uuid, c.config.defaults, c.config.disable_geoip, c.release_id, c.on_server)
-    attach_steps(c, mut assembled)
+    if !c.on_server { attach_steps(c.steps, mut assembled) }
     trim(mut assembled, shape)
     let .Some(final) = BeforeSend.before_send(move assembled) else { return .Dropped }
     if refusal(c, final) is .Some(refused) { return refused }
@@ -427,6 +433,14 @@ priv fn report_sent(c: Client, done: Sent, trigger: Trigger) needs { Reporter } 
     report_debug(c, "$what: ${done.sent} event(s) sent, ${done.lost} lost, ${c.pending()} still queued$why")
 }
 
+/// For a timer supplied by the host. Sends events, logs and spans, respecting the cooldown after a
+/// failed request, unlike `flush`. Does not start a timer or a task itself.
+pub fn Client.flush_background(c: Client) needs { Services } {
+    flush_automatically(c, .Events)
+    flush_automatically(c, .Logs)
+    flush_automatically(c, .Traces)
+}
+
 priv fn flush_automatically(c: Client, pipe: Pipe) needs { Services } {
     send_pipe(c, pipe, deadline_in(std.u64.MAX))
 }
@@ -470,18 +484,19 @@ priv fn take_turn(c: Client, l: Lane) -> Taken {
     // Also for the other lanes: two sends could wait for each other, and an HTTP client may not
     // expect a request from inside its own.
     if holds(c.events_lane, job) || holds(c.logs_lane, job) || holds(c.traces_lane, job) { return .Nested }
-    // A cancelled task must not wait for another task's retries, nor the only thread for itself.
+    // A custom HTTP client may be waiting for this task. With no request timeout, use the
+    // default for the wait for progress only. The request itself keeps running.
+    let configured = c.config.request_capture_timeout_ms
+    let timeout_ms = if configured == 0 { Config {}.request_capture_timeout_ms } else { configured }
     let seen = l.turn.with { mut t => t.progress }
     let still_ms: u64 = 0
     while !l.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
+        // A cancelled task must not wait for another task's retries, nor the only thread for itself.
         if !has_threads() || std.tasks.scope_cancelled() { return .GaveUp }
-        // A send that outlasts its request may be waiting for this task, which its HTTP client
-        // started. What is queued stays queued. Without a request timeout there is no telling.
         let progress = l.turn.with { mut t => t.progress }
         still_ms = if progress == seen { still_ms + CANCEL_POLL_MS } else { 0 }
         seen = progress
-        let timeout_ms = c.config.request_capture_timeout_ms
-        if timeout_ms > 0 && still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .GaveUp }
+        if still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .GaveUp }
     }
     l.turn.with { mut t => t.sender = job }
     .Granted

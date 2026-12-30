@@ -1,0 +1,22 @@
+namespace posthog.web
+
+/// Transfers a client to the JavaScript host. Return the handle to `app.background`, whose
+/// `shutdown` consumes it. Zero means no slot was available and the client was shut down.
+/// Borrow it in other exports with `std.hot.try_with_box<posthog.Client, R>`.
+pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services } {
+    match std.hot.try_box_new(move client) {
+        .Ok(handle) => handle,
+        .Err(unused) => { let _ = unused.shutdown(); 0 },
+    }
+}
+
+/// Flush a live handle from the host timer. Returns false if the handle is invalid or busy.
+pub fn tick(handle: u64) -> bool needs { posthog.Services } {
+    std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.flush_background() }).is_some()
+}
+
+/// Consume a handle from the host and report whether the last flush was complete.
+pub fn shutdown(handle: u64) -> bool needs { posthog.Services } {
+    let .Some(client) = std.hot.try_box_into_inner<posthog.Client>(handle) else { return false }
+    client.shutdown().is_complete()
+}

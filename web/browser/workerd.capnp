@@ -12,6 +12,8 @@ const cases :Workerd.Worker = (
   modules = [
     (name = "workerd.mjs", esModule = embed "workerd.mjs"),
     (name = "async.js", esModule = embed "async.js"),
+    (name = "posthog-crash.js", esModule = embed "posthog-crash.js"),
+    (name = "posthog-instance.js", esModule = embed "posthog-instance.js"),
     (name = "posthog-async.js", esModule = embed "posthog-async.js"),
     (name = "posthog.js", esModule = embed "posthog.js"),
     (name = "cases.wasm", wasm = embed "cases.wasm"),

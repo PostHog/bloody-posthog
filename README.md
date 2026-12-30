@@ -166,7 +166,7 @@ let client = posthog.Client.new(project_token: token, host: "https://eu.i.postho
 | `debug` | `false` | writes every request and its answer to stderr, as `POSTHOG_DEBUG=1` does |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, instead of `POSTHOG_RUNTIME` |
 
-Keep a request timeout when you use an HTTP client of your own. If that client flushes the same `Client` from another task and waits for it, the flush gives up once the request is past its timeout. With `request_capture_timeout_ms: 0` it cannot tell a slow request from a stuck one, and `flush` waits forever.
+An HTTP client of your own might wait for another task that calls `flush` on the same `Client`. To keep the two tasks from waiting for each other forever, the second `flush` stops waiting if the send makes no progress for the request timeout plus a second. With `request_capture_timeout_ms: 0`, that wait is about 16 seconds. Even if the request is just slow, the second flush reports `stopped: .Some(.ShutdownCancelled)` and leaves the request running.
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
 
@@ -190,7 +190,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 
 - `evaluate_flags` sends one request and waits for it. It never fails: if the request does, every flag reads as missing, and `flags.error()` says why, as `.Some(.Timeout)` or `.Some(.Api { status: 401 })`.
 - `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
-- Inside `with_background_flush`, evaluate the flags in the block that reads them. Blood refuses a block that uses flags from outside it.
+- You can evaluate flags before `client.with_background_flush` and read them inside it. With `posthog.run`, evaluate inside the block: `run` takes ownership of the client that the flags borrow.
 - `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
 
 `is_enabled` and `get_flag` never wait for the network. They queue a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also queue `$experiment_exposure`. Without `with_background_flush`, a full queue is sent by the next `capture` or `evaluate_flags`. For a read that should not count, pass `send_feature_flag_events: false`:
@@ -286,7 +286,22 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 ```
 
-The layer sends `info` and above, and a record's target as `log_target`. A record inside a `std.Log` span has the trace of that span. A task that you fork does not inherit the span: pass it the span's `context()`.
+The layer sends `info` and above, and a record's target as `log_target`. A record inside a `std.Log` span has the trace of that span. To carry a span into forked tasks, provide `posthog.LogSpan` inside `posthog.Logs`, around the forks:
+
+```blood
+fn checkout_tasks() needs { std.Log, std.tasks.Tasks } {
+    let span = std.Log.span("checkout")
+    defer span.end()
+    provide { posthog.LogSpan(span.context()) } {
+        scope {
+            let task = fork { std.Log.info("cart loaded") }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+```
+
+The tasks share the span's trace and span ids. A span opened inside takes precedence until it ends, and an explicit context always wins. `std.Log.with_span` alone only sets the span for the current task.
 
 To link the records of one request to a person and a session, provide `posthog.LogsFor` inside `posthog.Logs`. It also covers the tasks that the request forks:
 
@@ -328,7 +343,14 @@ If your own log prints, for example `log.Stderr`, provide it outside `posthog.Lo
 
 **Not captured:** what does not go through `std.sys.Stdio` inside the layer: child processes that write to the same streams, C code, `dbg`, and the message of a trap. For those, use a collector outside the program. The spans of `std.Log` are not logs: see [Traces](#traces).
 
-**NaN and infinite numbers:** Blood's JSON turns them into `null`, so `with` sends `[Unserializable]` in their place. Inside a list or a struct they are left out. Use `with_float`, or the `.Float` field of a logger or `std.Log`, to send them as the text `NaN`, `Infinity` or `-Infinity`.
+**NaN and infinite numbers:** Use `with_float` on a record or on `LogAttributes`, or a `.Float` field with a logger or `std.Log`. Finite values stay numbers. The others arrive as the text `NaN`, `Infinity` or `-Infinity`. Inside a list or struct, use `posthog.log_float` for each number that may not be finite:
+
+```blood
+let samples = [0.5f64, std.f64.NAN, std.f64.INFINITY]
+client.capture_log(posthog.LogRecord.new("sampled").with("values", [posthog.log_float(x) for x in samples]))
+```
+
+Without this conversion, Blood's JSON turns non-finite numbers into `null`. `with` sends `[Unserializable]` for a non-finite float passed directly and leaves it out inside a list or struct.
 
 Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs and spans when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
@@ -457,35 +479,34 @@ The headers do not need `traces` in the config. [Traces](#traces) sends the span
 
 ### Errors from your log
 
-`posthog.LogExceptions` is another layer: it makes exceptions of errors, and sends nothing to Logs. A program can provide both. It wraps the `std.Log` your program already has. Every record still reaches it, and:
+`posthog.LogExceptions(client)` captures `std.Log.error` as an exception, with the stack trace of the call. Every record still reaches the log underneath. This layer sends nothing to Logs; a program can provide both layers.
 
-- `std.Log.error` also captures an exception, with the stack trace of the call.
-- `info` and `warn` records become the steps that led to the client's next exceptions, whether logged or captured with `capture_exception`. The newest 32 KiB are kept. The report of a crash has no steps.
-
-A layer can only borrow the client from a function that takes it, so provide it in one:
+**On a server (the default), `LogExceptions` no longer collects steps.** To include what led up to each error, replace it with `posthog.ExceptionSteps(client)` around each request, not around the server loop. Provide it in a function that takes the client:
 
 ```blood
 pub fn main() {
     provide { posthog.Live, std.Log.Null, log.Stderr(.{}) } {
         let client = posthog.Client.new()
         defer client.shutdown()
-        run_app(client)
+        handle_request(client)
     }
 }
 
-fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.LogExceptions(client) } {
+fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.ExceptionSteps(client) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
 }
 ```
 
+`ExceptionSteps` captures errors too. The request and its forked tasks share the newest 32 KiB of `info` and `warn` records. Each logged or manually captured exception gets the steps so far. The next request starts empty, even on the same task. With `runtime: .Some(.Client)` for a single-user app, `LogExceptions` keeps steps for the lifetime of the client. A crash report never includes these log steps. For explicit crash context, see [A user and steps in a crash report](#a-user-and-steps-in-a-crash-report).
+
 `log.Stderr` is from Blood's own `log` package. Without a log of your own, `std.Log.Null` is enough.
 
 The fields of an error become properties of its event, and its target becomes `log_target`. Fields whose name starts with `$` are left out. Keep the message constant and put what varies in fields, so that PostHog groups the errors. What your own `Reporter` or HTTP client logs while the SDK runs it is not captured, unless it logs from a task it started. Logging never waits for the network: the event goes out with the next `capture` or `flush`, or from `with_background_flush`.
 
-**Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided in `main` around `run_app`:
+**Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided outside `ExceptionSteps`:
 
 ```blood
 layer HideLogs: posthog.BeforeSend {
@@ -534,7 +555,7 @@ pub fn main() -> u8 {
 
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
 - The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
-- The report does not know which user was affected. Put what you do know in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
+- By default the report has no person or steps. Put what is true of the whole program in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
 - On Linux, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. See [Out of memory](#out-of-memory) for when it cannot be. A `SIGKILL` for another reason is not reported.
 
 #### Out of memory
@@ -545,6 +566,27 @@ Linux ends a program that goes over the memory limit of its container or service
 - With control groups v1, and on macOS and Windows, where nothing says why the program was killed.
 
 An allocation that the system refuses, for example under `ulimit -v`, is a trap like any other and is reported everywhere.
+
+#### A user and steps in a crash report
+
+In a **single-user program** on macOS or Linux, use `supervise_with_context` instead of `supervise` to pass an id and steps explicitly:
+
+```blood
+pub fn main() -> u8 {
+    provide { posthog.native.Live } {
+        posthog.supervise_with_context() { crash =>
+            crash.set_user("user-1")
+            crash.add_step("Opened cart")
+            posthog.run(posthog.Client.new()) { client => run_app(client) }
+            0
+        }
+    }
+}
+```
+
+- There is one context for the whole process. **Never set it from a request on a server.** Nothing is inferred from events or logs. Leave out `set_user` to send just the steps.
+- `set_user` starts over without earlier steps. Call `crash.clear()` on logout to forget both the user and the steps. A blank id or one over 1024 UTF-8 bytes also clears both.
+- Only the latest 32 KiB of steps are kept. Each update writes to a private temporary file, unlinked before the first update, not to stderr. If the file is unavailable the report goes without context. Use an opaque id and keep secrets out of messages.
 
 #### Without changing the program
 
@@ -558,7 +600,8 @@ POSTHOG_PROJECT_TOKEN=phc_... POSTHOG_HOST=https://eu.i.posthog.com ./posthog-su
 
 - Statuses, output and signals pass through as above. A missing token or a failed report changes nothing for the program.
 - The status is 2 without a program to run, 127 when the program is not found and 126 when it cannot be run.
-- Stack traces show what the program prints itself: the function, file and line of a trap and, in a program built with `--symbols`, the functions that led to it. Uploaded symbols are not used. Reports carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
+- Upload [debug symbols](#readable-stack-traces) for the program, not `posthog-supervise`. Run the executable directly, not through a shell script. On macOS and Linux the wrapper checks which binary the system loaded and where. If it cannot tell (for example, the program exited too soon or Linux restricts `/proc`), the report keeps the names and locations the program printed.
+- Reports carry the program's file name as `program`, and not its arguments or environment. As with `supervise`, the program does not get your `BLOOD_BACKTRACE` setting.
 - A program that calls `supervise` itself reports the crash instead, so it is reported once.
 
 ### Readable stack traces
@@ -681,7 +724,9 @@ test "a checkout is captured with its flag" {
 | `Test.flag_requests()` | how often flags were evaluated |
 | `Test.lost()`, `Test.lost_logs()`, `Test.lost_spans()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr: lost events, lost log records and spans as a count for each reason, and the rest |
 
-The whole SDK runs, so the events are those PostHog would get: with the defaults, after your `BeforeSend` layer, and only once they are sent by `flush`, `shutdown` or the end of `run`. Retries wait on the test clock and take no time. `posthog.Test` does not check the project token, apply PostHog's limits or decide a flag from its rules, and it reads no stack traces. Those need a run against a real project.
+The whole SDK runs, so the events are those PostHog would get: with the defaults, after your `BeforeSend` layer, and only once they are sent by `flush`, `shutdown` or the end of `run`. Retries wait on the test clock and take no time. `posthog.Test` does not check the project token, apply PostHog's limits or decide a flag from its rules.
+
+To capture real stack traces without sending anything, provide `posthog.native.Test` instead. Use the same `posthog.Test` functions to read events. This needs the [native package](#stack-traces-and-crashes) and a binary with a debug ID. On Linux, use `blood build` with `--symbols` for the test program: `blood test` binaries have no build ID. Resolving addresses against uploaded symbols still needs PostHog.
 
 ## WebAssembly
 
@@ -696,9 +741,11 @@ Dep {
 }
 ```
 
-The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript.
+The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript. Provide `posthog.web.Live` instead of `posthog.Live`. Both targets need Clang and `wasm-ld` from LLVM 18 or later.
 
-Provide `posthog.web.Live` instead of `posthog.Live`. The rest of the API is the same:
+### Freestanding WebAssembly
+
+For browsers and JavaScript runtimes, pass the token and user as UTF-8:
 
 ```blood
 @export("checkout")
@@ -713,34 +760,29 @@ pub fn checkout(token: [u8], user: [u8]) {
 
 The export has to be named in your `package.blood` too: `ffi: Ffi { symbols: ["checkout"] }`.
 
-Build it with Clang and `wasm-ld` from LLVM 18 or later:
+Build it as a library:
 
 ```sh
 blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
 ```
 
-Then load it with one of the two files in [`web`](web), copied next to the result:
-
-Take the files from the same version as the package.
+Copy the loader from [`web`](web) next to the result, at the same version as the package.
 
 | File | Runs in | Needs |
 | --- | --- | --- |
-| `posthog-async.js`, with `posthog.js` beside it | browser pages, Node 24 or later, Bun, Deno, Cloudflare Workers | [JSPI](https://github.com/WebAssembly/js-promise-integration), which lets WebAssembly wait for a promise. Check for `WebAssembly.Suspending` |
+| `posthog-instance.js` with `posthog-crash.js`, `posthog-async.js` and `posthog.js` beside it | browser pages, Node 24 or later, Bun, Deno, Cloudflare Workers | [JSPI](https://github.com/WebAssembly/js-promise-integration), which lets WebAssembly wait for a promise. Check for `WebAssembly.Suspending` |
 | `posthog.js` alone | a browser's [Web Worker](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API) | nothing else, so it also works in browsers without JSPI |
 
-With `posthog-async.js`, exported functions that use the SDK return a promise:
+With JSPI, compile the module once. Pass strings or `Uint8Array`s for `[u8]` arguments. `call` copies them and frees the buffers when the export returns:
 
 ```js
-import { posthogAsync } from "./posthog-async.js";
+import { posthogInstance } from "./posthog-instance.js";
 
-let app;
-const posthog = posthogAsync(() => app.memory);
-app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
-const checkout = posthog.wrap(app.checkout);
-await checkout(/* ... */);
+const app = await posthogInstance(module);
+await app.call("checkout", token, user);
 ```
 
-- Wrap every export that uses the SDK, all with the same `posthogAsync`. Wrapped calls of one instance run one at a time, so a slow request holds up the next. On a server, create an instance for each request.
+Calls on one instance take turns, even while an export waits for the network. For concurrent requests, call `await posthogInstance(module)` inside each request handler. The instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
 With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
 
@@ -749,14 +791,102 @@ let app;
 app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.memory) })).exports;
 ```
 
-Some things differ from other platforms:
+### Flushing between calls
 
-- Nothing is sent in the background. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
+For a long-lived page with JSPI, keep the Blood client between calls. Name all four exports in `ffi.symbols`. The last two let the host flush and release the client:
+
+```blood
+@export("connect_client")
+pub fn connect_client(token: [u8]) -> u64 {
+    provide { posthog.web.Live } {
+        posthog.web.keep(posthog.Client.new(project_token: std.text.from_utf8_lossy(token)))
+    }
+}
+
+@export("track")
+pub fn track(handle: u64, user: [u8]) -> bool {
+    provide { posthog.web.Live } {
+        std.hot.try_with_box<posthog.Client, bool>(handle, { client =>
+            client.capture(posthog.Event.new(std.text.from_utf8_lossy(user), "Checked Out")).is_queued()
+        }) ?? false
+    }
+}
+
+@export("posthog_web_tick")
+pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
+
+@export("posthog_web_shutdown")
+pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
+```
+
+```js
+const handle = await app.call("connect_client", token);
+const timer = app.background(handle, 5000);
+try {
+    await app.call("track", handle, user);
+    // Keep using this client while the page is active.
+} finally {
+    const complete = await timer.shutdown();
+    if (!complete) console.warn("Not all events, logs and spans were sent");
+}
+```
+
+The timer flushes events, logs and spans on the same instance, respecting retry delays. It uses its own interval in milliseconds (default 5000) instead of the SDK's flush intervals. A capture that reaches `flush_at` can still wait for the network. A handle belongs to one instance; never accept one from a user. `keep` returns zero if it could not reserve a slot, which `background` rejects. Await `shutdown` before the page closes: it stops the timer, drains the queues and releases the client. A browser can suspend timers or close the page before a send finishes.
+
+### WASI Preview 1 on Node
+
+Node 24 or later can also load a `wasm32-wasip1` library. Node's experimental `node:wasi` supplies the WASI imports. HTTP still goes through JavaScript's `fetch` and JSPI, so a standalone WASI runtime is not enough.
+
+Blood does not export `blood_alloc` on this target. Instead of passing strings from JavaScript as above, use scalar arguments and build the strings in Blood. For example, put `ffi: Ffi { symbols: ["checkout_by_id"] }` in `package.blood` and replace `phc_...` with your project token:
+
+```blood
+@export("checkout_by_id")
+pub fn checkout_by_id(user: u32) {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(project_token: "phc_...")
+        defer client.shutdown()
+        let _ = client.capture(posthog.Event.new("user-$user", "Checked Out"))
+    }
+}
+```
+
+Build a `cdylib`, not a command with `_start`:
+
+```sh
+blood build app --release --emit cdylib --target wasm32-wasip1 -o app.wasm
+```
+
+Copy `posthog-wasi.js`, `posthog-async.js` and `posthog.js` from [`web`](web) at the package's version. In `run.mjs`, wrap each export by name and await it. Calls on one instance run one at a time.
+
+```js
+import { readFile } from "node:fs/promises";
+import { posthogWasi } from "./posthog-wasi.js";
+
+const module = await WebAssembly.compile(await readFile("app.wasm"));
+const app = await posthogWasi(module);
+const checkout = app.wrap("checkout_by_id");
+await checkout(42);
+```
+
+### Differences from native programs
+
+- Use [a host timer](#flushing-between-calls) for periodic sends. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
 - Redirects are followed only within the same origin, except that a browser hides them from a page, where they fail, and follows them anywhere for a worker.
 - In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
-- Caught errors have a type and a message, but no stack trace: Blood writes no line numbers into WebAssembly files, and PostHog cannot read WebAssembly symbols. `supervise` is not available.
-- Programs built for WASI do not work, because Blood gives them no network.
+- Caught errors have a type and a message, but no stack trace. For traps that escape an export, use [the JavaScript supervisor](#webassembly-crash-reports).
+
+### WebAssembly crash reports
+
+Pass `captureCrash` to report a fatal `$exception` through a separate host client such as an initialized `posthog-js` client:
+
+```js
+const app = await posthogInstance(module, {
+    captureCrash: (event, properties) => analytics.capture(event, properties),
+});
+```
+
+For a lower-level loader, import `superviseWasm` from `posthog-crash.js` and call `await superviseWasm(instance.exports, () => checkout(...args), captureCrash)`. The supervisor waits for the callback and rethrows the original `WebAssembly.RuntimeError`, even if reporting fails. Discard the failed instance. It reports Blood trap codes and named Blood frames when available, not arguments or the JavaScript stack. Blood emits no source lines for Wasm. Other JavaScript errors pass through without a report.
 
 ## Develop
 

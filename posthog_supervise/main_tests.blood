@@ -63,3 +63,39 @@ test "running a program leaves the crashes of this one to its own wrapper" {
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("posthog-supervised")
     }
 }
+
+/// The shell can print a frame in this image only if the wrapper asks about the right PID.
+priv layer ChildStack: posthog.StackTrace {
+    fn addresses() -> Vec<u64> { [] }
+    fn image() -> Option<posthog.BinaryImage> { .None }
+    fn program_image(pid: u32) -> Option<posthog.BinaryImage> {
+        .Some(posthog.BinaryImage {
+            format: "elf", debug_id: "52764075-e45b-ee3a-b0ce-f3a40db3b74c", load_address: pid.to_u64() * 4096,
+            link_address: 0, size: 4096, arch: "x86_64",
+        })
+    }
+}
+
+test "the wrapper uses only the program's mapped image, never a relative address" {
+    if std.os.target() is .Windows { return }
+    provide { Fakes, http.Client.Stub(.empty()) } {
+        provide { ChildStack } {
+            std.sys.Env.Test.set("POSTHOG_PROJECT_TOKEN", "phc_test")
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str("{\"results\":{}}") }))
+            for address in ["$$$$", "0"] {
+                let script = "printf 'blood trap: overflow in a:a.f at a.blood:3\\nbacktrace:\\n  #0 a_a.f (0x%x123)\\n' $address >&2; exit 101"
+                assert run(["/bin/sh", "-c", script]) == 101
+            }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2
+            for i in 0..2 {
+                let .Bytes { data } = requests[i].body else { fail std.NotFound {} }
+                let text = std.text.from_utf8_lossy(std.compress.gzip.decompress(data, 100_000)?)
+                assert text.contains("a.blood")
+                assert text.contains("52764075-e45b-ee3a-b0ce-f3a40db3b74c") == (i == 0)
+                assert text.contains("instruction_addr") == (i == 0)
+                assert text.contains("image_addr") == (i == 0)
+            }
+        }
+    }
+}

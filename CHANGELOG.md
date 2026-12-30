@@ -4,6 +4,14 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Changed: on servers (the default), `LogExceptions` still reports errors but no longer shares log steps across requests. To include steps, provide `posthog.ExceptionSteps(client)` once per request. Single-user clients keep their existing behavior.
+- Added: provide `posthog.LogSpan(span.context())` around a fork to carry its trace into child tasks.
+- Added: `posthog.log_float` preserves NaN and infinities in nested log attributes. Exception properties and steps now preserve non-finite `std.Log` fields as text too.
+- Fixed: a custom HTTP client waiting for a task that flushes the same client can no longer block forever with `request_capture_timeout_ms: 0`. After about 16 seconds without progress the competing flush stops, not the request.
+- Added: `posthog.native.Test` records real stack traces without sending requests. `supervise_with_context` lets single-user programs on macOS and Linux include an explicit user and steps in fatal reports.
+- Added: `posthog-supervise` can match uploaded symbols on macOS and Linux when it can read the child program's image and load address.
+- Added: `posthogInstance` runs concurrent WebAssembly requests in separate instances, flushes a retained client on a host timer and can report escaping traps through an independent host callback. Node 24 and later can also run WASI Preview 1 libraries with JSPI and `posthog-wasi.js`.
+- Docs: flags evaluated before `with_background_flush` can be read inside it. Evaluate inside `run` instead when it takes ownership of the client.
 - Added: on Linux, `supervise` and `posthog-supervise` report a program that the kernel killed because memory ran out, as a fatal `OutOfMemory` exception. A `SIGKILL` for another reason is still not reported, unless another process of the same control group ran out of memory just before. It takes control groups v2, and a kernel that does not kill the whole group: Kubernetes asks for that by default. See "Out of memory" in the README.
 - Changed: `posthog.SupervisorServices` includes `std.sys.Fs`. A `main` that provides `posthog.native.Live` does not change. A function that names the services of `supervise` one by one, or a test that provides them so, needs `std.sys.Fs` too.
 - Fixed: at shutdown, a client counts the whole time that it waited for its background flush. Where timers run late, as on Windows, it could wait a little longer than `shutdown_timeout_ms`.

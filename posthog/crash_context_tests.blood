@@ -1,0 +1,97 @@
+namespace posthog
+
+test "crash steps keep the newest 32 KiB and skip single oversized and blank messages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let parent = std.sys.Fs.open("context", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move parent)
+        let child = std.sys.Fs.open("context", .ReadWrite)?
+        let c = CrashContext { file: .Some(move child), state: std.sync.Mutex.new(CrashState {}) }
+        defer close_context(move c)
+        let large = std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES / 2, 'x'))
+        c.add_step("$large-old")
+        c.add_step("$large-new")
+        c.add_step("last")
+        c.add_step("   ")
+        c.add_step("$large$large")
+        let snapshot = read_context(parent)
+        assert snapshot.distinct_id.is_empty()
+        let .Some(.List { items }) = snapshot.steps else {
+            assert false
+            return
+        }
+        assert items.len() == 2
+        assert items[0].get("$$message")? == text_value("$large-new")
+        assert items[1].get("$$message")? == text_value("last")
+        c.set_user("new-user")
+        assert read_context(parent).distinct_id == "new-user" && read_context(parent).steps.is_none()
+        c.add_step("another")
+        c.set_user(large)
+        assert std.sys.Fs.size(parent)? == 0
+    }
+}
+
+test "incomplete and oversized crash snapshots are dropped" {
+    provide { std.sys.MemFs } {
+        let file = std.sys.Fs.open("context", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, r#"["user",[{"$message":"unfinished""#)?
+        assert read_context(file).distinct_id.is_empty()
+        std.sys.Fs.truncate(file, 0)?
+        let data = std.text.from_utf8_lossy(Vec.filled<u8>(CRASH_CONTEXT_BYTES, 'x'))
+        let _ = std.sys.Fs.write_at(file, 0, "[\"$data\",[]]")?
+        assert read_context(file).distinct_id.is_empty()
+    }
+}
+
+test "a missing token, a personal key or a disabled client disables crash context" {
+    provide { std.sys.Env.Empty } {
+        assert !context_enabled(Config {})
+        assert !context_enabled(Config { project_token: "phx_personal" })
+        assert !context_enabled(Config { disabled: true, project_token: "phc_test" })
+    }
+}
+
+test "a crash context file is private and unlinked before use, or cleaned up when unused" {
+    if !(std.os.target() is .MacOs || std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let marker = std.Uuid.v4()?.text()
+        let path = context_path(marker)
+        for used in [false, true] {
+            let parent = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+            defer remove_context(move parent, path)
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            std.sys.Fs.write_all(parent, marker)?
+            if used {
+                let .Some(child) = open_context(marker) else {
+                    assert false
+                    return
+                }
+                defer std.sys.Fs.close_quiet(move child)
+                assert !std.sys.Fs.exists(path)?
+                assert std.sys.Fs.stat_fd(child)?.nlink == 0
+                assert std.sys.Fs.stat_fd(parent)?.file_id() == std.sys.Fs.stat_fd(child)?.file_id()
+            }
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+priv layer RedactCrash: BeforeSend {
+    fn before_send(move event: Event) -> Option<Event> {
+        .Some(event.with_distinct_id("redacted").without("$$exception_steps"))
+    }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
+}
+
+test "the supervisor's BeforeSend sees the crash context before it leaves the process" {
+    provide { Test } {
+        provide { RedactCrash } {
+            let snapshot = CrashSnapshot { distinct_id: "private-user", steps: .Some(json(r#"[{"$message":"private-step"}]"#)) }
+            report_exit(config(), .Signal { number: 11 }, "", .None, false, snapshot)
+        }
+        let events = Test.events_named("$$exception")
+        assert events.len() == 1 && events[0].distinct_id == "redacted"
+        assert events[0].property("$$exception_steps").is_none()
+    }
+}

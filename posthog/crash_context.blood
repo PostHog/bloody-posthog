@@ -1,0 +1,160 @@
+namespace posthog
+
+/// Like `supervise`, but gives a single-user program a way to send a distinct id and steps with
+/// its crash report. There is only one context for the process. Never put request data in it.
+@inline
+pub fn supervise_with_context(move config: Config = Config {}, body: CrashContext -> u8 from { body } fails E) -> u8
+    needs { Services, SupervisorServices } fails E {
+    let marker = std.sys.Env.var(SUPERVISED) ?? ""
+    let enabled = context_enabled(config)
+    if run_with_context(move config, enabled) is .Some(status) { return status }
+    let file: Option<std.os.Fd> = if enabled { open_context(marker) } else { .None }
+    let context = CrashContext { file: move file, state: std.sync.Mutex.new(CrashState {}) }
+    defer close_context(move context)
+    body(context)?
+}
+
+priv fn context_enabled(config: Config) -> bool needs { std.sys.Env } {
+    if config.disabled || !(std.os.target() is .MacOs || std.os.target() is .Linux) { return false }
+    let token = or_env(config.project_token, "POSTHOG_PROJECT_TOKEN")
+    !token.is_empty() && !token.starts_with("phx_")
+}
+
+/// The parent holds the original descriptor throughout. No path is ever reopened to read a
+/// report. When the copy cannot use the channel, only a random marker was ever in the file.
+priv fn run_with_context(move config: Config, enabled: bool) -> Option<u8> needs { Services, SupervisorServices } {
+    if !enabled || std.sys.Env.var(SUPERVISED).is_some() { return run_supervised(move config) }
+    let marker = (std.Uuid.v4() ?? return run_supervised(move config)).text()
+    let path = context_path(marker)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) ?? return run_supervised(move config)
+    defer remove_context(move file, path)
+    std.sys.Fs.write_all(file, marker) ?? return run_supervised(move config)
+    let .Some((ended, held)) = watch_copy(marker) else { return .None }
+    defer close_signals(move held)
+    report_exit(move config, ended.exit, ended.stderr, ended.greeting, ended.oom_killed, read_context(file))
+    .Some(exit_status(ended.exit))
+}
+
+priv fn context_path(marker: str) -> str { "/tmp/posthog-crash-$marker" }
+
+priv fn remove_context(move file: std.os.Fd, path: str) needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move file)
+    let id = (std.sys.Fs.stat_fd(file) ?? return).file_id() ?? return
+    if (std.sys.Fs.stat(path) ?? return).file_id() == .Some(id) { std.sys.Fs.remove(path) ?? () }
+}
+
+/// The environment never supplies a path or a descriptor. Verify the private rendezvous file,
+/// then unlink it before any application code runs. Both descriptors are close-on-exec.
+priv fn open_context(marker: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if marker.len() != 36 || (std.Uuid.parse(marker) ?? return .None).text() != marker { return .None }
+    let path = context_path(marker)
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if st.kind != .File || st.len != marker.len() || st.mode & 0o777 != 0o600 || st.nlink != 1 { return .None }
+    let id = st.file_id() ?? return .None
+    let file = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return .None
+    if !unlink_context(file, path, id, marker) {
+        std.sys.Fs.close_quiet(move file)
+        return .None
+    }
+    .Some(move file)
+}
+
+priv fn unlink_context(file: std.os.Fd, path: str, id: std.sys.FileId, marker: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.stat_fd(file) ?? return false).file_id() != .Some(id) { return false }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, marker.len() + 1, mut bytes) ?? return false
+    if std.bytes.cmp(bytes, marker) != .Equal { return false }
+    std.sys.Fs.remove(path) ?? return false
+    (std.sys.Fs.stat_fd(file) ?? return false).nlink == 0
+}
+
+/// Only what the program explicitly provides for a fatal report, not client events or logs.
+pub struct CrashContext {
+    priv file: Option<std.os.Fd>,
+    priv state: std.sync.Mutex<CrashState>,
+}
+
+priv struct CrashState {
+    distinct_id: str = "",
+    steps: Steps = Steps {},
+}
+
+priv fn close_context(move c: CrashContext) needs { std.sys.Fs } {
+    let CrashContext { file, state } = move c
+    let _ = std.sync.Mutex.into_inner(move state)
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv const CRASH_ID_BYTES: u64 = 1024
+
+/// Starts a fresh context for this user, discarding earlier steps. A blank id or one longer
+/// than 1024 UTF-8 bytes clears the context instead.
+pub fn CrashContext.set_user(c: CrashContext, distinct_id: str) needs { std.sys.Fs } {
+    let .Some(file) = c.file else { return }
+    c.state.with { mut s =>
+        s = CrashState {}
+        if distinct_id.len() <= CRASH_ID_BYTES && !blank(distinct_id) { s.distinct_id = distinct_id.clone() }
+        save_context(file, s)
+    }
+}
+
+/// Forgets the user and all steps, for example on logout.
+pub fn CrashContext.clear(c: CrashContext) needs { std.sys.Fs } { c.set_user("") }
+
+/// Adds a message with the current time. Keeps the latest 32 KiB of steps; skips blank or
+/// oversized messages. Never include secrets.
+pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(file) = c.file else { return }
+    if message.len() > MAX_STEPS_BYTES || blank(message) { return }
+    let text = std.bytes.Bytes.new()
+    push_entries(mut text, [
+        Entry { key: "$$message", value: text_value(message) },
+        Entry { key: "$$timestamp", value: text_value(wire_time(std.sys.Clock.wall())) },
+    ])
+    if text.len() > MAX_STEPS_BYTES { return }
+    c.state.with { mut s =>
+        s.steps.size += text.len()
+        s.steps.kept.push_back(move text)
+        while s.steps.size > MAX_STEPS_BYTES {
+            if s.steps.kept.pop_front() is .Some(oldest) { s.steps.size -= oldest.len() }
+        }
+        save_context(file, s)
+    }
+}
+
+/// Drop the previous snapshot first. A crash during a write leaves incomplete JSON, never
+/// a new user's id with the previous user's steps.
+priv fn save_context(file: std.os.Fd, s: CrashState) needs { std.sys.Fs } {
+    std.sys.Fs.truncate(file, 0) ?? return
+    if s.distinct_id.is_empty() && s.steps.kept.is_empty() { return }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte('[')
+    push_text(mut bytes, s.distinct_id)
+    bytes.push_str(",[")
+    for i in 0..s.steps.kept.len() {
+        if i > 0 { bytes.push_byte(',') }
+        if s.steps.kept.get(i) is .Some(step) { bytes.push_bytes(step.view_of()) }
+    }
+    bytes.push_str("]]")
+    let _ = std.sys.Fs.write_at(file, 0, bytes) ?? 0
+}
+
+priv struct CrashSnapshot {
+    distinct_id: str = "",
+    steps: Option<std.json.Value> = .None,
+}
+
+/// Includes JSON escapes in the id and room for separators between steps.
+priv const CRASH_CONTEXT_BYTES: u64 = 6 * CRASH_ID_BYTES + MAX_STEPS_BYTES + 1024
+
+priv fn read_context(file: std.os.Fd) -> CrashSnapshot needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(file, 0, CRASH_CONTEXT_BYTES + 1, mut bytes) ?? return CrashSnapshot {}
+    if size > CRASH_CONTEXT_BYTES { return CrashSnapshot {} }
+    let .List { items } = std.json.decode_value_bytes(bytes, 3) ?? .Null else { return CrashSnapshot {} }
+    if items.len() != 2 { return CrashSnapshot {} }
+    let .Str { value } = items[0] else { return CrashSnapshot {} }
+    if value.len() > CRASH_ID_BYTES { return CrashSnapshot {} }
+    let .List { items: steps } = items[1] else { return CrashSnapshot {} }
+    CrashSnapshot { distinct_id: value.clone(), steps: if steps.len() == 0 { .None } else { .Some(items[1].clone()) } }
+}

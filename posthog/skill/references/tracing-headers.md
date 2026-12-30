@@ -38,7 +38,7 @@ For the trace of each product:
 | Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` |
 | Exceptions outside a span | `posthog.Event.exception(e).with_tracing(tracing)` |
 
-Other events do not get the trace. A forked task does not inherit the span: open one there with the parent's `context()`.
+Other events do not get the trace. For forked tasks, `posthog.LogSpan` carries the parent context into `std.Log` records. For outgoing HTTP calls and manually captured exceptions, open a span in the child with the parent's `context()`.
 
 ## Send
 

@@ -1,12 +1,24 @@
-/// Run in a browser by `scripts/test-web.mjs`, whose server answers by path.
+/// Run by `scripts/test-web.mjs`, whose server answers by path.
 namespace webcases
 
+/// The WASI target exports no `blood_alloc`. Pass the index in `scripts/test-web.mjs` and the port.
+@export("run_case_wasi")
+pub fn run_case_wasi(index: u32, port: u32) -> bool {
+    let names: Vec<str> = [
+        "headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry",
+        "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs", "traces",
+    ]
+    run_case(std.bytes.of_str(names[index.to_u64()]), std.bytes.of_str("http://127.0.0.1:$port"))
+}
+
+/// The freestanding target takes the case name and the server's URL as UTF-8.
 @export("run_case")
 pub fn run_case(name: [u8], host: [u8]) -> bool {
     provide { posthog.web.Live } {
         let base = std.text.from_utf8_lossy(host)
         match std.text.from_utf8_lossy(name) {
             "headers" => outcome(http.ClientRequest.get("$base/headers")) == "418 yes short and stout",
+            "trap" => { assert false; false },
             "large" => large(base),
             "batch" => batch(base),
             "timeout" => outcome(http.ClientRequest.get("$base/slow").with_timeout(http.ClientTimeout { total_ms: 200 })).contains("Timeout"),

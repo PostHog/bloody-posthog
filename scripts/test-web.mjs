@@ -3,6 +3,7 @@
 //   worker   a browser's Web Worker, with posthog.js
 //   page     a browser page, with posthog-async.js
 //   cli      node, bun or "deno run -A", with posthog-async.js
+//   wasi     node, with posthog-wasi.js and a wasm32-wasip1 cdylib
 //   workerd  Cloudflare's runtime, with posthog-async.js
 import { spawn } from "node:child_process";
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -55,8 +56,8 @@ await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
 const input = { names, host: `http://127.0.0.1:${api.address().port}` };
 const work = await mkdtemp(join(tmpdir(), "posthog-web-"));
 await copyFile(wasm, join(work, "cases.wasm"));
-for (const file of ["posthog.js", "posthog-async.js"]) await copyFile(new URL(`web/${file}`, root), join(work, file));
-for (const file of ["worker.js", "async.js", "cli.mjs", "workerd.mjs", "workerd.capnp"]) {
+for (const file of ["posthog.js", "posthog-async.js", "posthog-instance.js", "posthog-crash.js", "posthog-wasi.js"]) await copyFile(new URL(`web/${file}`, root), join(work, file));
+for (const file of ["worker.js", "async.js", "cli.mjs", "wasi.mjs", "workerd.mjs", "workerd.capnp"]) {
   await copyFile(new URL(`web/browser/${file}`, root), join(work, file));
 }
 
@@ -76,7 +77,7 @@ async function during(args, results, stdio = ["ignore", "pipe", "inherit"]) {
   }
 }
 
-const served = ["cases.wasm", "posthog.js", "posthog-async.js", "worker.js", "async.js"];
+const served = ["cases.wasm", "posthog.js", "posthog-async.js", "posthog-instance.js", "posthog-crash.js", "worker.js", "async.js"];
 
 async function inBrowser() {
   let finish;
@@ -145,10 +146,12 @@ async function fromWorkerd() {
   }
 }
 
+const fromCli = () => during([...commandArgs, join(work, `${host}.mjs`), join(work, "cases.wasm"), JSON.stringify(input)], printed);
 const hosts = {
   worker: inBrowser,
   page: inBrowser,
-  cli: () => during([...commandArgs, join(work, "cli.mjs"), join(work, "cases.wasm"), JSON.stringify(input)], printed),
+  cli: fromCli,
+  wasi: fromCli,
   workerd: () => during(["serve", join(work, "workerd.capnp")], fromWorkerd, ["ignore", "ignore", "inherit"]),
 };
 const results = await hosts[host]();
