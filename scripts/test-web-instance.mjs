@@ -74,6 +74,16 @@ test("a full queue is sent at once, but capture does not wait for it", { timeout
   assert.equal(requests[0], batch[0]);
 });
 
+test("a full queue is sent before the calls that already wait", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 2, 60_000);
+  const order = [];
+  const calls = Array.from({ length: 4 }, () => app.call("ph_capture", id).then(() => order.push(requests.filter((path) => path === batch[0]).length)));
+  await Promise.all(calls);
+  assert.deepEqual(order, [0, 0, 1, 1]);
+});
+
 test("captures without a pause do not keep a full queue from being sent", { timeout: 5000 }, async (t) => {
   const requests = serve(t);
   const app = await posthogInstance(module);
@@ -393,6 +403,12 @@ test("a trap belongs to the person who made the call", async (t) => {
   person = "user-2";
   await assert.rejects(trap, WebAssembly.RuntimeError);
   assert.deepEqual(people, ["user-1"]);
+
+  const pool = posthogPool(module, { size: 1, crashReports: { projectToken: "phc_test", distinctId: () => person } });
+  const traps = ["user-3", "user-4"].map((id) => { person = id; return pool.call("run_case", "trap", ""); });
+  person = "user-5";
+  await Promise.allSettled(traps);
+  assert.deepEqual(people, ["user-1", "user-3", "user-4"]);
 });
 
 test("the loader reports no trap of a person who opted out", async (t) => {

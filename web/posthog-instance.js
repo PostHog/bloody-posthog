@@ -60,6 +60,16 @@ function pageOf(source) {
   };
 }
 
+// The person for a trap report of `crashReports`.
+function personOf(crashReports) {
+  try {
+    const { distinctId } = crashReports || {};
+    return typeof distinctId === "function" ? distinctId() : distinctId;
+  } catch {
+    return undefined;
+  }
+}
+
 // The operations of `posthog_web_host`, and the answers of NEXT that are not a time in milliseconds.
 const NEXT = 1;
 const FLUSH_DUE = 2;
@@ -98,14 +108,6 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
   // The person of the call that runs, for the report of its trap.
   let crashPerson;
-  function readCrashPerson() {
-    try {
-      const { distinctId } = crashReports || {};
-      return typeof distinctId === "function" ? distinctId() : distinctId;
-    } catch {
-      return undefined;
-    }
-  }
   if (crashReports) {
     const report = crashReporter({ ...crashReports, distinctId: () => crashPerson }, env);
     captureCrash = async (...args) => {
@@ -166,13 +168,14 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   function enqueue(job) {
     // Those who made the call, who may be others when its turn comes.
     const context = page?.snapshot();
-    const person = readCrashPerson();
+    const person = personOf(crashReports);
     const result = last.then(() => {
       page?.enter(context);
       crashPerson = person;
       return job();
-    }).finally(schedule);
-    last = result.catch(() => {});
+    }).finally(() => schedule());
+    // The caller does not wait for the flush, but the next call does.
+    last = result.catch(() => {}).then(flushDue).catch(warnStopped);
     return result;
   }
 
@@ -206,23 +209,16 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   const host = (op, handle, value = 0) => supervised("posthog_web_host", [op, handle, value]);
 
   // Runs between calls: while one is suspended, nothing may enter the instance.
-  async function schedule() {
+  async function schedule(mayFlush = true) {
     try {
       if (trapped) return;
       for (const [handle, client] of [...clients]) {
         clearTimeout(client.timer);
         const next = await host(NEXT, handle) >>> 0;
+        client.isDue = next === 0 && mayFlush;
         if (next === INVALID) forget(handle);
-        const hasFlushed = client.hasFlushed;
-        client.hasFlushed = false;
-        if (next === INVALID || next === IDLE || client.isFlushing) continue;
-        // Calls that follow each other closely leave no time for a timer. But a flush that leaves
-        // its queue due must not repeat without one.
-        if (next === 0 && !hasFlushed) {
-          flushDue(handle, client);
-          continue;
-        }
-        client.timer = setTimeout(() => flushDue(handle, client), next);
+        if (next === INVALID || next === IDLE || client.isDue) continue;
+        client.timer = setTimeout(() => enqueue(() => {}).catch(warnStopped), next);
         client.timer.unref?.();
       }
     } finally {
@@ -230,17 +226,19 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
     }
   }
 
-  function flushDue(handle, client) {
-    client.isFlushing = true;
-    enqueue(() => {
-      client.isFlushing = false;
-      client.hasFlushed = true;
-      return own ? supervised("posthog_web_tick", [handle]) : host(FLUSH_DUE, handle);
-    }).catch((error) => {
-      forget(handle);
-      console.warn("PostHog background flush stopped", error);
-    });
+  // Runs before the calls that already wait, which could overflow a full queue. What is due again
+  // afterwards waits for a timer, so that this cannot repeat without an end.
+  async function flushDue() {
+    const due = [...clients].filter(([, client]) => client.isDue);
+    if (!due.length) return;
+    try {
+      for (const [handle] of due) await (own ? supervised("posthog_web_tick", [handle]) : host(FLUSH_DUE, handle));
+    } finally {
+      await schedule(false);
+    }
   }
+
+  const warnStopped = (error) => console.warn("PostHog background flush stopped", error);
 
   // A program with a Reporter of its own exports the two functions that provide it.
   const own = typeof app.posthog_web_tick === "function" && typeof app.posthog_web_shutdown === "function";
@@ -308,12 +306,21 @@ export function posthogPool(module, { size = 8, ...options } = {}) {
   const waiting = [];
   let count = 0;
 
-  async function run(app, name, values) {
+  // A worker is an instance and the person of the call that it runs.
+  async function createWorker(person) {
+    const worker = { person };
+    const crashReports = options.crashReports && { ...options.crashReports, distinctId: () => worker.person };
+    worker.app = await createInstance(module, { ...options, crashReports }, { pooled: true });
+    return worker;
+  }
+
+  async function run(worker, person, name, values) {
     try {
-      app ??= await createInstance(module, options, { pooled: true });
-      return await app.call(name, ...values);
+      worker ??= await createWorker(person);
+      worker.person = person;
+      return await worker.app.call(name, ...values);
     } finally {
-      const reusable = app && !app.trapped ? app : undefined;
+      const reusable = worker && !worker.app.trapped ? worker : undefined;
       const next = waiting.shift();
       if (next) next(reusable);
       else if (reusable) free.push(reusable);
@@ -325,12 +332,13 @@ export function posthogPool(module, { size = 8, ...options } = {}) {
   async function call(name, ...args) {
     // The caller may change its buffers while the call waits.
     const values = args.map(snapshot);
-    if (free.length) return run(free.pop(), name, values);
+    const person = personOf(options.crashReports);
+    if (free.length) return run(free.pop(), person, name, values);
     if (count < size) {
       count++;
-      return run(undefined, name, values);
+      return run(undefined, person, name, values);
     }
-    return run(await new Promise((resolve) => waiting.push(resolve)), name, values);
+    return run(await new Promise((resolve) => waiting.push(resolve)), person, name, values);
   }
 
   return { call };

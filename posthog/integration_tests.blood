@@ -1308,7 +1308,7 @@ test "a host flushes each queue when its time comes" {
 test "a full queue is due at once for a host, and capture does not send it" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
         let c = Client.new(Config { flush_at: 2, request_capture_max_retries: 0, ..config() })
-        c.start_host_flush()
+        c.start_host_flush(.Some(600_000))
         for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
         assert http.ClientStubCtrl.request_count() == 0 && c.next_flush_ms() == .Some(0)
         // A failed send is not due again before the outage has had time to pass.
@@ -1317,7 +1317,8 @@ test "a full queue is due at once for a host, and capture does not send it" {
         let _ = c.capture(named("E"))
         assert http.ClientStubCtrl.request_count() == 1
         let wait = c.next_flush_ms() ?? 0
-        assert wait >= 5_000
+        // For that, but not for the interval, because the queue is full enough.
+        assert wait >= 5_000 && wait < 600_000
         c.flush_due()
         assert http.ClientStubCtrl.request_count() == 1
         std.sys.Clock.sleep(std.time.millis(wait.to_i64()))

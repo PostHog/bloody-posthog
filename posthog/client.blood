@@ -275,15 +275,16 @@ pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services
 priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
 
 /// Whether the queue is full enough to send, and not waiting for an outage to pass.
-priv fn is_due(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } {
-    // Read before taking the lock, which a clock that logs would take again.
-    let now = std.sys.Clock.now()
+priv fn is_due(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } { has_enough(c, pipe) && is_outage_over(c, pipe) }
+
+/// Whether the queue holds as much as triggers a flush.
+priv fn has_enough(c: Client, pipe: Pipe) -> bool {
     match pipe {
-        .Events => c.state.with { mut s => s.queue.len() >= c.config.flush_at && now >= s.retry_at_ns },
-        .Logs => c.logs.with { mut s => s.queue.len() >= c.config.logs.flush_at && now >= s.retry_at_ns },
+        .Events => c.state.with { mut s => s.queue.len() >= c.config.flush_at },
+        .Logs => c.logs.with { mut s => s.queue.len() >= c.config.logs.flush_at },
         .Traces => {
             let .Some(config) = tracing(c) else { return false }
-            c.traces.with { mut s => s.queue.len() >= config.max_export_batch_size && now >= s.retry_at_ns }
+            c.traces.with { mut s => s.queue.len() >= config.max_export_batch_size }
         },
     }
 }
@@ -500,7 +501,7 @@ priv fn host_flush_at(c: Client, pipe: Pipe) -> Option<u64> needs { std.sys.Cloc
         lane(c, pipe).turn.with { mut t => t.host_flush_at_ns = 0 }
         return .None
     }
-    if is_due(c, pipe) { return .Some(now) }
+    if has_enough(c, pipe) { return .Some(std.num.max(now, retry_at_ns)) }
     let interval_ns = match c.state.with({ mut s => s.host_interval_ms }) {
         .Some(ms) => std.u64.saturating_mul(std.num.max(ms, 1), 1_000_000),
         .None => flush_interval_ns(c, pipe),
