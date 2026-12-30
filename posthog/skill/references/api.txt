@@ -79,9 +79,12 @@ posthog/exception.blood:
   pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event  // Groups the exception with every other that has the same fingerprint.
   pub enum ExceptionLevel  // How serious PostHog shows an exception to be.
 posthog/feature_flags.blood:
+  pub fn Client.attach_flags(c: Client, move flags: DetachedFlags) -> FeatureFlagEvaluations from { c } needs { Reporter }  // Makes detached flags readable again, without a request.
   pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEvaluations from { c } needs { Services }  // Evaluates feature flags with one request to PostHog.
+  pub struct DetachedFlags  // Evaluated flags that do not borrow the client: to keep them in a struct, return them, or bring them into `run`, which takes the client.
   pub fn Event.with_flags(move e: Event, flags: FeatureFlagEvaluations) -> Event  // Puts the values of `flags` on the event as `$feature/<key>`, without another request.
   pub struct FeatureFlagEvaluations  // The feature flags of one `FlagContext`, as they were when `Client.evaluate_flags` returned.
+  pub fn FeatureFlagEvaluations.detach(f: FeatureFlagEvaluations) -> DetachedFlags  // A copy that does not borrow the client, with what was read so far.
   pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError>  // Why flags are missing, when the evaluation did not get them all: a failed request, a quota, a disabled client.
   pub fn FeatureFlagEvaluations.get_flag(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> Option<FlagValue> needs { Services }  // The flag's value, or `None` when it was not evaluated.
   pub fn FeatureFlagEvaluations.get_flag_payload(f: FeatureFlagEvaluations, key: str) -> Option<std.json.Value>  // The flag's payload.
@@ -357,6 +360,11 @@ pub struct CrashContext {
 pub struct Defaults {
 }
 
+/// Evaluated flags that do not borrow the client: to keep them in a struct, return them, or bring
+/// them into `run`, which takes the client. Read them through `Client.attach_flags`.
+pub struct DetachedFlags {
+}
+
 /// Changes this process's environment variables, which takes a call into the operating system.
 /// The `posthog.native` package has the layer.
 pub shareable service Environment {
@@ -381,6 +389,8 @@ pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
 /// `is_enabled` and `get_flag` report the read as a `$feature_flag_called` event, once per
 /// person, flag and value, and as an `$experiment_exposure` when an experiment assigned the
 /// value. Pass the evaluations to `Event.with_flags` to put the same values on your own events.
+///
+/// They borrow the client. `detach` gives a copy that does not.
 pub struct FeatureFlagEvaluations {
 }
 
