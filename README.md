@@ -779,7 +779,13 @@ Build it as a library:
 blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
 ```
 
-Copy the loader from [`web`](web) next to the result, at the same version as the package.
+Copy the loader files next to the result. The installed package has those of its version, so copy them again after an upgrade:
+
+```sh
+cp "$(blood pkg info posthog.web | sed -n 's/^ *cached: //p')"/*.js . && chmod u+w posthog*.js
+```
+
+Loader files that are too old for the module fail with an error that names what they lack.
 
 | File | Runs in | Needs |
 | --- | --- | --- |
@@ -794,6 +800,14 @@ import { posthogInstance } from "./posthog-instance.js";
 const app = await posthogInstance(module);
 await app.call("checkout", token, user);
 ```
+
+There is no environment, but the loader can stand in for it. Pass the variables as `env`, and leave `project_token` and `host` out of `Client.new`:
+
+```js
+const app = await posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: "phc_...", POSTHOG_HOST: "https://eu.i.posthog.com" } });
+```
+
+The module gets only what the SDK reads: `POSTHOG_PROJECT_TOKEN`, `POSTHOG_HOST`, `POSTHOG_DEBUG`, `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `OTEL_SERVICE_NAME`. On a server you can therefore pass `process.env`. `posthogWasi`, `posthogAsync` and `posthogImports` take `env` too.
 
 Calls on one instance take turns, even while an export waits for the network. For concurrent requests, call `await posthogInstance(module)` inside each request handler. The instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
@@ -869,7 +883,7 @@ Build a `cdylib`, not a command with `_start`:
 blood build app --release --emit cdylib --target wasm32-wasip1 -o app.wasm
 ```
 
-Copy `posthog-wasi.js`, `posthog-async.js` and `posthog.js` from [`web`](web) at the package's version. In `run.mjs`, wrap each export by name and await it. Calls on one instance run one at a time.
+Copy the loader files as above: this target uses `posthog-wasi.js`, `posthog-async.js` and `posthog.js`. In `run.mjs`, wrap each export by name and await it. Calls on one instance run one at a time.
 
 ```js
 import { readFile } from "node:fs/promises";
@@ -891,7 +905,19 @@ await checkout(42);
 
 ### WebAssembly crash reports
 
-Pass `captureCrash` to report a fatal `$exception` through a separate host client such as an initialized `posthog-js` client:
+With `crashReports`, the loader sends a fatal `$exception` when a trap escapes an export:
+
+```js
+const app = await posthogInstance(module, {
+    crashReports: { projectToken: "phc_...", host: "https://eu.i.posthog.com", distinctId: user },
+});
+```
+
+`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. Without it the report has no person. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
+
+Build with `--symbols` for the functions of the trap. A release build without it has no names, and the report then has only the kind of trap. It makes the module about a tenth larger.
+
+To report through a client of your own, such as an initialized `posthog-js`, pass `captureCrash` instead:
 
 ```js
 const app = await posthogInstance(module, {

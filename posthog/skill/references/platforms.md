@@ -34,7 +34,11 @@ Dep {
 
 Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [example-web.md](example-web.md) has the whole module.
 
-Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`. Copy the loader from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.14.0/web) at the tag of the package. A loader of another version may miss imports.
+Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`. Copy the loader files from the installed package, again after every upgrade. Files that are too old fail with an error that names what they lack:
+
+```sh
+cp "$(blood pkg info posthog.web | sed -n 's/^ *cached: //p')"/*.js . && chmod u+w posthog*.js
+```
 
 ### Freestanding WebAssembly
 
@@ -64,7 +68,7 @@ blood build app --release --emit cdylib --target wasm32-wasip1 -o app.wasm
 
 - Use Node 24+ with JSPI. `node:wasi` is experimental. A standalone WASI runtime is not enough: `posthog.web.Live` still uses JavaScript's `fetch` for HTTP.
 - Blood exports no `blood_alloc` on this target. Use scalar arguments, for example `pub fn checkout_by_id(user: u32)`, with `checkout_by_id` in `@export` and `ffi.symbols`. Build the distinct id (`"user-$user"`) and set the project token inside Blood.
-- Put `posthog-wasi.js`, `posthog-async.js` and `posthog.js` together. Wrap each export by name on the same instance and await it. Calls run one at a time.
+- It uses `posthog-wasi.js`, `posthog-async.js` and `posthog.js`. Wrap each export by name on the same instance and await it. Calls run one at a time.
 
 ```js
 import { readFile } from "node:fs/promises";
@@ -79,10 +83,10 @@ await checkout(42);
 ### What is different
 
 - `run` and `with_background_flush` have no timer. For periodic sends with `posthogInstance`, export `posthog.web.tick` and `posthog.web.shutdown` via wrappers named `posthog_web_tick` and `posthog_web_shutdown` in your program and `ffi.symbols`. Return `posthog.web.keep(move client)` from another export and use `const timer = app.background(handle, 5000)`. Borrow it with `std.hot.try_with_box<posthog.Client, bool>` in later exports on that instance. Call `await timer.shutdown()` to drain and release it before the page closes.
-- **There are no environment variables.** Pass the token and host as arguments to `Client.new`: without a token it sends nothing, and `POSTHOG_DEBUG` and `POSTHOG_RELEASE_ID` have no effect. Use `debug: true` instead. The runtime, client or server, is detected.
+- **There is no environment.** Pass the variables to the loader: `posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: token, POSTHOG_HOST: host } })`, also `POSTHOG_DEBUG`, `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `OTEL_SERVICE_NAME`. Others do not reach the module, so `process.env` is safe to pass. Or pass the token and host as arguments to `Client.new`. With neither it sends nothing. The runtime, client or server, is detected.
 - In a browser set `disable_geoip: false`, since requests come from the person's own address. On Node and other servers leave the default.
 - The project token is visible to visitors, which is fine for `phc_...` and never for `phx_...`.
-- Caught errors have a type and message, but no stack trace. For an escaping trap use `posthogInstance(module, { captureCrash: (name, props) => analytics.capture(name, props) })` with a separate host client. It reports a fatal `$exception` and rethrows the trap. Discard the instance.
+- Caught errors have a type and message, but no stack trace. For an escaping trap use `posthogInstance(module, { crashReports: { projectToken, host, distinctId } })`, or `crashReports: true` with the token in `env`. The loader sends a fatal `$exception` and rethrows the trap. Discard the instance. `captureCrash: (name, props) => analytics.capture(name, props)` reports through a client of your own instead. Build with `--symbols` for function names in the report.
 - The warnings go to `console.warn` instead of stderr.
 - In a page, any redirect of the host fails. Point `host` at the final address.
 - The SDK does not share an id, session or flags with `posthog-js` on the same page. Pass `posthog.get_distinct_id()` from JavaScript to connect them. If the page already has `posthog-js`, prefer it for autocapture, replay and surveys.

@@ -94,6 +94,53 @@ test("an escaping trap is reported once, and queued calls cannot reenter the fai
   assert.equal(reports[0][1].blood_trap_code, 9);
 });
 
+test("env reaches the client, and nothing else in it reaches the module", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url, token: Object.fromEntries(init.headers).Authorization, body: JSON.parse(new TextDecoder().decode(init.body)) });
+    return new Response('{"results":{}}');
+  });
+  const app = await posthogInstance(module, { env: {
+    POSTHOG_PROJECT_TOKEN: "phc_env", POSTHOG_HOST: "https://eu.example.test", POSTHOG_RELEASE_ID: "rel-1", POSTHOG_RUNTIME: "client", SECRET: "s",
+  } });
+  assert.equal(await app.call("ph_from_env"), 1);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://eu.example.test/i/v1/analytics/events");
+  assert.equal(requests[0].token, "Bearer phc_env");
+  const { properties } = requests[0].body.batch[0];
+  assert.equal(properties.$release_id, "rel-1");
+  assert.equal(properties.$is_server, false);
+
+  t.mock.method(console, "warn", () => {});
+  for (const env of [undefined, { POSTHOG_PROJECT_TOKEN: " " }, { POSTHOG_PROJECT_TOKEN: "phx_personal" }]) {
+    assert.equal(await (await posthogInstance(module, { env })).call("ph_from_env"), 0);
+  }
+  assert.equal(requests.length, 1);
+});
+
+test("a module that needs a newer loader says what to do", async (t) => {
+  const { imports } = WebAssembly.Module;
+  t.mock.method(WebAssembly.Module, "imports", (m) => [...imports(m), { module: "env", name: "posthog_web_later", kind: "function" }]);
+  await assert.rejects(posthogInstance(module), /lack posthog_web_later: copy them again/);
+});
+
+test("the loader reports a trap itself", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url, init });
+    return new Response("{}");
+  });
+  const app = await posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: "phc_env" }, crashReports: { distinctId: () => "user-1" } });
+  await assert.rejects(app.call("run_case", "trap", ""), WebAssembly.RuntimeError);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].init.headers.Authorization, "Bearer phc_env");
+  const [event] = JSON.parse(requests[0].init.body).batch;
+  assert.equal(event.event, "$exception");
+  assert.equal(event.distinct_id, "user-1");
+  assert.equal(event.properties.$exception_list[0].type, "assertion_failed");
+  await assert.rejects(posthogInstance(module, { crashReports: true, captureCrash() {} }), /either/);
+});
+
 test("bad arguments and runtime exports are rejected without blocking later calls", async () => {
   const app = await posthogInstance(module);
   await assert.rejects(app.call("run_case", "headers"), /wrong number/);

@@ -6,8 +6,9 @@ import { FAILED, FAILED_TIMEOUT, FAILED_URL, inBrowser, readRequest, sharedImpor
 /**
  * Create one for each instance of the module.
  * @param {() => WebAssembly.Memory} memory returns the module's exported memory
+ * @param {{ env?: Record<string, string> }} host `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
  */
-export function posthogAsync(memory) {
+export function posthogAsync(memory, host = {}) {
   if (typeof WebAssembly.Suspending !== "function") {
     throw new Error("this runtime has no JSPI (WebAssembly.Suspending), which posthog-async.js needs");
   }
@@ -43,7 +44,7 @@ export function posthogAsync(memory) {
   return {
     /** The imports the module needs, to spread into its `env`. */
     imports: {
-      ...sharedImports(memory, response),
+      ...sharedImports(memory, response, host),
       posthog_web_sleep_ms: new WebAssembly.Suspending((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
       posthog_web_request: new WebAssembly.Suspending(request),
     },

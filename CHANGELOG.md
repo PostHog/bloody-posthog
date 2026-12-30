@@ -2,6 +2,13 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: `posthogInstance(module, { env })` gives a WebAssembly module the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN`. `posthogWasi`, `posthogAsync` and `posthogImports` take it too. Only the variables that the SDK reads reach the module.
+- Added: `posthogInstance(module, { crashReports })` has the loader report escaping traps itself. `captureCrash`, for a client of your own, stays.
+- Changed: loader files that are older than the module fail with an error that says so and names the missing imports. Copy them from the folder that `blood pkg info posthog.web` prints.
+- Fixed: functions in WebAssembly trap reports have their own name: `app.pay` instead of `app_app.pay` or, for generic functions, a name that changed with every build. Existing issues for traps can therefore get a new fingerprint. Functions of the SDK no longer count as in-app.
+
 ## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.

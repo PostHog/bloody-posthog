@@ -11,6 +11,8 @@ check_versions() {
   version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$at/posthog/package.blood")
   grep -qF "LIB_VERSION: str = \"$version\"" "$at/posthog/config.blood" ||
     { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; return 1; }
+  grep -qF "LIB_VERSION = \"$version\"" "$at/web/posthog-crash.js" ||
+    { echo "LIB_VERSION in web/posthog-crash.js is not $version, the version in posthog/package.blood" >&2; return 1; }
   for member in native web; do
     grep -qF "version: \"$version\"" "$at/$member/package.blood" ||
       { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; return 1; }

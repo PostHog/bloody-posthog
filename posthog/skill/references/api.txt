@@ -242,7 +242,7 @@ web/host.blood:
   pub shareable extern service Browser  // The functions `posthog.js` gives the WebAssembly module.
   pub layer Clock: std.sys.Clock needs { Browser }  // The time of the JavaScript host.
   pub layer Console: posthog.Reporter needs { Browser }  // Writes losses and warnings to the browser's console.
-  pub layer Env: std.sys.Env needs { Browser }  // Has only `POSTHOG_RUNTIME`, which says whether this is a browser.
+  pub layer Env: std.sys.Env needs { Browser }  // The variables that the JavaScript host passes as `env`, of which the loader gives only those that the SDK reads.
   pub bundle Live  // What a browser `main` or export provides instead of `posthog.Live`.
   pub layer Random: std.sys.Random needs { Browser }  // Random bytes from the JavaScript host.
 
@@ -891,25 +891,32 @@ pub shareable extern service Browser {
     fn response_headers(mut into: [u8]) = "posthog_web_response_headers"
     fn response_body_len() -> u32 = "posthog_web_response_body_len"
     fn response_body(mut into: [u8]) = "posthog_web_response_body"
+    /// Asks the host for one of the `ASK_*`, and returns the length of the answer that `answer`
+    /// gives next, or -1 for none.
+    fn ask(kind: u32, key: [u8]) -> i32 = "posthog_web_ask"
+    fn answer(mut into: [u8]) = "posthog_web_answer"
 }
 
 The JavaScript loaders of posthog.web, which are in the folder of the installed package
 (blood pkg info posthog.web). Each function that has a documentation comment:
 web/posthog-async.js:
-  export function posthogAsync(memory)  // Create one for each instance of the module. @param {() => WebAssembly.Memory} memory returns the module's exported memory
+  export function posthogAsync(memory, host = {})  // Create one for each instance of the module. @param {() => WebAssembly.Memory} memory returns the module's exported memory @param {{ env?: Record<string, string> }} host `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
       imports:  // The imports the module needs, to spread into its `env`.
       wrap(exported)  // Makes an exported function return a promise. The functions of one instance run one at a time, because paused calls would share the module's one stack.
 web/posthog-crash.js:
   export async function superviseWasm(app, run, capture)  // Run one call and send escaping Wasm traps to a separate host-side capture function. Pass the instance's exports, a function that invokes the export and a capture(event, properties). The original trap is rethrown. Discard the failed instance.
+  export function crashReporter({ projectToken, host, distinctId } = {}, env = {})  // Returns a `capture(event, properties)` for `superviseWasm` that sends the report to PostHog itself, once and for at most five seconds. It does not use the module, which a trap leaves broken. `distinctId` is the person, or a function that returns it. Without one the report has no person. `projectToken` and `host` default to `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` of `env`. @param {{ projectToken?: string, host?: string, distinctId?: string | (() => string) }} options @param {Record<string, string>} env
 web/posthog-instance.js:
-  export async function posthogInstance(module, { captureCrash } = {})  // Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. With `captureCrash(event, properties)`, a trap that escapes an export is reported through it as a fatal `$exception`, and thrown again.
+  export async function posthogInstance(module, { env, crashReports, captureCrash } = {})  // Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. `env` has the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)` by a client of your own.
     async function call(name, ...args)  // Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest.
     function background(handle, intervalMs = 5000)  // Flush a client returned by posthog.web.keep every `intervalMs`, and return `{ shutdown }`, which drains and releases it.
 web/posthog-wasi.js:
-  export async function posthogWasi(module)  // Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI, and returns `{ wrap }`. @param {WebAssembly.Module} module the compiled module, not a WASI command with `_start`
+  export async function posthogWasi(module, { env } = {})  // Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI, and returns `{ wrap }`. @param {WebAssembly.Module} module the compiled module, not a WASI command with `_start` @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
       wrap: (name)  // Wraps a named export as a promise. Calls on this instance run one at a time.
 web/posthog.js:
+  export function envValue(env, name)  // A variable of `env` that the SDK may read, or undefined when it is missing or blank.
+  export function checkImports(module, imports)  // Throws an error that says what to do when `module` needs an import that these loader files lack.
   export function access(memory)  // Reads the module's memory, which may grow between calls and then detaches older views.
   export function readRequest(memory, [method, methodLen, url, urlLen, headers, headersLen, body, bodyLen, timeoutMs])  // The request the module describes.
-  export function sharedImports(memory, response)  // The imports that do not wait. `response` holds the latest response's encoded headers and body.
-  export function posthogImports(memory)  // The imports a module built with `posthog.web` needs, to spread into its `env`. @param {() => WebAssembly.Memory} memory returns the module's exported memory
+  export function sharedImports(memory, response, host = {})  // The imports that do not wait. `response` holds the latest response's encoded headers and body, and `host` what the module may ask for: `{ env }`.
+  export function posthogImports(memory, { env } = {})  // The imports a module built with `posthog.web` needs, to spread into its `env`. @param {() => WebAssembly.Memory} memory returns the module's exported memory @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`

@@ -17,6 +17,21 @@ pub shareable extern service Browser {
     fn response_headers(mut into: [u8]) = "posthog_web_response_headers"
     fn response_body_len() -> u32 = "posthog_web_response_body_len"
     fn response_body(mut into: [u8]) = "posthog_web_response_body"
+    /// Asks the host for one of the `ASK_*`, and returns the length of the answer that `answer`
+    /// gives next, or -1 for none.
+    fn ask(kind: u32, key: [u8]) -> i32 = "posthog_web_ask"
+    fn answer(mut into: [u8]) = "posthog_web_answer"
+}
+
+/// The numbers are in `posthog.js` too.
+priv const ASK_ENV: u32 = 1
+
+priv fn ask_host(kind: u32, key: str) -> Option<str> needs { Browser } {
+    let length = Browser.ask(kind, key)
+    if length < 0 { return .None }
+    let out = Vec.filled<u8>(length.to_u64(), 0)
+    Browser.answer(mut out)
+    .Some(std.text.from_utf8_lossy(out))
 }
 
 priv const FAILED_TIMEOUT: i32 = -2
@@ -46,13 +61,20 @@ pub layer Random: std.sys.Random needs { Browser } {
     }
 }
 
-/// Has only `POSTHOG_RUNTIME`, which says whether this is a browser.
+/// The variables that the JavaScript host passes as `env`, of which the loader gives only those that
+/// the SDK reads. Without `POSTHOG_RUNTIME` among them, it says whether this is a browser.
 pub layer Env: std.sys.Env needs { Browser } {
     fn var(name: str) -> Option<str> {
+        if ask_host(ASK_ENV, name) is .Some(value) { return .Some(value) }
         if name != "POSTHOG_RUNTIME" { return .None }
         .Some(if Browser.in_browser() == 1 { "client" } else { "server" })
     }
-    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        let .Some(value) = ask_host(ASK_ENV, name) else { return .None }
+        let out = std.bytes.Bytes.new()
+        out.push_str(value)
+        .Some(out)
+    }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(_i: u64) -> Option<str> { .None }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }

@@ -1,5 +1,6 @@
 // A JSPI host for Blood exports. One compiled module can back several independent instances.
-import { superviseWasm } from "./posthog-crash.js";
+import { checkImports } from "./posthog.js";
+import { crashReporter, superviseWasm } from "./posthog-crash.js";
 import { posthogAsync } from "./posthog-async.js";
 
 function snapshot(value) {
@@ -12,15 +13,23 @@ function snapshot(value) {
 /**
  * Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this
  * instance take turns, including allocation and cleanup: even the allocator must not enter a
- * suspended Blood stack. With `captureCrash(event, properties)`, a trap that escapes an export is
- * reported through it as a fatal `$exception`, and thrown again.
+ * suspended Blood stack.
+ *
+ * `env` has the variables that native programs read from the environment, such as
+ * `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after
+ * it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see
+ * `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)`
+ * by a client of your own.
  */
-export async function posthogInstance(module, { captureCrash } = {}) {
+export async function posthogInstance(module, { env, crashReports, captureCrash } = {}) {
+  if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
+  if (crashReports) captureCrash = crashReporter(crashReports === true ? {} : crashReports, env);
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
     throw new TypeError("expected a host capture function");
   }
   let app;
-  const posthog = posthogAsync(() => app.memory);
+  const posthog = posthogAsync(() => app.memory, { env });
+  checkImports(module, posthog.imports);
   app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
   app.__wasm_call_ctors?.();
   let last = Promise.resolve();
