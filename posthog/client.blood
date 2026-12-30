@@ -8,7 +8,7 @@ pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, 
 ///
 /// Errors have no stack trace, and `supervise` is not provided for. Both need the `posthog.native`
 /// package, whose `posthog.native.Live` takes the place of this bundle.
-pub bundle Live = { http.Client.Host, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files }
+pub bundle Live = { http.Client.Host, tls.Unaudited, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files }
 
 priv struct State {
     queue: std.VecDeque<Queued>,

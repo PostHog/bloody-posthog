@@ -35,16 +35,18 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
+        Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
 }
 ```
 
-The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` itself has no grant for it. The SDK needs Blood 0.0.26 or later, and is tested with 0.0.26.
+The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` or `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.27.
+
+`posthog.Live` and `posthog.native.Live` use `tls.Unaudited`, the TLS that is written in Blood. Its authors say that it is not audited and not for production.
 
 `posthog/skill/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
 

@@ -322,7 +322,7 @@ priv fn live_key(trace_id: std.log.TraceId, span_id: std.log.SpanId) -> std.log.
 /// Starts to record the span `ctx`, and returns whether there was room for it.
 priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent_id: Option<std.log.SpanId>, is_remote: bool, name: str, fields: [std.log.Field]) -> bool
     needs { Services } {
-    let data = otel.SpanData { context: otel.TraceContext { span: ctx }, parent_span_id: parent_id, parent_is_remote: is_remote, name: name.clone() }
+    let data = otel.SpanData { context: otel.TraceContext { span: ctx }, parent_span_id: parent_id, parent_locality: if is_remote { .Remote } else { .Local }, name: name.clone() }
     put_span_fields(mut data, fields)
     let now = std.sys.Clock.now()
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()

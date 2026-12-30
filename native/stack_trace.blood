@@ -4,7 +4,7 @@ priv const MAX_FRAMES: u64 = 128
 
 /// What a native `main` provides instead of `posthog.Live`: the same, with stack traces for
 /// errors and what `posthog.supervise` needs to report crashes.
-pub bundle Live = { http.Client.Host, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix, Ucrt }
+pub bundle Live = { http.Client.Host, tls.Unaudited, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix, Ucrt }
 
 /// Like `posthog.Test`, with the running program's real stack traces where supported.
 /// Read captured errors with `posthog.Test.events_named("$$exception")`; nothing is sent.

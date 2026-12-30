@@ -5,7 +5,7 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.13.0` and Blood `0.0.26`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.13.0` and Blood `0.0.27`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
@@ -59,18 +59,18 @@ deps: [
     }
 ]
 grants: [
-    Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
-    Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
-    Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
+    Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["posthog", "http", "tls"], source: .Blood, caps: [.Fs] }
+    Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }
 ]
 ```
 
 Then run [`scripts/check-install.sh`](scripts/check-install.sh) with the folder of `package.blood`. It prints every line that is missing, and `ok` when none is.
 
 - In a workspace, `grants` go in `workspace.blood`.
-- Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`. If it depends on `otel`, drop the last one.
+- Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`. If it depends on `otel` or `tls`, drop the grant for that one.
 - The `caps` need the user's approval. Do not trim them: HTTPS needs them.
 - Native stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
 - WebAssembly needs a second package: [platforms.md](references/platforms.md).

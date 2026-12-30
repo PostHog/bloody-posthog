@@ -7,12 +7,12 @@ runs:
     - name: Install the toolchain
       shell: bash
       env:
-        VERSION: 0.0.26
+        VERSION: 0.0.27
       run: |
         case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64) target=linux-x86_64 sha=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-          macOS-ARM64) target=macos-arm64 sha=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
-          Windows-X64) target=windows-x86_64 sha=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb ;;
+          Linux-X64) target=linux-x86_64 sha=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;;
+          macOS-ARM64) target=macos-arm64 sha=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a ;;
+          Windows-X64) target=windows-x86_64 sha=38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051 ;;
           *) echo "::error::no pinned Blood toolchain for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
         esac
         ext=tar.gz

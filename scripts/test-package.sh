@@ -73,20 +73,32 @@ if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
   echo "check-install.sh accepted a manifest without .Stdio and the tls.io and otel grants" >&2; exit 1
 fi
 grep -qF 'caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]' "$work/missing"
-grep -qF 'Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }' "$work/missing"
-grep -qF 'Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }' "$work/missing"
+grep -qF 'Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }' "$work/missing"
+grep -qF 'Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }' "$work/missing"
 # A program that depends on `otel` itself needs no grant for it.
 mkdir "$work/own-otel"
 sed -e '/"otel"/d' -e 's/^    deps: \[/&\n        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }/' package.blood |
   awk '{ gsub(/\\n/, "\n"); print }' > "$work/own-otel/package.blood"
 "$skill/scripts/check-install.sh" "$work/own-otel"
+# Nor for `tls`.
+mkdir "$work/own-tls"
+sed -e '/"tls"/d' -e 's/^    deps: \[/&\n        Dep { name: "tls", source: .Blood, caps: [.Fs] }/' package.blood |
+  awk '{ gsub(/\\n/, "\n"); print }' > "$work/own-tls/package.blood"
+"$skill/scripts/check-install.sh" "$work/own-tls"
+# A manifest from before Blood 0.0.27 has grants without a source.
+mkdir "$work/no-source"
+sed -e '/Grant/s/ source: \.Blood,//' package.blood > "$work/no-source/package.blood"
+if "$skill/scripts/check-install.sh" "$work/no-source" > "$work/missing"; then
+  echo "check-install.sh accepted grants without a source" >&2; exit 1
+fi
+grep -qF 'source: .Blood' "$work/missing"
 # Grants that start at `http` are no use to a package that does not depend on it.
 mkdir "$work/unreachable"
 sed -e '/via: \["posthog", "http"\]/d' -e 's/via: \["posthog", "http", /via: ["http", /' package.blood > "$work/unreachable/package.blood"
 if "$skill/scripts/check-install.sh" "$work/unreachable" > "$work/missing"; then
   echo "check-install.sh accepted grants through a dependency that the package does not have" >&2; exit 1
 fi
-grep -qF 'Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }' "$work/missing"
+grep -qF 'Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }' "$work/missing"
 # The same in a workspace where no member depends on `http`.
 mkdir -p "$work/shared/app"
 sed -e '/grants: \[/,/^    \]/d' package.blood > "$work/shared/app/package.blood"

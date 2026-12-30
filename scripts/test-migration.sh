@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs each file of posthog/skill/migrations/ on a program written for the version before it, which it installs
-# from GitHub, and checks what the rewrite changes and what it leaves as notes.
+# from GitHub, and checks what the rewrite changes and what it leaves as notes. The programs provide
+# `tls.Unaudited` because `posthog.Live` of these versions does not, which Blood 0.0.27 refuses.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,12 +21,12 @@ Package {
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 MANIFEST
@@ -50,7 +51,7 @@ fn record() -> bool {
 }
 
 pub fn main() -> u8 {
-    provide { posthog.Live } {
+    provide { tls.Unaudited, posthog.Live } {
         posthog.supervise("t") {
             let client = posthog.Client.new("t")
             defer client.shutdown()
@@ -91,7 +92,7 @@ namespace app
 fn token() -> str { "phc_test" }
 
 pub fn main() {
-    provide { posthog.Live } {
+    provide { tls.Unaudited, posthog.Live } {
         let first = posthog.Client.new("phc_test")
         let _ = first.shutdown()
         let second = posthog.Client.new(token(), host: "https://eu.i.posthog.com", flush_at: 20)
@@ -134,7 +135,7 @@ fn serve(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 
 pub fn main() {
-    provide { posthog.Live, std.Log.Null } {
+    provide { tls.Unaudited, posthog.Live, std.Log.Null } {
         provide { Redact, posthog.StackTrace.None } {
             let logs = posthog.LogsConfig { min_level: .Debug }
             let client = posthog.Client.new(project_token: "phc_test", logs: logs)
@@ -176,7 +177,7 @@ layer Redact: posthog.BeforeSend {
 fn is_outage(reason: posthog.LossReason) -> bool { reason is .ShutdownOutage }
 
 pub fn main() {
-    provide { posthog.Live } {
+    provide { tls.Unaudited, posthog.Live } {
         provide { Redact } {
             let client = posthog.Client.new(project_token: "phc_test")
             let report = client.shutdown()
