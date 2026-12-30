@@ -61,6 +61,9 @@ pub enum LossReason {
     ShutdownOutage,
     /// The task that was sending got cancelled.
     ShutdownCancelled,
+    /// A `flush` stopped waiting for the send of another task, which keeps running.
+    /// What is queued stays queued, for a later flush.
+    SendInProgress,
 }
 
 /// The reason as the SDK logs it, such as `http_401` or PostHog's own `invalid_options`.
@@ -91,6 +94,7 @@ pub fn LossReason.code(r: LossReason) -> str {
         .ShutdownTimeout => "shutdown_timeout",
         .ShutdownOutage => "shutdown_outage",
         .ShutdownCancelled => "shutdown_cancelled",
+        .SendInProgress => "send_in_progress",
     }
 }
 
@@ -113,6 +117,7 @@ pub fn LossReason.hint(r: LossReason) -> Option<str> {
         .BadRedirect | .TooManyRedirects => .Some("point `host` at the address that the redirect leads to"),
         .UnreadableResponse => .Some("`host` does not answer like PostHog: check it, and any proxy in between"),
         .DuplicateEventUuid => .Some("give each event its own uuid, or none"),
+        .SendInProgress => .Some("another task is still sending: flush again later, or set `request_capture_timeout_ms` if it is 0"),
         _ => .None,
     }
 }

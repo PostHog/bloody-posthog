@@ -197,3 +197,49 @@ for symbol in posthog.BeforeSend posthog.LossReason; do
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.12.0 program"
+
+mkdir "$work/flush"
+cd "$work/flush"
+cat > package.blood <<'MANIFEST'
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep {
+            name: "posthog"
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "posthog" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+        }
+    ]
+    grants: [
+        Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }
+    ]
+}
+MANIFEST
+cat > main.blood <<'PROGRAM'
+namespace app
+
+fn is_cancelled(reason: posthog.LossReason) -> bool { reason is .ShutdownCancelled }
+
+pub fn main() {
+    provide { posthog.Live } {
+        let client = posthog.Client.new(project_token: "phc_test")
+        let report = client.flush()
+        if report.stopped is .Some(reason) { let _ = is_cancelled(reason) }
+        let _ = client.shutdown()
+    }
+}
+PROGRAM
+
+git init -q .
+blood pkg lock
+blood check
+git add -A
+git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.14.0"
+blood rewrite "$root/posthog/skill/migrations/to-0.15.0.rules" --apply | tee "$work/notes"
+grep -qF 'posthog.LossReason: ' "$work/notes" || { echo "the migration has no note for posthog.LossReason" >&2; exit 1; }
+echo "migrated a 0.14.0 program"

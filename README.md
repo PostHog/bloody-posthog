@@ -165,7 +165,7 @@ let client = posthog.Client.new(project_token: token, host: "https://eu.i.postho
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 5000 | only inside `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 5 MiB, unless one event is larger |
-| `max_queue_size` | 10000 | new events are dropped beyond it |
+| `max_queue_size` | 10000 | new events are dropped beyond it, so that an event that `capture` returned as `.Queued` never makes room for another |
 | `request_capture_max_retries` | 3 | at most 10 |
 | `request_capture_timeout_ms` | 15000 | `0` for none, see below |
 | `shutdown_timeout_ms` | 30000 | for `shutdown`, and again for the end of `with_background_flush` |
@@ -179,7 +179,7 @@ let client = posthog.Client.new(project_token: token, host: "https://eu.i.postho
 | `debug` | `false` | writes every request and its answer to stderr, as `POSTHOG_DEBUG=1` does |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, instead of `POSTHOG_RUNTIME` |
 
-An HTTP client of your own might wait for another task that calls `flush` on the same `Client`. To keep the two tasks from waiting for each other forever, the second `flush` stops waiting if the send makes no progress for the request timeout plus a second. With `request_capture_timeout_ms: 0`, that wait is about 16 seconds. Even if the request is just slow, the second flush reports `stopped: .Some(.ShutdownCancelled)` and leaves the request running.
+An HTTP client of your own might wait for another task that calls `flush` on the same `Client`. To keep the two tasks from waiting for each other forever, the second `flush` stops waiting if the send makes no progress for the request timeout plus a second. With `request_capture_timeout_ms: 0`, that wait is about 16 seconds. The second flush then reports `stopped: .Some(.SendInProgress)`, also if the request is just slow. The request keeps running, and what is queued stays queued: flush again later to send it.
 
 `POSTHOG_RELEASE_ID`, when set, is sent as `$release_id`.
 
@@ -350,7 +350,7 @@ fn handle(user_id: str) needs { std.Log } {
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 1 MiB, unless one record is larger |
-| `max_queue_size` | 10000 | the oldest records are dropped beyond it |
+| `max_queue_size` | 10000 | the oldest records are dropped beyond it, because each record stands alone and the newest say what is happening now |
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more records are dropped until the window ends. `0` is no limit |
 
 To send what your program prints to stdout and stderr too, provide the `posthog.LogsStdio` layer around the code that prints. Everything is still printed:

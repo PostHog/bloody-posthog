@@ -89,7 +89,7 @@ fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errn
 | `resource_attributes` | none | those of `LogsConfig` are added |
 | `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
 | `max_export_batch_size` | 512 | the most spans in a request, and how many trigger a send |
-| `max_queue_size` | 2048 | **new** spans are dropped beyond it |
+| `max_queue_size` | 2048 | **new** spans are dropped beyond it, because the spans before them may be their parents |
 | `max_live_spans` | 10000 | open at the same time. More are not sent |
 | `max_span_age_ms` | 3600000 | the age from which an open span makes room for a new one at that limit |
 | `max_attributes_per_span`, `max_events_per_span` | 128 | the first ones are kept |

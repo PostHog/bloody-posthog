@@ -9,8 +9,15 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `*.example.com` in `tracing_headers` and `trace_propagation_targets` is every subdomain of `example.com`, and `https://*.example.com:8443` those with that scheme and port. Hosts without `*.` still match exactly. Every subdomain then gets the headers, so use it only when all of them are yours.
 - Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
 - Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter`.
+- Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
+- Docs: why a full queue drops new events and spans, but the oldest log records.
 
-To upgrade: a function that provides `posthog.TracingHeaders` and lists its services one by one adds `posthog.Reporter` to `needs`. With `posthog.Services` nothing changes. Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
+To upgrade:
+
+- Add an arm for `.SendInProgress` to a `match` on `posthog.LossReason` without `_`.
+- If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
+- Add `posthog.Reporter` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
+- Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
 
 ## 0.14.0 - 2026-12-30
 

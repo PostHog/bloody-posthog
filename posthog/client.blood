@@ -350,7 +350,8 @@ pub struct FlushReport {
     pub lost: u64,
     /// Events still queued. After `shutdown` there are none.
     pub queued: u64,
-    /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
+    /// Why it stopped before the queue was empty: an outage, a timeout, a cancelled task or
+    /// the send of another task.
     pub stopped: Option<LossReason>,
     /// The same counts for log records, which are not part of those above.
     pub logs: LogsReport = LogsReport {},
@@ -473,7 +474,9 @@ priv enum Taken {
     /// Called by the HTTP client or clock of a send, which would wait for itself. That send, or
     /// the next one, takes what is queued.
     Nested,
-    GaveUp,
+    Cancelled,
+    /// The send of another task makes no progress, or has the only thread. It keeps running.
+    Busy,
 }
 
 priv fn holds(l: Lane, job: u64) -> bool { l.turn.with { mut t => t.sender == job } }
@@ -492,11 +495,12 @@ priv fn take_turn(c: Client, l: Lane) -> Taken {
     let still_ms: u64 = 0
     while !l.sending.acquire_timeout(1, std.time.millis(CANCEL_POLL_MS.to_i64())) {
         // A cancelled task must not wait for another task's retries, nor the only thread for itself.
-        if !has_threads() || std.tasks.scope_cancelled() { return .GaveUp }
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        if !has_threads() { return .Busy }
         let progress = l.turn.with { mut t => t.progress }
         still_ms = if progress == seen { still_ms + CANCEL_POLL_MS } else { 0 }
         seen = progress
-        if still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .GaveUp }
+        if still_ms > std.u64.saturating_add(timeout_ms, STUCK_GRACE_MS) { return .Busy }
     }
     l.turn.with { mut t => t.sender = job }
     .Granted
@@ -512,7 +516,8 @@ priv fn send_queue(c: Client, deadline: Deadline, trigger: Trigger) -> Sent need
     match take_turn(c, c.events_lane) {
         .Granted => (),
         .Nested => return Sent {},
-        .GaveUp => return Sent { left: .Some(.ShutdownCancelled) },
+        .Cancelled => return Sent { left: .Some(.ShutdownCancelled) },
+        .Busy => return Sent { left: .Some(.SendInProgress) },
     }
     let losses: Vec<Loss> = []
     let ready = trigger is .Asked || is_outage_over(c, .Events)
