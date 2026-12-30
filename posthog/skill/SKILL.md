@@ -5,7 +5,7 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.13.0` and Blood `0.0.27`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.14.0` and Blood `0.0.27`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
@@ -54,7 +54,7 @@ In `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep {
         name: "posthog"
-        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.13.0", path: "posthog" }
+        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "posthog" }
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
 ]
