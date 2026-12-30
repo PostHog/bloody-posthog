@@ -50,16 +50,24 @@ export function readRequest(memory, [method, methodLen, url, urlLen, headers, he
 
 // What the module asks the host for, by the numbers in host.blood.
 const ASK_ENV = 1;
+const ASK_PAGE = 2;
+const ASK_CAPTURING = 3;
+const ASK_FLAG = 4;
+const ASK_FLAG_PAYLOAD = 5;
 
 /**
  * The imports that do not wait. `response` holds the latest response's encoded headers and body,
- * and `host` what the module may ask for: `{ env, keep }`.
+ * and `host` what the module may ask for: `{ env, keep, page }`.
  */
 export function sharedImports(memory, response, host = {}) {
   const { view, text } = access(memory);
   let answer = new Uint8Array();
   const answers = {
     [ASK_ENV]: (name) => envValue(host.env, name),
+    [ASK_PAGE]: () => host.page?.context(),
+    [ASK_CAPTURING]: () => host.page?.capturing(),
+    [ASK_FLAG]: (key) => host.page?.flag(key),
+    [ASK_FLAG_PAYLOAD]: (key) => host.page?.payload(key),
   };
   return {
     // The length of the answer in bytes, or -1 for none.

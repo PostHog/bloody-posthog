@@ -28,6 +28,10 @@ pub shareable extern service Browser {
 
 /// The numbers are in `posthog.js` too.
 priv const ASK_ENV: u32 = 1
+priv const ASK_PAGE: u32 = 2
+priv const ASK_CAPTURING: u32 = 3
+priv const ASK_FLAG: u32 = 4
+priv const ASK_FLAG_PAYLOAD: u32 = 5
 
 priv fn ask_host(kind: u32, key: str) -> Option<str> needs { Browser } {
     let length = Browser.ask(kind, key)
@@ -44,7 +48,7 @@ priv const FAILED_URL: i32 = -3
 pub bundle Live = { Browser, HostServices, Env, std.tasks.PoolTasks }
 
 /// `posthog.Services` over the JavaScript host.
-priv bundle HostServices = { Clock, Random, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, posthog.OsInfo.None }
+priv bundle HostServices = { Clock, Random, Client, Consent, Console, posthog.StackTrace.None, posthog.OsInfo.None }
 
 /// The time of the JavaScript host.
 pub layer Clock: std.sys.Clock needs { Browser } {

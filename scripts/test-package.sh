@@ -170,7 +170,7 @@ grep -qF '`host` must start with https://' "$work/log"
 mkdir "$work/web"
 sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/README.md" |
   awk '/^Dep \{$/ { on = 1; dep = "" } on { dep = dep $0 "\n" } /^}$/ { if (on && dep ~ /posthog\.web/) printf "%s", dep; on = 0 }' > "$work/dep"
-sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    ffi: Ffi { symbols: ["checkout", "checkout_by_id", "connect_client", "track"] }\n&/' package.blood |
+sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    ffi: Ffi { symbols: ["checkout", "checkout_by_id", "connect_client", "track", "pay_now"] }\n&/' package.blood |
   awk '{ gsub(/\\n/, "\n"); print }' > "$work/web/package.blood"
 { echo "namespace app"; awk '/^@export/ { on = 1 } /^```$/ { on = 0 } on' "$root/README.md"; } > "$work/web/main.blood"
 cd "$work/web"

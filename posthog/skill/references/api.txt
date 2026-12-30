@@ -249,6 +249,18 @@ web/host.blood:
   pub layer Env: std.sys.Env needs { Browser }  // The variables that the JavaScript host passes as `env`, of which the loader gives only those that the SDK reads.
   pub bundle Live  // What a browser `main` or export provides instead of `posthog.Live`.
   pub layer Random: std.sys.Random needs { Browser }  // Random bytes from the JavaScript host.
+web/page.blood:
+  pub layer Consent: posthog.BeforeSend needs { Browser }  // Drops everything while `is_capturing` is `false`.
+  pub struct Page  // The person, session and groups that posthog-js had when JavaScript made this call.
+  pub fn Page.current() -> Page needs { Browser }  // Read it once in each export: the person changes when somebody signs in or out.
+  pub fn Page.distinct_id(p: Page) -> str  // The person, for `client.logger(distinct_id: page.distinct_id())`.
+  pub fn Page.event(p: Page, name: str) -> posthog.Event  // An event of this person, session and groups.
+  pub fn Page.flag(p: Page, key: str) -> Option<posthog.FlagValue> needs { Browser }  // The value that posthog-js has for a flag, without a request.
+  pub fn Page.flag_payload(p: Page, key: str) -> Option<std.json.Value> needs { Browser }  // The payload that posthog-js has for a flag.
+  pub fn Page.is_enabled(p: Page, key: str) -> bool needs { Browser }  // Whether posthog-js has the flag on, with any variant.
+  pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event  // Gives an event the session and the groups, and the person if it has none.
+  pub fn Page.session_id(p: Page) -> str  // The session, which links to its replay.
+  pub fn is_capturing() -> bool needs { Browser }  // Whether the posthog-js of the page captures: `false` once the person opted out, and before posthog-js has loaded.
 
 The public fields, variants and operations of the types above:
 
@@ -904,6 +916,14 @@ pub shareable extern service Browser {
     fn keep(handle: u64) -> u32 = "posthog_web_keep"
 }
 
+/// The person, session and groups that posthog-js had when JavaScript made this call. Empty when
+/// the instance has no `posthogJs`, and when posthog-js keeps no ids, as in its cookieless mode.
+///
+///     let page = posthog.web.Page.current()
+///     let _ = client.capture(page.event("Checked Out").with("amount", 12u64))
+pub struct Page {
+}
+
 The JavaScript loaders of posthog.web, which are in the folder of the installed package
 (blood pkg info posthog.web). Each function that has a documentation comment:
 web/posthog-async.js:
@@ -914,7 +934,7 @@ web/posthog-crash.js:
   export async function superviseWasm(app, run, capture)  // Run one call and send escaping Wasm traps to a separate host-side capture function. Pass the instance's exports, a function that invokes the export and a capture(event, properties). The original trap is rethrown. Discard the failed instance.
   export function crashReporter({ projectToken, host, distinctId } = {}, env = {})  // Returns a `capture(event, properties)` for `superviseWasm` that sends the report to PostHog itself, once and for at most five seconds. It does not use the module, which a trap leaves broken. `distinctId` is the person, or a function that returns it. Without one the report has no person. `projectToken` and `host` default to `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` of `env`. @param {{ projectToken?: string, host?: string, distinctId?: string | (() => string) }} options @param {Record<string, string>} env
 web/posthog-instance.js:
-  export async function posthogInstance(module, options)  // Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. A client that an export passes to `posthog.web.keep` is flushed in the background, at its own `flush_interval_ms`, when a queue is full and when the page is hidden. Without queued events there is no timer, and one does not keep Node running. `env` has the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)` by a client of your own.
+  export async function posthogInstance(module, options)  // Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. A client that an export passes to `posthog.web.keep` is flushed in the background, at its own `flush_interval_ms`, when a queue is full and when the page is hidden. Without queued events there is no timer, and one does not keep Node running. `env` has the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)` by a client of your own. `posthogJs` is the posthog-js of the page, or a function that returns it, for one that loads later. `posthog.web.Page` then has its person, session, groups and flags, and nothing is captured while posthog-js has not loaded or the person opted out.
     async function call(name, ...args)  // Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest.
     async function flush()  // Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. An outage makes it wait for the next flush.
     async function shutdown(handle)  // Send the rest of a kept client and release it, or of all of them without `handle`. Returns a promise of whether everything arrived.
@@ -930,5 +950,5 @@ web/posthog.js:
   export function checkImports(module, imports)  // Throws an error that says what to do when `module` needs an import that these loader files lack.
   export function access(memory)  // Reads the module's memory, which may grow between calls and then detaches older views.
   export function readRequest(memory, [method, methodLen, url, urlLen, headers, headersLen, body, bodyLen, timeoutMs])  // The request the module describes.
-  export function sharedImports(memory, response, host = {})  // The imports that do not wait. `response` holds the latest response's encoded headers and body, and `host` what the module may ask for: `{ env, keep }`.
+  export function sharedImports(memory, response, host = {})  // The imports that do not wait. `response` holds the latest response's encoded headers and body, and `host` what the module may ask for: `{ env, keep, page }`.
   export function posthogImports(memory, { env } = {})  // The imports a module built with `posthog.web` needs, to spread into its `env`. @param {() => WebAssembly.Memory} memory returns the module's exported memory @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`

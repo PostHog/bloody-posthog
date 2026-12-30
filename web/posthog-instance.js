@@ -10,6 +10,54 @@ function snapshot(value) {
   throw new TypeError("expected a scalar, string or Uint8Array for a Blood argument");
 }
 
+// posthog-js names a visitor so in its cookieless mode, where nobody has an id.
+const COOKIELESS = "$posthog_cookieless";
+
+// What the module may read of the page's posthog-js, as text. Nothing here may throw, because an
+// exception inside an import leaves the module broken.
+function pageOf(source) {
+  const attempt = (read, otherwise) => {
+    try {
+      const posthog = typeof source === "function" ? source() : source;
+      return posthog?.__loaded ? read(posthog) : otherwise;
+    } catch {
+      return otherwise;
+    }
+  };
+  const isCapturing = (posthog) => Boolean(posthog.is_capturing?.() ?? !posthog.has_opted_out_capturing());
+  const json = (value) => (value === undefined || value === null ? undefined : JSON.stringify(value));
+
+  // As posthog-js decides whether its own events create a person.
+  function hasProfile(posthog, groups) {
+    const { person_profiles: when } = posthog.config;
+    if (when === "never") return false;
+    if (when === "always") return true;
+    return posthog.get_property("$user_state") === "identified" || Object.keys(groups).length > 0
+      || Boolean(posthog.get_property("__alias") || posthog.get_property("$epp"));
+  }
+
+  let current;
+  // A flag of somebody who signed in since the call was made is not this person's.
+  const ofSamePerson = (read) => attempt((posthog) =>
+    (current?.distinctId && posthog.get_distinct_id() === current.distinctId ? json(read(posthog)) : undefined));
+
+  return {
+    snapshot: () => attempt((posthog) => {
+      const distinctId = posthog.get_distinct_id();
+      if (!isCapturing(posthog) || !distinctId || distinctId === COOKIELESS) return {};
+      const groups = Object.fromEntries(Object.entries(posthog.getGroups()).map(([type, key]) => [type, String(key)]));
+      return { distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
+    }, {}),
+    enter: (context) => { current = context; },
+    context: () => json(current),
+    capturing: () => attempt((posthog) => (isCapturing(posthog) ? "1" : "0"), "0"),
+    flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
+    payload: (key) => ofSamePerson((posthog) => (posthog.getFeatureFlagResult
+      ? posthog.getFeatureFlagResult(key, { send_event: false })?.payload
+      : posthog.getFeatureFlagPayload(key))),
+  };
+}
+
 // The operations of `posthog_web_host`, and the answers of NEXT that are not a time in milliseconds.
 const NEXT = 1;
 const FLUSH_DUE = 2;
@@ -33,19 +81,24 @@ const KEEP_REFUSED = 2;
  * it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see
  * `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)`
  * by a client of your own.
+ *
+ * `posthogJs` is the posthog-js of the page, or a function that returns it, for one that loads
+ * later. `posthog.web.Page` then has its person, session, groups and flags, and nothing is captured
+ * while posthog-js has not loaded or the person opted out.
  */
 export async function posthogInstance(module, options) {
   return createInstance(module, options);
 }
 
-async function createInstance(module, { env, crashReports, captureCrash } = {}, { pooled = false } = {}) {
+async function createInstance(module, { env, crashReports, captureCrash, posthogJs } = {}, { pooled = false } = {}) {
+  const page = posthogJs ? pageOf(posthogJs) : undefined;
   if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
   if (crashReports) captureCrash = crashReporter(crashReports === true ? {} : crashReports, env);
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
     throw new TypeError("expected a host capture function");
   }
   let app;
-  const posthog = posthogAsync(() => app.memory, { env, keep });
+  const posthog = posthogAsync(() => app.memory, { env, keep, page });
   checkImports(module, posthog.imports);
   app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
   app.__wasm_call_ctors?.();
@@ -101,7 +154,12 @@ async function createInstance(module, { env, crashReports, captureCrash } = {}, 
   /** Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
   async function call(name, ...args) {
     const values = args.map(snapshot);
-    return enqueue(() => supervised(name, values));
+    // The person who made the call, who may be another one when its turn comes.
+    const context = page?.snapshot();
+    return enqueue(() => {
+      page?.enter(context);
+      return supervised(name, values);
+    });
   }
 
   // Runs inside `posthog.web.keep`. 1 says that this host flushes the client.
@@ -230,6 +288,7 @@ async function createInstance(module, { env, crashReports, captureCrash } = {}, 
  */
 export function posthogPool(module, { size = 8, ...options } = {}) {
   if (!Number.isInteger(size) || size < 1) throw new RangeError("expected a positive pool size");
+  if (options.posthogJs) throw new TypeError("a pool is for servers; use posthogInstance with posthogJs");
   const free = [];
   const waiting = [];
   let count = 0;

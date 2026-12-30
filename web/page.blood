@@ -1,0 +1,101 @@
+/// What an instance with `posthogJs` shares with the posthog-js of the page.
+namespace posthog.web
+
+priv const MAX_JSON_DEPTH: u64 = 64
+
+/// The person, session and groups that posthog-js had when JavaScript made this call. Empty when
+/// the instance has no `posthogJs`, and when posthog-js keeps no ids, as in its cookieless mode.
+///
+///     let page = posthog.web.Page.current()
+///     let _ = client.capture(page.event("Checked Out").with("amount", 12u64))
+pub struct Page {
+    priv distinct_id: str = "",
+    priv session_id: str = "",
+    priv groups: Vec<(str, str)> = [],
+    /// Whether posthog-js would give this person a profile.
+    priv person_profile: bool = false,
+}
+
+/// Read it once in each export: the person changes when somebody signs in or out.
+pub fn Page.current() -> Page needs { Browser } {
+    let .Some(text) = ask_host(ASK_PAGE, "") else { return Page {} }
+    let doc = try { std.json.Doc.parse_bytes(std.bytes.of_str(text))? } catch { std.json.Bad { .. } => return Page {} }
+    let root = doc.root()
+    let page = Page { distinct_id: text_at(root, "distinctId"), session_id: text_at(root, "sessionId") }
+    if root.get("personProfile") is .Some(found) { page.person_profile = found.as_bool() ?? false }
+    if root.get("groups") is .Some(groups) {
+        let fields = groups.fields()
+        while fields.next(groups) is .Some(field) { page.groups.push((field.key_str(), field.value.as_str() ?? "")) }
+    }
+    page
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str {
+    let .Some(found) = node.get(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+/// The person, for `client.logger(distinct_id: page.distinct_id())`. Empty for nobody.
+pub fn Page.distinct_id(p: Page) -> str { p.distinct_id.clone() }
+
+/// The session, which links to its replay. Empty for none.
+pub fn Page.session_id(p: Page) -> str { p.session_id.clone() }
+
+/// An event of this person, session and groups. Without a person it is sent without a profile.
+pub fn Page.event(p: Page, name: str) -> posthog.Event { p.link(posthog.Event.new("", name)) }
+
+/// Gives an event the session and the groups, and the person if it has none. A person without a
+/// profile in posthog-js gets none from this event. Groups of the same type are replaced, so call
+/// `with_group` afterwards.
+///
+///     client.capture(page.link(posthog.Event.exception(e)))
+pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event {
+    let is_theirs = event.distinct_id().trim().is_empty() && !p.distinct_id.is_empty()
+    if is_theirs && !p.person_profile { event = event.with_option("process_person_profile", false) }
+    for i in 0..p.groups.len() {
+        let (group_type, group_key) = p.groups[i].clone()
+        event = event.with_group(group_type, group_key)
+    }
+    event.with_tracing(posthog.TracingContext { distinct_id: p.distinct_id.clone(), session_id: p.session_id.clone() })
+}
+
+/// The value that posthog-js has for a flag, without a request. posthog-js reports the read, once
+/// for all that read the flag on the page, so this SDK does not. `None` when it has no value, has not
+/// loaded its flags yet, or somebody signed in or out since this call was made.
+pub fn Page.flag(p: Page, key: str) -> Option<posthog.FlagValue> needs { Browser } {
+    match p.ask_json(ASK_FLAG, key) {
+        .Some(.Bool { value }) => .Some(.Bool { value }),
+        .Some(.Str { value }) => .Some(.Variant { key: value.clone() }),
+        _ => .None,
+    }
+}
+
+/// Whether posthog-js has the flag on, with any variant. Off without a value. See `Page.flag`.
+pub fn Page.is_enabled(p: Page, key: str) -> bool needs { Browser } {
+    match p.flag(key) {
+        .Some(.Bool { value }) => value,
+        .Some(.Variant { key: variant }) => !variant.is_empty(),
+        .None => false,
+    }
+}
+
+/// The payload that posthog-js has for a flag. Is not reported as a read.
+pub fn Page.flag_payload(p: Page, key: str) -> Option<std.json.Value> needs { Browser } { p.ask_json(ASK_FLAG_PAYLOAD, key) }
+
+priv fn Page.ask_json(p: Page, kind: u32, key: str) -> Option<std.json.Value> needs { Browser } {
+    if p.distinct_id.is_empty() { return .None }
+    let .Some(text) = ask_host(kind, key) else { return .None }
+    try { .Some(std.json.decode_value_bytes(text, MAX_JSON_DEPTH)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Whether the posthog-js of the page captures: `false` once the person opted out, and before
+/// posthog-js has loaded. `true` for an instance without `posthogJs`.
+pub fn is_capturing() -> bool needs { Browser } { (ask_host(ASK_CAPTURING, "") ?? "1") == "1" }
+
+/// Drops everything while `is_capturing` is `false`. Part of `Live`. A `posthog.BeforeSend` layer of
+/// your own takes its place, and has to check `is_capturing` itself.
+pub layer Consent: posthog.BeforeSend needs { Browser } {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> { if is_capturing() { .Some(event) } else { .None } }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { if is_capturing() { .Some(log) } else { .None } }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { if is_capturing() { .Some(span) } else { .None } }
+}

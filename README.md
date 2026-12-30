@@ -869,6 +869,39 @@ The instance flushes a kept client by itself, as `run` does in native programs: 
 
 Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these.
 
+### Together with posthog-js
+
+On a page that has [posthog-js](https://posthog.com/docs/libraries/js), pass it to the instance, or a function that returns it if it loads later:
+
+```js
+import posthog from "posthog-js";
+
+const app = await posthogInstance(module, { posthogJs: posthog });
+```
+
+`posthog.web.Page` then has its person, session, groups and flags:
+
+```blood
+@export("pay_now")
+pub fn pay_now(token: [u8], amount: u32) -> bool {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(project_token: std.text.from_utf8_lossy(token), disable_geoip: false)
+        defer client.shutdown()
+        let page = posthog.web.Page.current()
+        let _ = client.capture(page.event("Paid").with("amount", amount))
+        page.is_enabled("new-checkout")
+    }
+}
+```
+
+- `page.event(name)` is an event of the page's person, session and groups. `page.link(event)` adds them to an event you have, such as `posthog.Event.exception(e)`. For logs, use `client.logger(distinct_id: page.distinct_id(), session_id: page.session_id())`.
+- A visitor whom posthog-js gives no person profile gets none from these events either.
+- `page.flag(key)`, `page.is_enabled(key)` and `page.flag_payload(key)` read the flags that posthog-js has, without a request. posthog-js reports the read, so it counts once for the page. They have no value until posthog-js has loaded its flags.
+- **Nothing is captured after the person opted out, or before posthog-js has loaded.** A `BeforeSend` layer of your own takes the place of the one that sees to this, so check `posthog.web.is_capturing()` in it.
+- Everything belongs to the person at the time of `app.call`, also when somebody else signs in before its turn. Call `Page.current()` in each export instead of keeping it.
+- In posthog-js's cookieless mode there are no ids to share, and events have no person.
+- This needs JSPI and posthog-js on the same page. A Web Worker cannot reach the page's posthog-js.
+
 ### WASI Preview 1 on Node
 
 Node 24 or later can also load a `wasm32-wasip1` library. Node's experimental `node:wasi` supplies the WASI imports. HTTP still goes through JavaScript's `fetch` and JSPI, so a standalone WASI runtime is not enough.

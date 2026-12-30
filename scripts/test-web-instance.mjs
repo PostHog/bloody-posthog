@@ -226,6 +226,103 @@ test("a pool replaces an instance that trapped or could not be made", async (t) 
   assert.throws(() => posthogPool(module, { size: 0 }), /size/);
 });
 
+/** What the loader uses of posthog-js. */
+function fakePosthogJs(state = {}) {
+  const js = {
+    __loaded: true,
+    config: { person_profiles: "identified_only" },
+    reads: [],
+    id: "anon-1",
+    groups: {},
+    properties: {},
+    capturing: true,
+    get_distinct_id: () => js.id,
+    get_session_id: () => "session-1",
+    getGroups: () => js.groups,
+    get_property: (key) => js.properties[key],
+    is_capturing: () => js.capturing,
+    getFeatureFlag: (key) => { js.reads.push(key); return { on: true, off: false, color: "blue" }[key]; },
+    getFeatureFlagResult: (key, { send_event }) => { assert.equal(send_event, false); return key === "color" ? { payload: { hex: "#00f" } } : undefined; },
+    ...state,
+  };
+  return js;
+}
+
+/** Runs `ph_page` and returns its result and the bodies of what was sent. */
+async function runPage(t, posthogJs, { flag = "color", meanwhile } = {}) {
+  const events = [];
+  const logs = [];
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    const sent = JSON.parse(new TextDecoder().decode(body));
+    if (sent.batch) events.push(...sent.batch);
+    else logs.push(...sent.resourceLogs[0].scopeLogs[0].logRecords);
+    return new Response('{"results":{}}');
+  });
+  const app = await posthogInstance(module, { posthogJs });
+  const result = app.call("ph_page", host, flag);
+  meanwhile?.();
+  return { enabled: await result, events, logs };
+}
+
+test("events carry the person, session and groups of posthog-js, which reports the flag reads", async (t) => {
+  const js = fakePosthogJs({ groups: { company: "acme", seat: 7 } });
+  const { enabled, events, logs } = await runPage(t, js);
+  assert.equal(enabled, 1);
+  assert.deepEqual(js.reads, ["color"]);
+  const [page, own] = events;
+  assert.equal(events.length, 2);
+  assert.equal(page.distinct_id, "anon-1");
+  assert.equal(page.session_id, "session-1");
+  assert.deepEqual(page.properties.$groups, { company: "acme", seat: "7" });
+  assert.equal(page.properties.payload, '{"hex":"#00f"}');
+  assert.deepEqual(page.options, {});
+  assert.equal(own.distinct_id, "own");
+  assert.equal(own.session_id, "session-1");
+  assert.deepEqual(own.properties.$groups, { company: "own", seat: "7" });
+  const attributes = Object.fromEntries(logs[0].attributes.map(({ key, value }) => [key, value.stringValue]));
+  assert.equal(attributes.posthogDistinctId, "anon-1");
+  assert.equal(attributes.sessionId, "session-1");
+});
+
+test("a person gets a profile only where posthog-js gives one", async (t) => {
+  const options = async (state) => (await runPage(t, fakePosthogJs(state))).events[0].options;
+  const without = { process_person_profile: false };
+  assert.deepEqual(await options({}), without);
+  assert.deepEqual(await options({ properties: { $user_state: "identified" } }), {});
+  assert.deepEqual(await options({ config: { person_profiles: "always" } }), {});
+  assert.deepEqual(await options({ config: { person_profiles: "never" }, properties: { $user_state: "identified" } }), without);
+});
+
+test("nothing is captured after an opt-out, before posthog-js has loaded or when it fails", async (t) => {
+  const broken = () => { throw new Error("broken"); };
+  for (const js of [fakePosthogJs({ capturing: false }), fakePosthogJs({ __loaded: false }), () => undefined, broken, fakePosthogJs({ is_capturing: broken })]) {
+    const { enabled, events, logs } = await runPage(t, js);
+    assert.deepEqual([enabled, events, logs], [0, [], []]);
+  }
+  // Older versions of posthog-js have no is_capturing.
+  assert.equal((await runPage(t, fakePosthogJs({ is_capturing: undefined, has_opted_out_capturing: () => true }))).events.length, 0);
+  assert.equal((await runPage(t, fakePosthogJs({ is_capturing: undefined, has_opted_out_capturing: () => false }))).events.length, 2);
+});
+
+test("cookieless visitors and instances without posthog-js share no person", async (t) => {
+  for (const js of [fakePosthogJs({ id: "$posthog_cookieless" }), undefined]) {
+    const { enabled, events } = await runPage(t, js);
+    assert.equal(enabled, 0);
+    assert.match(events[0].distinct_id, /^[0-9a-f-]{36}$/);
+    assert.equal(events[0].session_id, undefined);
+    assert.deepEqual(events[0].options, { process_person_profile: false });
+  }
+});
+
+test("a call belongs to the person who made it, also when somebody else signs in before its turn", async (t) => {
+  const js = fakePosthogJs();
+  const { enabled, events } = await runPage(t, js, { meanwhile: () => { js.id = "user-2"; } });
+  assert.equal(events[0].distinct_id, "anon-1");
+  assert.equal(enabled, 0);
+  assert.deepEqual(js.reads, []);
+  assert.throws(() => posthogPool(module, { posthogJs: js }), /posthogInstance/);
+});
+
 test("a pool keeps no client", async (t) => {
   const warn = t.mock.method(console, "warn", () => {});
   assert.equal(await posthogPool(module).call("ph_connect", host, 100, 10), 0n);
