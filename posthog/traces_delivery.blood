@@ -16,6 +16,8 @@ priv struct TraceState {
     live_warned: bool = false,
     service_warned: bool = false,
     off_warned: bool = false,
+    /// Whether `TracingHeaders` said that some of its hosts match nothing.
+    hosts_warned: bool = false,
     /// Since the client was made.
     sent: u64 = 0,
     lost: u64 = 0,
@@ -95,7 +97,8 @@ priv fn send_spans(c: Client, deadline: Deadline, trigger: Trigger) -> Option<Lo
     match take_turn(c, c.traces_lane) {
         .Granted => (),
         .Nested => return .None,
-        .GaveUp => return .Some(.ShutdownCancelled),
+        .Cancelled => return .Some(.ShutdownCancelled),
+        .Busy => return .Some(.SendInProgress),
     }
     let ready = trigger is .Asked || is_outage_over(c, .Traces)
     let notes = SpanNotes {}

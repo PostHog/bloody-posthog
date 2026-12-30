@@ -527,3 +527,74 @@ test "overlapping reads forget only the oldest, and only for a read that is repo
 }
 
 test "a client remembers fifty thousand reads" { assert (Remembered {}).limit == 50_000 }
+
+test "detached flags go into `run` and report each read once" {
+    provide { Test } {
+        Test.set_flag("beta", true)
+        Test.set_flag("color", "blue")
+        let client = Client.new(project_token: "phc_test")
+        let early = client.evaluate_flags(user())
+        assert early.is_enabled("beta")
+        let kept = early.detach()
+        run(move client) { c =>
+            let flags = c.attach_flags(kept)
+            assert flags.only_accessed().keys() == ["beta"]
+            assert flags.is_enabled("beta") && flags.get_flag("color") == .Some(.Variant { key: "blue" })
+            let _ = c.capture(named("Done").with_flags(flags))
+        }
+        assert Test.flag_requests() == 1 && Test.warnings().is_empty()
+        assert Test.event_names() == [CALLED, CALLED, "Done"]
+        assert Test.events_named("Done")[0].property("$$feature/color") == .Some(.Str { value: "blue" })
+    }
+}
+
+test "detached flags keep the metadata of an experiment" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(split("test"))]) } {
+        let c = Client.new(config())
+        let kept = c.evaluate_flags(user().with_group("org", "acme")).detach()
+        assert c.pending() == 0
+        assert c.attach_flags(kept).is_enabled("flag")
+        let _ = c.shutdown()
+        let i = last()
+        assert names(i) == "$CALLED,$$experiment_exposure"
+        for event in ["batch/0/properties", "batch/1/properties"] {
+            assert at(i, "$event/$$feature_flag_request_id") == "\"req-1\""
+            assert at(i, "$event/$$feature_flag_rule_id") == "\"$RULE\""
+            assert at(i, "$event/$$groups/org") == "\"acme\""
+        }
+    }
+}
+
+test "detached flags keep their failure and their filter" {
+    provide { Test } {
+        Test.set_flag("beta", true)
+        Test.set_flag("other", true)
+        let c = Client.new(project_token: "phc_test")
+        let all = c.evaluate_flags(user())
+        let only = c.attach_flags(all.only(["beta"]).detach())
+        // A flag that `only` left out is not a missing one, so reading it sends nothing.
+        assert only.keys() == ["beta"] && !only.is_enabled("other") && c.pending() == 0
+        Test.respond_with(503)
+        let failed = c.attach_flags(c.evaluate_flags(user()).detach())
+        assert failed.error() == .Some(.Api { status: 503 }) && failed.is_enabled("beta", default_value: true)
+        let off = Client.new(disabled: true)
+        assert off.attach_flags(off.evaluate_flags(user()).detach()).error() == .Some(.Disabled)
+        let _ = off.shutdown()
+        let _ = c.shutdown()
+    }
+}
+
+test "flags attached to a client of another project keep their values and send no events" {
+    provide { Test } {
+        Test.set_flag("beta", true)
+        let first = Client.new(project_token: "phc_first")
+        let kept = first.evaluate_flags(user()).detach()
+        let _ = first.shutdown()
+        let second = Client.new(project_token: "phc_second")
+        let flags = second.attach_flags(kept)
+        assert flags.is_enabled("beta") && !flags.is_enabled("unknown") && second.pending() == 0
+        assert Test.warnings() == ["these flags were evaluated with another project token; reading them sends no events"]
+        let _ = second.shutdown()
+        assert Test.event_names().is_empty()
+    }
+}
