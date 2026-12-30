@@ -883,7 +883,7 @@ The instance flushes a kept client by itself, as `run` does in native programs: 
 - A handle belongs to one instance. Never accept one from a user. `keep` returns zero if it could not reserve a slot.
 - `app.background(handle, 5000)` sets one interval for events, logs and spans, in milliseconds, instead of those of the client.
 
-Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these.
+Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these, and `app.flush()` says only whether the queues are empty.
 
 ### Together with posthog-js
 
@@ -913,7 +913,7 @@ pub fn pay_now(token: [u8], amount: u32) -> bool {
 - `page.event(name)` is an event of the page's person, session and groups. `page.link(event)` adds them to an event you have, such as `posthog.Event.exception(e)`. For logs, use `client.logger(distinct_id: page.distinct_id(), session_id: page.session_id())`.
 - A visitor whom posthog-js gives no person profile gets none from these events either.
 - `page.flag(key)`, `page.is_enabled(key)` and `page.flag_payload(key)` read the flags that posthog-js has, without a request. posthog-js reports the read, so it counts once for the page. They have no value until posthog-js has loaded its flags.
-- **Nothing is captured after the person opted out, or before posthog-js has loaded.** A `BeforeSend` layer of your own takes the place of the one that sees to this, so check `posthog.web.is_capturing()` in it.
+- **Nothing is captured after the person opted out, or before posthog-js has loaded.** Consent has to be there when `app.call` is made and when the export runs. `crashReports` sends no trap without it either. A `BeforeSend` layer of your own takes the place of the one that sees to this, so check `posthog.web.is_capturing()` in it.
 - Everything belongs to the person at the time of `app.call`, also when somebody else signs in before its turn. Call `Page.current()` in each export instead of keeping it.
 - In posthog-js's cookieless mode there are no ids to share, and events have no person.
 - This needs JSPI and posthog-js on the same page. A Web Worker cannot reach the page's posthog-js.
@@ -971,7 +971,7 @@ const app = await posthogInstance(module, {
 });
 ```
 
-`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. Without it the report has no person. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
+`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. Without it the report has no person. The host needs `https://`, except on the same machine. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
 
 Build with `--symbols` for the functions of the trap. A release build without it has no names, and the report then has only the kind of trap. It makes the module about a tenth larger.
 

@@ -1293,6 +1293,14 @@ test "a host flushes each queue when its time comes" {
         std.sys.Clock.sleep(std.time.millis(60_000))
         let _ = c.capture(named("C"))
         assert c.next_flush_ms() == .Some(5_000)
+        // A longer interval of the host's takes the place of the client's, for logs too.
+        c.start_host_flush(.Some(60_000))
+        let _ = c.capture_log(LogRecord.new("again"))
+        assert c.next_flush_ms() == .Some(60_000)
+        std.sys.Clock.sleep(std.time.millis(10_000))
+        assert c.next_flush_ms() == .Some(50_000)
+        c.start_host_flush()
+        assert c.next_flush_ms() == .Some(3_000)
         let _ = c.shutdown()
     }
 }

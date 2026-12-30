@@ -22,7 +22,7 @@ posthog/client.blood:
   pub fn Client.next_flush_ms(c: Client) -> Option<u64> needs { std.sys.Clock }  // In how many milliseconds the host has to call `flush_due`: 0 when a queue is full enough, and `None` when nothing is queued.
   pub fn Client.pending(c: Client) -> u64  // Events accepted and not yet delivered or lost.
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
-  pub fn Client.start_host_flush(c: Client)  // Leaves flushing to a host that has a timer and this program does not, such as JavaScript around WebAssembly.
+  pub fn Client.start_host_flush(c: Client, interval_ms: Option<u64> = .None)  // Leaves flushing to a host that has a timer and this program does not, such as JavaScript around WebAssembly.
   pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
   pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
   pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events, logs and spans: nothing was lost and nothing is left.
@@ -239,7 +239,7 @@ posthog/tracing_headers.blood:
   pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/background.blood:
-  pub fn host(op: u32, handle: u64) -> u32 needs { Browser }  // What `posthog-instance.js` calls to flush and release kept clients.
+  pub fn host(op: u32, handle: u64, value: u32) -> u32 needs { Browser }  // What `posthog-instance.js` calls to flush and release kept clients.
   pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services, Browser }  // Keeps a client between calls.
   pub fn shutdown(handle: u64) -> bool needs { posthog.Services }  // Consumes a handle, and reports whether everything was sent.
   pub fn tick(handle: u64) -> bool needs { posthog.Services }  // Sends what a kept client has queued.
@@ -956,9 +956,9 @@ web/posthog-crash.js:
 web/posthog-instance.js:
   export async function posthogInstance(module, options)  // Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. A client that an export passes to `posthog.web.keep` is flushed in the background, at its own `flush_interval_ms`, when a queue is full and when the page is hidden. Without queued events there is no timer, and one does not keep Node running. `env` has the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)` by a client of your own. `posthogJs` is the posthog-js of the page, or a function that returns it, for one that loads later. `posthog.web.Page` then has its person, session, groups and flags, and nothing is captured while posthog-js has not loaded or the person opted out.
     async function call(name, ...args)  // Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest.
-    async function flush()  // Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. An outage makes it wait for the next flush.
+    async function flush()  // Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. With an exported `posthog_web_tick`, it says only whether the queues are empty.
     async function shutdown(handle)  // Send the rest of a kept client and release it, or of all of them without `handle`. Returns a promise of whether everything arrived.
-    function background(handle, intervalMs)  // Flush a client that posthog.web.keep returned at least every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background.
+    function background(handle, intervalMs)  // Flush a client that posthog.web.keep returned every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background.
       get trapped() { return trapped; },  // Whether an export trapped, after which every call fails.
   export function posthogPool(module, { size = 8, ...options } = {})  // Runs calls at the same time, each on one of up to `size` instances of a compiled WebAssembly.Module, and returns `{ call }`. Further calls wait for the first free instance, in order. Instances are made when they are needed and used again, except after a trap. Takes the options of `posthogInstance`. For exports that do their work in one call and shut their client down. Handles do not work, because the next call may run on another instance: `posthog.web.keep` returns zero here.
     async function call(name, ...args)  // Call the export `name` on a free instance and return a promise of its result, like `call` of `posthogInstance`.

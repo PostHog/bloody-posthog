@@ -45,12 +45,13 @@ pub fn Page.session_id(p: Page) -> str { p.session_id.clone() }
 pub fn Page.event(p: Page, name: str) -> posthog.Event { p.link(posthog.Event.new("", name)) }
 
 /// Gives an event the session and the groups, and the person if it has none. A person without a
-/// profile in posthog-js gets none from this event. Groups of the same type are replaced, so call
+/// profile in posthog-js gets none from this event, not even from `posthog.Event.identify`. Groups of the same type are replaced, so call
 /// `with_group` afterwards.
 ///
 ///     client.capture(page.link(posthog.Event.exception(e)))
 pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event {
-    let is_theirs = event.distinct_id().trim().is_empty() && !p.distinct_id.is_empty()
+    let id = event.distinct_id()
+    let is_theirs = !p.distinct_id.is_empty() && (id.trim().is_empty() || id == p.distinct_id)
     if is_theirs && !p.person_profile { event = event.with_option("process_person_profile", false) }
     for i in 0..p.groups.len() {
         let (group_type, group_key) = p.groups[i].clone()

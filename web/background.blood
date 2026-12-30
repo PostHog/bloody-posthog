@@ -9,6 +9,8 @@ priv const OP_NEXT: u32 = 1
 priv const OP_FLUSH_DUE: u32 = 2
 priv const OP_FLUSH: u32 = 3
 priv const OP_SHUTDOWN: u32 = 4
+/// Sets the interval to the value in milliseconds, or back to those of the client for 0.
+priv const OP_INTERVAL: u32 = 5
 
 /// Answers of `OP_NEXT` that are not a time.
 priv const IDLE: u32 = 0xffff_ffff
@@ -58,13 +60,17 @@ pub fn shutdown(handle: u64) -> bool needs { posthog.Services } {
 /// What `posthog-instance.js` calls to flush and release kept clients. The one export of this
 /// package, so that `allow_callbacks` stays the same when it learns more.
 @export("posthog_web_host")
-pub fn host(op: u32, handle: u64) -> u32 needs { Browser } {
+pub fn host(op: u32, handle: u64, value: u32) -> u32 needs { Browser } {
     provide { HostServices } {
         match op {
             OP_NEXT => std.hot.try_with_box<posthog.Client, u32>(handle, { client => next_ms(client) }) ?? INVALID,
             OP_FLUSH_DUE => done(std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.flush_due() }).is_some()),
-            OP_FLUSH => done(tick(handle)),
+            OP_FLUSH => done(std.hot.try_with_box<posthog.Client, bool>(handle, { client => client.flush().is_complete() }) ?? false),
             OP_SHUTDOWN => done(shutdown(handle)),
+            OP_INTERVAL => {
+                let interval_ms: Option<u64> = if value == 0 { .None } else { .Some(value.to_u64()) }
+                done(std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.start_host_flush(interval_ms) }).is_some())
+            },
             _ => 0,
         }
     }

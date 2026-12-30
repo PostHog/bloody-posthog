@@ -34,3 +34,7 @@ pub fn capture(handle: u64) -> bool {
         }) ?? false
     }
 }
+
+/// Has the parameters of `posthog_web_host`, for a test in which that one traps.
+@export("ph_trap")
+pub fn trap(_op: u32, _handle: u64, _value: u32) -> u32 { assert false; 0 }

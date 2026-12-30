@@ -43,14 +43,16 @@ function pageOf(source) {
 
   return {
     snapshot: () => attempt((posthog) => {
+      if (!isCapturing(posthog)) return {};
       const distinctId = posthog.get_distinct_id();
-      if (!isCapturing(posthog) || !distinctId || distinctId === COOKIELESS) return {};
+      if (!distinctId || distinctId === COOKIELESS) return { consent: true };
       const groups = Object.fromEntries(Object.entries(posthog.getGroups()).map(([type, key]) => [type, String(key)]));
-      return { distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
+      return { consent: true, distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
     }, {}),
     enter: (context) => { current = context; },
     context: () => json(current),
-    capturing: () => attempt((posthog) => (isCapturing(posthog) ? "1" : "0"), "0"),
+    // Consent that comes later is not for a call that was made before it.
+    capturing: () => attempt((posthog) => (current?.consent && isCapturing(posthog) ? "1" : "0"), "0"),
     flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
     payload: (key) => ofSamePerson((posthog) => (posthog.getFeatureFlagResult
       ? posthog.getFeatureFlagResult(key, { send_event: false })?.payload
@@ -63,6 +65,7 @@ const NEXT = 1;
 const FLUSH_DUE = 2;
 const FLUSH = 3;
 const SHUTDOWN = 4;
+const INTERVAL = 5;
 const IDLE = 0xffffffff;
 const INVALID = 0xfffffffe;
 const KEEP_REFUSED = 2;
@@ -93,7 +96,12 @@ export async function posthogInstance(module, options) {
 async function createInstance(module, { env, crashReports, captureCrash, posthogJs } = {}, { pooled = false } = {}) {
   const page = posthogJs ? pageOf(posthogJs) : undefined;
   if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
-  if (crashReports) captureCrash = crashReporter(crashReports === true ? {} : crashReports, env);
+  if (crashReports) {
+    const report = crashReporter(crashReports === true ? {} : crashReports, env);
+    captureCrash = async (...args) => {
+      if (!page || page.capturing() === "1") await report(...args);
+    };
+  }
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
     throw new TypeError("expected a host capture function");
   }
@@ -183,42 +191,29 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
     if (document.visibilityState === "hidden") flush().catch(() => {});
   }
 
-  // Only between calls: while one is suspended, nothing may enter the instance.
-  function nextMs(handle) {
-    try {
-      return app.posthog_web_host(NEXT, handle) >>> 0;
-    } catch {
-      trapped = true;
-      return INVALID;
-    }
-  }
+  const host = (op, handle, value = 0) => supervised("posthog_web_host", [op, handle, value]);
 
-  function schedule() {
-    for (const [handle, client] of [...clients]) {
-      if (trapped) {
-        forget(handle);
-        continue;
-      }
-      if (client.closing) continue;
-      clearTimeout(client.timer);
-      const next = nextMs(handle);
-      if (next === INVALID) forget(handle);
-      else if (next === IDLE) client.flushAt = undefined;
-      else {
-        let delay = next;
-        if (client.intervalMs) {
-          client.flushAt ??= performance.now() + client.intervalMs;
-          delay = Math.min(next, Math.max(0, client.flushAt - performance.now()));
-        }
-        client.timer = setTimeout(() => onTimer(handle, client), delay);
+  // Runs between calls: while one is suspended, nothing may enter the instance.
+  async function schedule() {
+    try {
+      if (trapped) return;
+      for (const [handle, client] of [...clients]) {
+        clearTimeout(client.timer);
+        const next = await host(NEXT, handle) >>> 0;
+        if (next === INVALID) forget(handle);
+        if (next === INVALID || next === IDLE) continue;
+        client.timer = setTimeout(() => onTimer(handle), next);
         client.timer.unref?.();
       }
+    } finally {
+      if (trapped) for (const handle of [...clients.keys()]) forget(handle);
     }
   }
 
-  function onTimer(handle, client) {
-    client.flushAt = undefined;
-    enqueue(() => operate(client.intervalMs ? FLUSH : FLUSH_DUE, handle)).catch((error) => {
+  function onTimer(handle) {
+    enqueue(async () => {
+      if (clients.has(handle)) await (own ? supervised("posthog_web_tick", [handle]) : host(FLUSH_DUE, handle));
+    }).catch((error) => {
       forget(handle);
       console.warn("PostHog background flush stopped", error);
     });
@@ -226,48 +221,45 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
 
   // A program with a Reporter of its own exports the two functions that provide it.
   const own = typeof app.posthog_web_tick === "function" && typeof app.posthog_web_shutdown === "function";
-  function operate(op, handle) {
-    if (!own) return supervised("posthog_web_host", [op, handle]);
-    return supervised(op === SHUTDOWN ? "posthog_web_shutdown" : "posthog_web_tick", [handle]);
+
+  // Runs `operate` for `handles`, or for the clients that are kept when its turn comes.
+  function forClients(handles, operate) {
+    return enqueue(async () => {
+      let complete = !trapped;
+      if (trapped) return complete;
+      for (const handle of handles ?? [...clients.keys()]) {
+        if (!clients.has(handle) || !await operate(handle)) complete = false;
+      }
+      return complete;
+    });
   }
 
-  /** Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. An outage makes it wait for the next flush. */
+  /** Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. With an exported `posthog_web_tick`, it says only whether the queues are empty. */
   async function flush() {
-    const open = [...clients].filter(([, client]) => !client.closing);
-    const sent = await Promise.all(open.map(([handle]) => enqueue(async () => {
-      if (!clients.has(handle) || clients.get(handle).closing) return true;
-      await operate(FLUSH, handle);
-      return nextMs(handle) === IDLE;
-    })));
-    return !trapped && sent.every(Boolean);
-  }
-
-  function close(handle, client) {
-    if (!client) return Promise.resolve(false);
-    clearTimeout(client.timer);
-    client.closing ??= enqueue(() => operate(SHUTDOWN, handle)).then(Boolean).finally(() => forget(handle));
-    return client.closing;
+    return forClients(undefined, async (handle) => {
+      if (!own) return host(FLUSH, handle);
+      await supervised("posthog_web_tick", [handle]);
+      return await host(NEXT, handle) >>> 0 === IDLE;
+    });
   }
 
   /** Send the rest of a kept client and release it, or of all of them without `handle`. Returns a promise of whether everything arrived. */
   async function shutdown(handle) {
-    const handles = handle === undefined ? [...clients.keys()] : [handle];
-    // A trap has lost what the clients had.
-    if (trapped) return false;
-    return (await Promise.all(handles.map((h) => close(h, clients.get(h))))).every(Boolean);
+    return forClients(handle === undefined ? undefined : [handle], (kept) => {
+      forget(kept);
+      return own ? supervised("posthog_web_shutdown", [kept]) : host(SHUTDOWN, kept);
+    });
   }
 
-  /** Flush a client that posthog.web.keep returned at least every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background. */
+  /** Flush a client that posthog.web.keep returned every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background. */
   function background(handle, intervalMs) {
-    const client = typeof handle === "bigint" ? clients.get(handle) : undefined;
-    if (!client || client.closing) throw new TypeError("expected a live Blood client handle");
+    if (typeof handle !== "bigint" || !clients.has(handle)) throw new TypeError("expected a live Blood client handle");
     if (intervalMs !== undefined && (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 0x7fffffff)) {
       throw new RangeError("expected a positive timer interval in milliseconds");
     }
-    client.intervalMs = intervalMs;
-    client.flushAt = undefined;
-    enqueue(() => {});
-    return { shutdown: () => close(handle, client) };
+    forClients([handle], (kept) => host(INTERVAL, kept, intervalMs)).catch(() => {});
+    let closing;
+    return { shutdown: () => (closing ??= shutdown(handle)) };
   }
 
   return {

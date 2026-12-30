@@ -4,6 +4,13 @@ import { envValue, inBrowser } from "./posthog.js";
 const LIB_VERSION = "0.14.0";
 const REPORT_TIMEOUT_MS = 5000;
 
+// The token and the report go over HTTPS, or stay on this machine.
+function isSafe(url) {
+  if (!URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" || (protocol === "http:" && /^(localhost|127(\.\d+){3}|\[::1\])$/.test(hostname));
+}
+
 // The one-based trap codes in Blood's freestanding WebAssembly runtime.
 const traps = [
   "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
@@ -93,10 +100,11 @@ export function crashReporter({ projectToken, host, distinctId } = {}, env = {})
   const token = (projectToken || envValue(env, "POSTHOG_PROJECT_TOKEN") || "").trim();
   const base = (host || envValue(env, "POSTHOG_HOST") || "https://us.i.posthog.com").trim().replace(/\/+$/, "");
   const release = envValue(env, "POSTHOG_RELEASE_ID")?.trim();
-  const usable = token && !token.startsWith("phx_");
-  if (!usable) console.warn("posthog: traps are not reported: pass the project's `phc_...` token as `projectToken`");
+  const problem = !token || token.startsWith("phx_") ? "pass the project's `phc_...` token as `projectToken`"
+    : !isSafe(base) ? "`host` must start with https://" : undefined;
+  if (problem) console.warn(`posthog: traps are not reported: ${problem}`);
   return async (event, properties) => {
-    if (!usable) return;
+    if (problem) return;
     try {
       const person = String((typeof distinctId === "function" ? distinctId() : distinctId) ?? "").trim();
       const now = new Date().toISOString();
