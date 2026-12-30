@@ -9,7 +9,7 @@ A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analy
 [`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking, logs and traces on every platform, with their limits. It is part of the `posthog` package, so an installed package has the skill of its own version. Once the SDK is [installed](#install), copy it to where your agent reads skills:
 
 ```sh
-mkdir -p .claude/skills && cp -R "$(blood pkg info posthog | sed -n 's/^ *cached: //p')/skill" .claude/skills/posthog && chmod -R u+w .claude/skills/posthog
+mkdir -p .claude/skills/posthog && cp -R "$(blood pkg info posthog | sed -n 's/^ *cached: //p')/skill/." .claude/skills/posthog && chmod -R u+w .claude/skills/posthog
 ```
 
 Before that, an agent can read [`SKILL.md`](posthog/skill/SKILL.md) here and follow its "Install". The skill has:

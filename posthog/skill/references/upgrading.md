@@ -6,6 +6,8 @@ Rule files for `blood rewrite` are in the [`migrations`](../migrations) folder o
 
 ## Steps
 
+Upgrade **one version with a rule file at a time**. A rule file needs a program that builds with the version before it, and `blood rewrite` refuses a tree with changes, so several files cannot run in a row.
+
 1. Find the installed version: the `tag` of the `posthog` dependency in `package.blood`.
 2. Make sure that this skill is that of the version you upgrade **to**. The skill in Blood's package cache is still the old one at this point, and has no newer rule files. Take the new one from the repository:
 
@@ -14,18 +16,19 @@ Rule files for `blood rewrite` are in the [`migrations`](../migrations) folder o
    ls "$sdk/posthog/skill/migrations"
    ```
 
-3. Commit or stash the program's changes. `blood rewrite` refuses a tree with changes, and a clean one shows what it did.
-4. **While the program still builds with the old version**, run each rule file after the installed version, oldest first. Without `--apply` it only shows what it would do:
+3. Commit the program's changes, and check that it builds: `blood check`.
+4. Take the next version after the installed one that has a rule file, or the last version when none is left. With a rule file, run it **before** changing the tag. Without `--apply` it only shows what it would do:
 
    ```sh
    blood rewrite "$sdk/posthog/skill/migrations/to-0.11.0.rules"
    blood rewrite "$sdk/posthog/skill/migrations/to-0.11.0.rules" --apply
    ```
 
-   Keep the notes it prints: they are the list of places for step 6.
-5. Set the `tag` of `posthog`, and of `posthog.native` and `posthog.web` where the program has them, to the new version. All three have the same tag. Then run `blood pkg lock` and [`scripts/check-install.sh`](../scripts/check-install.sh), which prints the `deps` and `grants` that the new version needs.
-6. Run `blood check`, and go through the table below for each version after the old one. The [compiler errors](../SKILL.md#compiler-errors-to-expect) of the skill name the common ones.
-7. Run the program's tests, and once with `POSTHOG_DEBUG=1`, as for a new install.
+   Keep the notes it prints: they name the file and line of what step 6 changes by hand.
+5. Set the `tag` of `posthog`, and of `posthog.native` and `posthog.web` where the program has them, to that version. All three have the same tag. Run `blood pkg lock`. At the last version, also run [`scripts/check-install.sh`](../scripts/check-install.sh), which prints the `deps` and `grants` that it needs. For a version on the way, the table below names them.
+6. Run `blood check`, and go through the rows of the table below up to that version. The [compiler errors](../SKILL.md#compiler-errors-to-expect) of the skill name the common ones.
+7. Run the program's tests and commit. Then go back to step 4, until the tag is that of this skill.
+8. Run the program once with `POSTHOG_DEBUG=1`, as for a new install.
 
 Do not skip a version's row because the program compiles: a change of a default or of what is sent is not a compiler error.
 

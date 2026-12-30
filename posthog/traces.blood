@@ -252,9 +252,10 @@ priv fn tracing(c: Client) -> Option<view TracesConfig> from { c } {
     match c.config.traces { .Some(found) => .Some(found), .None => .None }
 }
 
-/// Says once that the program makes spans for a client without `traces`, which sends none of them.
+/// Says once that the program uses the `Traces` layer or `capture_span` with a client without
+/// `traces`, which sends no span.
 priv fn warn_traces_off(c: Client) needs { Reporter } {
-    if !c.enabled || c.config.traces is .Some { return }
+    if !c.enabled || c.config.traces is .Some || is_outside(c) { return }
     let first = c.traces.with { mut s =>
         let first = !s.off_warned
         s.off_warned = true
@@ -385,7 +386,11 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
 /// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.
 /// Ending a span never waits for the network, so send with `run` or `with_background_flush`.
 pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
-    fn enabled(level: std.log.Level, target: str) -> bool { wants_span(client, level) || std.Log.enabled(level, target) }
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        // Here, because `std.Log` asks this first and opens no span after a `false`.
+        warn_traces_off(client)
+        wants_span(client, level) || std.Log.enabled(level, target)
+    }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
     }
@@ -394,7 +399,6 @@ pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
         let below: Option<std.log.SpanOpen> = if std.Log.enabled(level, target) { std.Log.begin_span(level, target, outer, name, fields) } else { .None }
         // Spans of the HTTP client or `Reporter` would become spans to send, without end.
         let records = !is_outside(client)
-        if records { warn_traces_off(client) }
         match move below {
             .Some(open) => {
                 // Whatever its level: a span inside it may be sent, and would miss its parent.

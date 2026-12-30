@@ -4,7 +4,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
-- Added: a client without `traces` in its config warns once when the program makes spans for it, through the `posthog.Traces` layer or `client.capture_span`: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.
+- Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.
 - Changed: the rule files for `blood rewrite` moved from `migrations/to-X.Y.Z.blood` to `posthog/skill/migrations/to-X.Y.Z.rules`, so that an installed package has them. The skill's new `references/upgrading.md` says how to run them, and what each version changed.
 - Changed: `check-install.sh` names a `posthog` dependency of another version than its own instead of giving it this version's advice, and a `posthog.native` or `posthog.web` dependency at another tag than `posthog`.
 - Added: the skill's `references/api.txt` lists the functions of the JavaScript loaders of `posthog.web`.

@@ -7,7 +7,7 @@ Spans for [PostHog distributed tracing](https://posthog.com/docs/distributed-tra
 | Time a piece of work | `std.Log.with_span("db.query") { .. }` inside the `posthog.Traces(client)` layer |
 | A span with events, links, a status message or your own times | `client.capture_span(done)`, with a span of Blood's `otel` package |
 
-**Tracing is off until the config has `traces`.** Without it both send nothing, and the first span is one warning on stderr: `spans are not sent, because the client has no traces`.
+**Tracing is off until the config has `traces`.** Without it both send nothing, and the first use of either is one warning on stderr: `spans are not sent, because the client has no traces`.
 
 ## `std.Log` spans
 
@@ -141,7 +141,7 @@ posthog: debug: queued a span, 1 in the queue
 posthog: debug: POST https://us.i.posthog.com/i/v1/traces: 200 for 1 span(s), attempt 1
 ```
 
-No `queued a span` line means that no span ended: check `traces` in the config, that the code runs inside `posthog.Traces(client)`, and the level of the span.
+No `queued a span` line means that no span was queued. Check `traces` in the config, that the code runs inside `posthog.Traces(client)`, the level of the span, and that it ended. A `BeforeSend` layer that drops it, or a full queue, has a line of its own.
 
 **A `200` does not prove that the spans arrived:** PostHog gives it for unknown tokens too, and drops the spans. So look for them in the project once:
 

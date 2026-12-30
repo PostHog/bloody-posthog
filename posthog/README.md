@@ -13,7 +13,7 @@ The [`skill`](skill/SKILL.md) folder next to this file teaches a coding agent to
 `blood pkg info posthog` prints this folder as `cached:`, so from the program that installed the package:
 
 ```sh
-mkdir -p .claude/skills && cp -R "$(blood pkg info posthog | sed -n 's/^ *cached: //p')/skill" .claude/skills/posthog && chmod -R u+w .claude/skills/posthog
+mkdir -p .claude/skills/posthog && cp -R "$(blood pkg info posthog | sed -n 's/^ *cached: //p')/skill/." .claude/skills/posthog && chmod -R u+w .claude/skills/posthog
 ```
 
 `blood map --sig --docs 'posthog.*'` lists what the package has.

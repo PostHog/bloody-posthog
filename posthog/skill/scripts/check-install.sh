@@ -88,7 +88,7 @@ function dep(name, path, ffi,    found, line) {
   found = block(package, "Dep", "name: \"" name "\"")
   line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.13.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") " }"
   if (found == "") { need("add to `deps` in package.blood", line); return }
-  if (tag_of(found) != "" && tag_of(found) != tag_of(block(package, "Dep", "name: \"posthog\""))) need("the `" name "` dependency needs the tag of `posthog`", "tag: \"" tag_of(block(package, "Dep", "name: \"posthog\"")) "\"")
+  if (tag_of(found) != "" && installed != "" && tag_of(found) != installed) need("the `" name "` dependency needs the tag of `posthog`", "tag: \"" installed "\"")
   if (missing_caps(found, ALL)) need("the `" name "` dependency needs", caps_line(ALL))
   if (ffi && found !~ /allow_ffi: *true/) need("the `" name "` dependency needs", "allow_ffi: true")
 }
@@ -118,7 +118,7 @@ BEGIN {
   if (installed != "" && installed != "v0.13.0") {
     print "the `posthog` dependency is at " installed ", and this skill is for v0.13.0:"
     print "    to stay at " installed ", read https://github.com/PostHog/bloody-posthog/tree/" installed "/posthog/skill instead"
-    print "    to upgrade, set the tag of every PostHog dependency to v0.13.0 and follow references/upgrading.md"
+    print "    to move to v0.13.0, follow references/upgrading.md of this skill before changing the tag"
     exit 1
   }
   granted = load(grants_file)

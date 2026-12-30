@@ -271,7 +271,7 @@ A line without `debug:` is a problem, and ends with what to change:
 | `the event queue is full` | an outage, or events come faster than they are sent |
 | `log record(s) lost`, `the log queue is full`, `log records in 10000 ms` | see [logs.md](references/logs.md#sending) |
 | `span(s) lost`, `the span queue is full`, `spans are open at the same time` | see [traces.md](references/traces.md#sending) |
-| `spans are not sent, because the client has no` `traces` | the program makes spans, and the config has no `traces: .Some(posthog.TracesConfig {})` |
+| `spans are not sent, because the client has no` `traces` | the program uses `posthog.Traces` or `capture_span`, and the config has no `traces: .Some(posthog.TracesConfig {})` |
 | `shutdown_timeout`, `shutdown_outage` | PostHog could not be reached before the program ended |
 | `the feature flags request failed` | flags read as missing: see [feature-flags.md](references/feature-flags.md) |
 
