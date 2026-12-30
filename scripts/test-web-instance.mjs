@@ -330,6 +330,7 @@ function fakePosthogJs(state = {}) {
 async function runPage(t, posthogJs, { flag = "color", meanwhile } = {}) {
   const events = [];
   const logs = [];
+  const warn = t.mock.method(console, "warn", () => {});
   t.mock.method(globalThis, "fetch", async (url, { body }) => {
     const sent = JSON.parse(new TextDecoder().decode(body));
     if (sent.batch) events.push(...sent.batch);
@@ -339,12 +340,16 @@ async function runPage(t, posthogJs, { flag = "color", meanwhile } = {}) {
   const app = await posthogInstance(module, { posthogJs });
   const result = app.call("ph_page", host, flag);
   meanwhile?.();
-  return { enabled: await result, events, logs };
+  const enabled = await result;
+  // The id that the module saw, which it could send elsewhere.
+  const seen = warn.mock.calls.at(-1).arguments[0].replace("page of ", "");
+  return { enabled, events, logs, seen };
 }
 
 test("events carry the person, session and groups of posthog-js, which reports the flag reads", async (t) => {
   const js = fakePosthogJs({ groups: { company: "acme", seat: 7 } });
-  const { enabled, events, logs } = await runPage(t, js);
+  const { enabled, events, logs, seen } = await runPage(t, js);
+  assert.equal(seen, "anon-1");
   assert.equal(enabled, 1);
   assert.deepEqual(js.reads, ["color"]);
   const [page, own] = events;
@@ -392,8 +397,8 @@ test("consent that comes after a call is not for that call", async (t) => {
   const js = fakePosthogJs({ capturing: false });
   assert.deepEqual((await runPage(t, js, { meanwhile: () => { js.capturing = true; } })).events, []);
   const later = fakePosthogJs();
-  const { enabled, events } = await runPage(t, later, { meanwhile: () => { later.capturing = false; } });
-  assert.deepEqual([enabled, events, later.reads], [0, [], []]);
+  const { enabled, events, seen } = await runPage(t, later, { meanwhile: () => { later.capturing = false; } });
+  assert.deepEqual([enabled, events, later.reads, seen], [0, [], [], ""]);
 });
 
 test("a trap belongs to the person who made the call", async (t) => {
@@ -434,7 +439,7 @@ test("an instance without posthog-js captures, and shares no person", async (t) 
 test("a trap gives a visitor no profile that posthog-js does not", async (t) => {
   const options = [];
   t.mock.method(globalThis, "fetch", async (_, { body }) => { options.push(JSON.parse(body).batch[0].options); return new Response("{}"); });
-  for (const [person_profiles, distinctId] of [["never", "anon-1"], ["always", "anon-1"], ["never", "own"]]) {
+  for (const [person_profiles, distinctId] of [["never", " anon-1 "], ["always", "anon-1"], ["never", "own"]]) {
     const app = await posthogInstance(module, { posthogJs: fakePosthogJs({ config: { person_profiles } }), crashReports: { projectToken: "phc_test", distinctId } });
     await assert.rejects(app.call("run_case", "trap", ""), WebAssembly.RuntimeError);
   }

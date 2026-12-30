@@ -44,6 +44,9 @@ function pageOf(source) {
   const ofSamePerson = (read) => attempt((posthog) =>
     (current?.distinctId && isCapturing(posthog) && posthog.get_distinct_id() === current.distinctId ? json(read(posthog)) : undefined));
 
+  // Consent that comes later is not for a call that was made before it.
+  const mayCapture = () => attempt((posthog) => Boolean(current?.consent) && isCapturing(posthog), false);
+
   return {
     snapshot: () => attempt((posthog) => {
       if (!isCapturing(posthog)) return {};
@@ -53,9 +56,8 @@ function pageOf(source) {
       return { consent: true, distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
     }, {}),
     enter: (context) => { current = context; },
-    context: () => json(current),
-    // Consent that comes later is not for a call that was made before it.
-    capturing: () => attempt((posthog) => (current?.consent && isCapturing(posthog) ? "1" : "0"), "0"),
+    context: () => (mayCapture() ? json(current) : undefined),
+    capturing: () => (mayCapture() ? "1" : "0"),
     // The capture options for an event of `person`.
     optionsFor: (person) => (person && person === current?.distinctId && !current.personProfile ? { process_person_profile: false } : {}),
     flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
@@ -69,9 +71,9 @@ function pageOf(source) {
 function personOf(crashReports) {
   try {
     const { distinctId } = crashReports || {};
-    return typeof distinctId === "function" ? distinctId() : distinctId;
+    return String((typeof distinctId === "function" ? distinctId() : distinctId) ?? "").trim();
   } catch {
-    return undefined;
+    return "";
   }
 }
 

@@ -13,6 +13,7 @@ pub fn page(host: [u8], flag: [u8]) -> bool {
         let _ = client.capture(page.link(posthog.Event.new(page.distinct_id(), "Same")))
         client.logger(distinct_id: page.distinct_id(), session_id: page.session_id()).info("started")
         let _ = client.shutdown()
+        posthog.web.Browser.warn("page of ${page.distinct_id()}")
         page.is_enabled(key)
     }
 }
