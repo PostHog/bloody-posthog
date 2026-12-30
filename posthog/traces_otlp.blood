@@ -46,7 +46,6 @@ priv fn fit_span(mut s: SpanRecord, config: TracesConfig, now_ns: u64) {
     if s.end_ns > MAX_TIME_NS { s.end_ns = now_ns }
     s.end_ns = std.num.max(s.start_ns, s.end_ns)
     let max_length = config.max_attribute_value_length
-    s.status_message = cut(s.status_message, max_length)
     let (attributes, dropped) = bounded(s.attributes, config.max_attributes_per_span, max_length)
     s.attributes = attributes
     s.dropped_attributes = s.dropped_attributes.saturating_add(dropped)

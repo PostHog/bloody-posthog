@@ -500,7 +500,7 @@ fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs {
 ```
 
 - The records go to Logs, the spans to distributed tracing when the config has `traces`, and `std.Log.error` also becomes an exception with the `info` and `warn` records before it as steps.
-- All of them have the person and the session of the request, and are in the trace of its caller. `tracing` is what [`posthog.TracingContext.read`](#tracing-headers) finds. Without it, name what you know: `posthog.Request(client, distinct_id: user_id.clone())`.
+- All of them have the person and the session of the request, and are in the trace of its caller. `tracing` is what [`posthog.TracingContext.read`](#tracing-headers) finds. Without it, name what you know: `posthog.Request(client, distinct_id: user_id.clone())`. A request without a caller's trace is part of the span that is open around it, if there is one. So do not open one around a server loop, or all requests share its trace.
 - **Forked tasks are included.** Until a task opens a span itself, what it logs, captures or sends is in the first open span of the request. To name another span, provide `posthog.LogSpan(span.context())` around the fork.
 - Events and exceptions that you capture yourself still name their person, for example with `with_tracing(tracing)`.
 - Your own log gets every record and span as you wrote it, without the ids of the person.

@@ -63,6 +63,7 @@ fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs {
 
 - It takes a `posthog.TracingContext`, or its fields by name: `posthog.Request(client, distinct_id: user_id.clone())`. With nothing to say: `posthog.Request(client, .{})`.
 - The first span continues `trace`, with its `trace_state`. Do not pass either to `span_at` again.
+- Without a `trace`, the request is part of the span that is open around it, if there is one. **Do not open a span around a server loop**, or all requests share its trace.
 - Records, spans, and exceptions of `std.Log.error` have the person and the session. `capture` and `capture_exception` still need the distinct id.
 - **Forked tasks share the person, the trace and the steps.** Until a task opens a span, it is in the first open span of the request, not in the one around the fork. Where that matters, provide `posthog.LogSpan(span.context())` around the fork.
 - It works without `traces` in the config: the spans are then not sent, and the records and exceptions still share their ids.

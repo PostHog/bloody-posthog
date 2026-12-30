@@ -520,3 +520,22 @@ test "a task of the outer request is not in the span of the inner one" {
         }
     }
 }
+
+priv fn requests_without_caller(c: Client) needs { Services, std.Log } {
+    provide { Traces(c) } {
+        std.Log.with_span("job") { span_of_inner(c, TracingContext { distinct_id: "a" }) }
+        span_of_inner(c, TracingContext { distinct_id: "b" })
+        span_of_inner(c, TracingContext { distinct_id: "c" })
+    }
+}
+
+test "a request without a caller is in the span around it, or in a trace of its own" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        requests_without_caller(c)
+        let _ = c.shutdown()
+        let spans = Test.spans()
+        assert spans[0].parent_span_id == spans[1].span_id && spans[1].name == "job"
+        assert spans[2].parent_span_id == "" && spans[3].parent_span_id == "" && spans[2].trace_id != spans[3].trace_id
+    }
+}

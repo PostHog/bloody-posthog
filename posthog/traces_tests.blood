@@ -285,7 +285,8 @@ test "a span fits the limits, and keeps its person" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let limits = TracesConfig { max_attributes_per_span: 2, max_events_per_span: 1, max_attribute_value_length: 4 }
         let c = Client.new(Config { traces: .Some(limits), ..traces_config() })
-        let span = some_span(" ")
+        // The limit is for attributes.
+        let span = some_span(" ").with_status(.Error, "insufficient funds")
         for key in ["a", "b", "c", DISTINCT_ID, ""] { span = span.with(key, "12345é") }
         let many = LogAttributes.new()
         for i in 0..130u64 { many = many.with("$i", "x") }
@@ -300,7 +301,7 @@ test "a span fits the limits, and keeps its person" {
         let spans = spans_of(request)
         let s = spans[0].clone()
         // Part of an id could be the id of someone else.
-        assert s.name == "unknown" && std.json.encode(s.attributes) == r#"{"a":"1234","b":"1234","posthogDistinctId":"12345é"}"#
+        assert s.status_message == "insufficient funds" && s.name == "unknown" && std.json.encode(s.attributes) == r#"{"a":"1234","b":"1234","posthogDistinctId":"12345é"}"#
         assert span_at(request, 0, "droppedAttributesCount") == "1" && span_at(request, 0, "droppedEventsCount") == "2"
         assert s.events.len() == 1 && span_at(request, 0, "events/0/droppedAttributesCount") == "2"
         assert span_at(request, 0, "events/0/attributes/127/key") == "\"127\"" && span_at(request, 0, "events/0/attributes/128") == "absent"

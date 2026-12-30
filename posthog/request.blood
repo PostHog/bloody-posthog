@@ -17,7 +17,8 @@ priv struct RequestRoot { span: Option<std.log.SpanContext> = .None }
 ///         }
 ///     }
 ///
-/// Without a request to read, name what you know: `posthog.Request(client, distinct_id: "user-1")`.
+/// Without a `trace` it is part of the span that is open around it, if there is one, and else a
+/// trace of its own. Without a request to read, name what you know: `posthog.Request(client, distinct_id: "user-1")`.
 ///
 /// Tasks that the request forks share its steps, its person and its trace. Until such a task opens
 /// a span itself, it is in the first open span of the task that provided the layer. `LogSpan`
