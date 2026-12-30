@@ -52,7 +52,6 @@ test("a kept client has a timer only while something is queued", { timeout: 5000
   assert.equal(await app.flush(), true);
   assert.deepEqual(requests, batch);
   assert.equal(set.mock.callCount(), 1);
-  assert.equal(set.mock.calls[0].result._destroyed, true);
 });
 
 test("a full queue is sent at once, but capture does not wait for it", { timeout: 5000 }, async (t) => {

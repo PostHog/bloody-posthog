@@ -6,8 +6,18 @@ namespace posthog
 /// `is_enabled` and `get_flag` report the read as a `$feature_flag_called` event, once per
 /// person, flag and value, and as an `$experiment_exposure` when an experiment assigned the
 /// value. Pass the evaluations to `Event.with_flags` to put the same values on your own events.
+///
+/// They borrow the client. `detach` gives a copy that does not.
 pub struct FeatureFlagEvaluations {
     priv client: view Client,
+    priv data: DetachedFlags,
+}
+
+/// Evaluated flags that do not borrow the client: to keep them in a struct, return them, or bring
+/// them into `run`, which takes the client. Read them through `Client.attach_flags`.
+pub struct DetachedFlags {
+    /// Of the client that evaluated them. Reads on a client of another project send no events.
+    priv project_token: str,
     /// Empty when nothing was evaluated, and reads then send no events.
     priv distinct_id: str,
     priv groups: Vec<Entry>,
@@ -53,16 +63,19 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
     let failure: Option<FlagsError> = if !c.enabled { .Some(.Disabled) } else if anonymous { .Some(.MissingDistinctId) } else { failure }
     FeatureFlagEvaluations {
         client: c,
-        distinct_id: if evaluated { context.distinct_id.clone() } else { "" },
-        groups: copy_entries(context.groups),
-        disable_geoip: context.disable_geoip,
-        accessed: unread(records.len()),
-        records,
-        request_id,
-        evaluated_at,
-        errors,
-        failure,
-        minimal_events,
+        data: DetachedFlags {
+            project_token: c.project_token.clone(),
+            distinct_id: if evaluated { context.distinct_id.clone() } else { "" },
+            groups: copy_entries(context.groups),
+            disable_geoip: context.disable_geoip,
+            accessed: unread(records.len()),
+            records,
+            request_id,
+            evaluated_at,
+            errors,
+            failure,
+            minimal_events,
+        },
     }
 }
 
@@ -70,7 +83,7 @@ pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEval
 /// a disabled client. `None` after an evaluation that worked. Sends no event.
 ///
 ///     if flags.error() is .Some(e) { std.Log.warn("no flags: ${e.code()}", []) }
-pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError> { f.failure }
+pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError> { f.data.failure }
 
 priv fn copy_entries(entries: Vec<Entry>) -> Vec<Entry> {
     [Entry { key: e.key.clone(), value: e.value.clone() } for e in entries]
@@ -104,43 +117,65 @@ pub fn FeatureFlagEvaluations.is_enabled(f: FeatureFlagEvaluations, key: str, re
 
 /// The flag's value, or `None` when it was not evaluated.
 pub fn FeatureFlagEvaluations.get_flag(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> Option<FlagValue> needs { Services } {
-    let at = find_record(f.records, key)
+    let at = find_record(f.data.records, key)
     let value: Option<FlagValue> = .None
     if at is .Some(i) {
-        mark_read(f.accessed[i])
-        value = f.records[i].value.clone()
+        mark_read(f.data.accessed[i])
+        value = f.data.records[i].value.clone()
     }
-    let known = at.is_some() || !f.filtered
-    if read.send_feature_flag_events && known && !f.distinct_id.is_empty() { report_read(f, key, at) }
+    let known = at.is_some() || !f.data.filtered
+    let same_project = f.data.project_token == f.client.project_token
+    if read.send_feature_flag_events && known && same_project && !f.data.distinct_id.is_empty() { report_read(f, key, at) }
     value
 }
 
 /// The flag's payload. Sends no event and does not count for `only_accessed`.
 pub fn FeatureFlagEvaluations.get_flag_payload(f: FeatureFlagEvaluations, key: str) -> Option<std.json.Value> {
-    if find_record(f.records, key) is .Some(i) { f.records[i].payload.clone() } else { .None }
+    if find_record(f.data.records, key) is .Some(i) { f.data.records[i].payload.clone() } else { .None }
 }
 
 /// The keys of the evaluated flags. Sends no event.
 pub fn FeatureFlagEvaluations.keys(f: FeatureFlagEvaluations) -> Vec<str> {
-    [r.key.clone() for r in f.records if r.value.is_some()]
+    [r.key.clone() for r in f.data.records if r.value.is_some()]
 }
 
 /// A copy with only the records at `kept`, and what was read of them.
-priv fn keep_records(client: Client, f: FeatureFlagEvaluations, kept: Vec<u64>) -> FeatureFlagEvaluations from { client } {
-    FeatureFlagEvaluations {
-        client,
-        distinct_id: f.distinct_id.clone(),
-        groups: copy_entries(f.groups),
-        disable_geoip: f.disable_geoip,
-        records: [f.records[i].clone() for i in kept],
-        accessed: [std.sync.Atomic.new(was_read(f.accessed[i])) for i in kept],
-        request_id: f.request_id.clone(),
-        evaluated_at: f.evaluated_at.clone(),
-        errors: f.errors.clone(),
-        failure: f.failure,
-        minimal_events: f.minimal_events,
-        filtered: true,
+priv fn copy_flags(d: DetachedFlags, kept: Vec<u64>, filtered: bool) -> DetachedFlags {
+    DetachedFlags {
+        project_token: d.project_token.clone(),
+        distinct_id: d.distinct_id.clone(),
+        groups: copy_entries(d.groups),
+        disable_geoip: d.disable_geoip,
+        records: [d.records[i].clone() for i in kept],
+        accessed: [std.sync.Atomic.new(was_read(d.accessed[i])) for i in kept],
+        request_id: d.request_id.clone(),
+        evaluated_at: d.evaluated_at.clone(),
+        errors: d.errors.clone(),
+        failure: d.failure,
+        minimal_events: d.minimal_events,
+        filtered,
     }
+}
+
+/// A copy that does not borrow the client, with what was read so far. Sends no event.
+///
+///     let kept = client.evaluate_flags(context).detach()
+///     posthog.run(move client) { client =>
+///         let flags = client.attach_flags(kept)
+///         serve(client, flags)
+///     }
+pub fn FeatureFlagEvaluations.detach(f: FeatureFlagEvaluations) -> DetachedFlags {
+    copy_flags(f.data, [i for i in 0..f.data.records.len()], f.data.filtered)
+}
+
+/// Makes detached flags readable again, without a request. Reads report through this client. On a
+/// client of another project than the one that evaluated them the flags keep their values, but
+/// reads send no events, and `Reporter.warn` says so.
+pub fn Client.attach_flags(c: Client, move flags: DetachedFlags) -> FeatureFlagEvaluations from { c } needs { Reporter } {
+    if c.enabled && !flags.distinct_id.is_empty() && flags.project_token != c.project_token {
+        report_warning(c, "these flags were evaluated with another project token; reading them sends no events")
+    }
+    FeatureFlagEvaluations { client: c, data: move flags }
 }
 
 /// Only the flags in `keys`, to attach fewer to an event. Sends no request.
@@ -148,12 +183,12 @@ pub fn FeatureFlagEvaluations.only(f: FeatureFlagEvaluations, keys: Vec<str>) ->
     let evaluated = f.keys()
     let unknown = [k.clone() for k in keys if !evaluated.contains(k)]
     if !unknown.is_empty() { report_warning(f.client, "`only` leaves out flags that were not evaluated: ${std.text.join(unknown, ", ")}") }
-    keep_records(f.client, f, [i for i in 0..f.records.len() if keys.contains(f.records[i].key)])
+    FeatureFlagEvaluations { client: f.client, data: copy_flags(f.data, [i for i in 0..f.data.records.len() if keys.contains(f.data.records[i].key)], true) }
 }
 
 /// Only the flags read so far with `is_enabled` or `get_flag`.
 pub fn FeatureFlagEvaluations.only_accessed(f: FeatureFlagEvaluations) -> FeatureFlagEvaluations from { f } {
-    keep_records(f.client, f, [i for i in 0..f.records.len() if was_read(f.accessed[i])])
+    FeatureFlagEvaluations { client: f.client, data: copy_flags(f.data, [i for i in 0..f.data.records.len() if was_read(f.data.accessed[i])], true) }
 }
 
 priv fn flag_json(v: FlagValue) -> std.json.Value {
@@ -165,7 +200,7 @@ priv fn flag_json(v: FlagValue) -> std.json.Value {
 
 /// Puts the values of `flags` on the event as `$feature/<key>`, without another request.
 pub fn Event.with_flags(move e: Event, flags: FeatureFlagEvaluations) -> Event {
-    for r in flags.records {
+    for r in flags.data.records {
         if r.value is .Some(value) { put_entry(mut e.flags, "$$feature/${r.key}", flag_json(value)) }
     }
     e

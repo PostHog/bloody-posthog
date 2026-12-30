@@ -1418,25 +1418,26 @@ test "a clock that captures during an automatic flush does not stop the SDK" {
     }
 }
 
-/// An HTTP client that flushes from another task while it sends, and waits for that task.
-priv layer ForkingHttp(client: Client): http.Client needs { http.Client, Services, std.tasks.Tasks } {
+/// An HTTP client that flushes from another task while it sends, and waits for that task, whose
+/// flush stops for the reason `expected`.
+priv layer ForkingHttp(client: Client, expected: LossReason): http.Client needs { http.Client, Services, std.tasks.Tasks } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        flush_in_task(client)
+        flush_in_task(client, expected)
         http.Client.open(req)?
     }
     ..
 }
 
-priv fn flush_in_task(client: Client) needs { Services, std.tasks.Tasks } {
+priv fn flush_in_task(client: Client, expected: LossReason) needs { Services, std.tasks.Tasks } {
     scope {
         let task = fork { client.flush() }
         let report = std.tasks.Task.join_ok(move task)
-        assert !report.is_complete() && report.stopped == .Some(.ShutdownCancelled)
+        assert !report.is_complete() && report.stopped == .Some(expected.clone())
     }
 }
 
 priv fn flush_with_forking_http(client: Client) needs { Services, std.tasks.Tasks } {
-    provide { ForkingHttp(client) } { let _ = client.flush() }
+    provide { ForkingHttp(client, .SendInProgress) } { let _ = client.flush() }
 }
 
 @timeout(ms: 20_000)
@@ -1497,7 +1498,8 @@ test "a flush waits for another task's send for as long as that makes progress" 
 }
 
 priv fn capture_with_forking_http(client: Client) needs { Services, std.tasks.Tasks } {
-    provide { ForkingHttp(client) } {
+    // The end of the block cancels the send after `shutdown_timeout_ms`, and the task with it.
+    provide { ForkingHttp(client, .ShutdownCancelled) } {
         client.with_background_flush() { let _ = client.capture(named("A")) }
     }
 }
@@ -1511,5 +1513,69 @@ test "a flush gives up on a send that only the shutdown timeout limits" {
         assert names(0) == "A"
         let _ = c.shutdown()
         assert Recorded.losses().is_empty()
+    }
+}
+
+/// Flushes while another task's request for `pipe` is held, until that flush gives up. Returns
+/// its report and that of the held flush.
+priv fn flush_behind_a_slow_request(client: Client, pipe: Pipe) -> (FlushReport, FlushReport) needs { Services, std.tasks.Tasks } {
+    let sending = std.sync.Channel.new<bool>(1)
+    let go = std.sync.Channel.new<bool>(1)
+    let reports = provide { HeldHttp(sending, go) } {
+        scope {
+            let first = fork { client.flush() }
+            assert sending.recv_timeout(5_000_000_000).is_ok()
+            assert lane(client, pipe).turn.with { mut t => t.sender != 0 }
+            let second = client.flush()
+            let _ = go.send(true)
+            (second, std.tasks.Task.join_ok(move first))
+        }
+    }
+    std.sync.Channel.release(move sending)
+    std.sync.Channel.release(move go)
+    reports
+}
+
+@timeout(ms: 30_000)
+test "a flush behind a slow request says that a send is in progress, not that it was cancelled" {
+    for pipe in [Pipe.Events, .Logs, .Traces] {
+        provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+            let c = Client.new(Config { request_capture_timeout_ms: 100, ..traces_config() })
+            match pipe {
+                .Events => { let _ = c.capture(named("A")) },
+                .Logs => { let _ = c.capture_log(LogRecord.new("A")) },
+                .Traces => { let _ = c.capture_span(otel_span("A")) },
+            }
+            let (second, first) = flush_behind_a_slow_request(c, pipe)
+            assert second.stopped == .Some(.SendInProgress)
+            assert second.queued + second.logs.queued + second.spans.queued == 1 && !second.is_complete()
+            assert first.is_complete() && first.stopped.is_none()
+            assert first.sent + first.logs.sent + first.spans.sent == 1
+            assert c.shutdown().is_complete()
+            assert Recorded.losses().is_empty()
+        }
+    }
+}
+
+@timeout(ms: 10_000)
+test "a cancelled task that waits for another task's send reports that it was cancelled" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]), std.tasks.PoolTasks } {
+        let c = Client.new(config())
+        let _ = c.capture(named("A"))
+        let was_cancelled = std.sync.Atomic.new(0u64)
+        let waiting = std.sync.Semaphore.new(0)
+        c.events_lane.sending.acquire(1)
+        scope {
+            let task = fork {
+                waiting.release(1)
+                if send_queue(c, deadline_in(std.u64.MAX), .Asked).left == .Some(.ShutdownCancelled) { was_cancelled.store(1, .Release) }
+            }
+            waiting.acquire(1)
+            std.tasks.Task.cancel(move task)
+        }
+        c.events_lane.sending.release(1)
+        assert was_cancelled.load(.Acquire) == 1
+        assert c.pending() == 1
+        assert c.shutdown().is_complete()
     }
 }

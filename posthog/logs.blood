@@ -124,7 +124,7 @@ pub fn LogRecord.with_flags(move r: LogRecord, flags: FeatureFlagEvaluations) ->
 /// The keys of the flags that are on, for `LoggerContext.flags`. Sends no event.
 pub fn FeatureFlagEvaluations.enabled_keys(f: FeatureFlagEvaluations) -> Vec<str> { flags_on(f) }
 
-priv fn flags_on(flags: FeatureFlagEvaluations) -> Vec<str> { [f.key.clone() for f in flags.records if is_on_value(f.value)] }
+priv fn flags_on(flags: FeatureFlagEvaluations) -> Vec<str> { [f.key.clone() for f in flags.data.records if is_on_value(f.value)] }
 
 priv fn put_flags(mut r: LogRecord, on: Vec<str>) {
     let keys = [text_value(key) for key in on]

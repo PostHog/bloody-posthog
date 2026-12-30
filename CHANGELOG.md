@@ -14,11 +14,21 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `posthogInstance(module, { crashReports })` has the loader report escaping traps itself. `captureCrash`, for a client of your own, stays.
 - Changed: loader files that are older than the module fail with an error that says so and names the missing imports. Copy them from the folder that `blood pkg info posthog.web` prints.
 - Fixed: functions in WebAssembly trap reports have their own name: `app.pay` instead of `app_app.pay` or, for generic functions, a name that changed with every build. Existing issues for traps can therefore get a new fingerprint. Functions of the SDK no longer count as in-app.
+- Added: `flags.detach()` gives a copy of evaluated flags that does not borrow the client, and `client.attach_flags(kept)` makes it readable again without a request. With them, flags evaluated before `posthog.run` can be read inside it, kept in a struct or returned from a function.
+- Added: the W3C `tracestate`. `posthog.TracingContext.read` keeps it as `trace_state`, and `posthog.TracingHeaders` passes it on with the `traceparent` of the same trace. To send it with your spans, give the span that continues the trace the field `.Str("otel.trace_state", tracing.trace_state)`; the spans inside it inherit it. `TestSpan.trace_state` has it in tests.
+- Added: `*.example.com` in `tracing_headers` and `trace_propagation_targets` is every subdomain of `example.com`, and `https://*.example.com:8443` those with that scheme and port. Hosts without `*.` still match exactly. Every subdomain then gets the headers, so use it only when all of them are yours.
+- Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
+- Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter`.
+- Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
+- Docs: why a full queue drops new events and spans, but the oldest log records.
 
-To upgrade a program with `posthog.web`:
+To upgrade:
 
-- Add `allow_callbacks: ["posthog_web_host"]` next to `allow_ffi: true` in its dependency.
-- Copy the loader files again.
+- Add an arm for `.SendInProgress` to a `match` on `posthog.LossReason` without `_`.
+- If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
+- Add `posthog.Reporter` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
+- Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
+- With `posthog.web`, add `allow_callbacks: ["posthog_web_host"]` next to `allow_ffi: true` in its dependency, and copy the loader files again.
 - If a function of yours calls `posthog.web.keep` and declares `needs { posthog.Services }`, add `posthog.web.Browser` to it.
 
 ## 0.14.0 - 2026-12-30

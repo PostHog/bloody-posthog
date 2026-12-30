@@ -199,7 +199,8 @@ priv fn send_logs(c: Client, deadline: Deadline, trigger: Trigger) -> Option<Los
     match take_turn(c, c.logs_lane) {
         .Granted => (),
         .Nested => return .None,
-        .GaveUp => return .Some(.ShutdownCancelled),
+        .Cancelled => return .Some(.ShutdownCancelled),
+        .Busy => return .Some(.SendInProgress),
     }
     let ready = trigger is .Asked || is_outage_over(c, .Logs)
     let notes = LogNotes {}
