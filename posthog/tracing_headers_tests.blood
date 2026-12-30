@@ -417,7 +417,7 @@ test "both lists take wildcards, and one with a scheme is for that scheme and po
         let c = Client.new(config())
         call_hosts(c, TracingHeadersConfig { context: inbound(), tracing_headers: ["*.example.com"], trace_propagation_targets: ["https://*.example.com:8443", "https://*.b.test"] }, [
             "https://api.example.com:8443/", "https://api.example.com/", "http://api.example.com:8443/", "https://example.com:8443/",
-            "https://x.y.b.test:443/", "https://api.example.com:8443@evil.test/",
+            "https://x.y.b.test:443/", "https://api.example.com@evil.test:8443/",
         ])
         let _ = c.shutdown()
         let trace = "00-$TRACE-$SPAN-01"
