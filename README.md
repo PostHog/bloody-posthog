@@ -583,7 +583,7 @@ pub fn main() -> u8 {
 `supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same settings as `Client.new` and reads the same environment variables, so give both the same token and `host`, or neither.
 
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
-- The program's stderr passes through the first copy. On macOS and Linux it is still a terminal when yours is one, so colors stay. On Windows it is always a pipe. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
+- The program's stderr passes through the first copy. On macOS and Linux it is still a terminal when yours is one, so colors stay. To read a password, turn echo off through stdin or `/dev/tty`: through stderr it reaches your terminal about 10 ms later, and what is typed before that shows. On Windows it is always a pipe. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
 - By default the report has no person or steps. Put what is true of the whole program in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
 - On Linux, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. See [Out of memory](#out-of-memory) for when it cannot be. A `SIGKILL` for another reason is not reported.
 
