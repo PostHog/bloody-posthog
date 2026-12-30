@@ -2,7 +2,7 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
-## Unreleased
+## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.
 - Changed: the rule files for `blood rewrite` moved from `migrations/to-X.Y.Z.blood` to `posthog/skill/migrations/to-X.Y.Z.rules`, so that an installed package has them. The skill's new `references/upgrading.md` says how to run them, and what each version changed.

@@ -24,7 +24,7 @@ Add `posthog.web` next to `posthog`, at the same tag. The `grants` stay the same
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.13.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -34,7 +34,7 @@ Dep {
 
 Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [example-web.md](example-web.md) has the whole module.
 
-Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`. Copy the loader from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.13.0/web) at the tag of the package. A loader of another version may miss imports.
+Build with Clang and `wasm-ld` from LLVM 18 or later. Apple's own tools have no `wasm-ld`. Copy the loader from [`web/`](https://github.com/PostHog/bloody-posthog/tree/v0.14.0/web) at the tag of the package. A loader of another version may miss imports.
 
 ### Freestanding WebAssembly
 
