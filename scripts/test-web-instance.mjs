@@ -439,11 +439,11 @@ test("an instance without posthog-js captures, and shares no person", async (t) 
 test("a trap gives a visitor no profile that posthog-js does not", async (t) => {
   const options = [];
   t.mock.method(globalThis, "fetch", async (_, { body }) => { options.push(JSON.parse(body).batch[0].options); return new Response("{}"); });
-  for (const [person_profiles, distinctId] of [["never", " anon-1 "], ["always", "anon-1"], ["never", "own"]]) {
-    const app = await posthogInstance(module, { posthogJs: fakePosthogJs({ config: { person_profiles } }), crashReports: { projectToken: "phc_test", distinctId } });
+  for (const [person_profiles, distinctId, id = "anon-1"] of [["never", " anon-1 "], ["never", "anon-1", " anon-1 "], ["always", "anon-1"], ["never", "own"]]) {
+    const app = await posthogInstance(module, { posthogJs: fakePosthogJs({ id, config: { person_profiles } }), crashReports: { projectToken: "phc_test", distinctId } });
     await assert.rejects(app.call("run_case", "trap", ""), WebAssembly.RuntimeError);
   }
-  assert.deepEqual(options, [{ process_person_profile: false }, {}, {}]);
+  assert.deepEqual(options, [{ process_person_profile: false }, { process_person_profile: false }, {}, {}]);
 });
 
 test("a call belongs to the person who made it, also when somebody else signs in before its turn", async (t) => {
@@ -452,6 +452,12 @@ test("a call belongs to the person who made it, also when somebody else signs in
   assert.equal(events[0].distinct_id, "anon-1");
   assert.equal(enabled, 0);
   assert.deepEqual(js.reads, []);
+
+  const member = fakePosthogJs({ groups: { company: "acme" } });
+  const queued = await runPage(t, member, { meanwhile: () => { member.groups = { company: "other" }; } });
+  assert.deepEqual(queued.events[0].properties.$groups, { company: "acme" });
+  assert.equal(queued.events[0].properties.payload, "none");
+  assert.deepEqual([queued.enabled, member.reads], [0, []]);
   assert.throws(() => posthogPool(module, { posthogJs: js }), /posthogInstance/);
 });
 

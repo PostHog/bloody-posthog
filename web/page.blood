@@ -62,7 +62,7 @@ pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event {
 
 /// The value that posthog-js has for a flag, without a request. posthog-js reports the read, once
 /// for all that read the flag on the page, so this SDK does not. `None` when it has no value, has not
-/// loaded its flags yet, or somebody signed in or out since this call was made.
+/// loaded its flags yet, or the person or a group changed since this call was made.
 pub fn Page.flag(p: Page, key: str) -> Option<posthog.FlagValue> needs { Browser } {
     match p.ask_json(ASK_FLAG, key) {
         .Some(.Bool { value }) => .Some(.Bool { value }),

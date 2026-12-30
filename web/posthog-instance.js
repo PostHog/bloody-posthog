@@ -40,9 +40,14 @@ function pageOf(source) {
   }
 
   let current;
-  // A flag of somebody who signed in since the call was made is not this person's.
-  const ofSamePerson = (read) => attempt((posthog) =>
-    (current?.distinctId && isCapturing(posthog) && posthog.get_distinct_id() === current.distinctId ? json(read(posthog)) : undefined));
+  const groupsOf = (posthog) => Object.fromEntries(Object.entries(posthog.getGroups()).map(([type, key]) => [type, String(key)]));
+  // A flag of somebody who signed in since the call was made, or of another group, is not this
+  // person's.
+  const ofSamePerson = (read) => attempt((posthog) => {
+    const isSame = current?.distinctId && isCapturing(posthog) && posthog.get_distinct_id() === current.distinctId
+      && json(groupsOf(posthog)) === json(current.groups);
+    return isSame ? json(read(posthog)) : undefined;
+  });
 
   // Consent that comes later is not for a call that was made before it.
   const mayCapture = () => attempt((posthog) => Boolean(current?.consent) && isCapturing(posthog), false);
@@ -52,14 +57,14 @@ function pageOf(source) {
       if (!isCapturing(posthog)) return {};
       const distinctId = posthog.get_distinct_id();
       if (!distinctId) return { consent: true };
-      const groups = Object.fromEntries(Object.entries(posthog.getGroups()).map(([type, key]) => [type, String(key)]));
+      const groups = groupsOf(posthog);
       return { consent: true, distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
     }, {}),
     enter: (context) => { current = context; },
     context: () => (mayCapture() ? json(current) : undefined),
     capturing: () => (mayCapture() ? "1" : "0"),
     // The capture options for an event of `person`.
-    optionsFor: (person) => (person && person === current?.distinctId && !current.personProfile ? { process_person_profile: false } : {}),
+    optionsFor: (person) => (person && person === current?.distinctId?.trim() && !current.personProfile ? { process_person_profile: false } : {}),
     flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
     payload: (key) => ofSamePerson((posthog) => (posthog.getFeatureFlagResult
       ? posthog.getFeatureFlagResult(key, { send_event: false })?.payload
