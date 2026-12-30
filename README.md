@@ -485,7 +485,7 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 | `trace_propagation_targets` | the hosts that get a `traceparent` and a `tracestate`. With a scheme, such as `https://api.example.com:8443`, that origin only |
 
 - Both lists are empty by default. `example.com` is that exact host. `*.example.com` is every subdomain of it, at any depth, but not `example.com` itself; `https://*.example.com:8443` works too. Requests to other hosts stay as they are.
-- **With a wildcard, every subdomain gets the headers**, also one that somebody else hosts for you. List exact hosts unless all of them are yours. After `*.` there have to be two labels or more, so `*.com` and `*.internal` match nothing. `Reporter.warn` names such entries once.
+- **With a wildcard, every subdomain gets the headers**, also one that somebody else hosts for you. List exact hosts unless all of them are yours. After `*.` there have to be two labels or more, so `*.com` and `*.internal` match nothing. `Reporter.warn` names such entries the first time that a client has any.
 - The `traceparent` is the open `std.Log` span, then the trace of `context`, then a new trace for each request. One that the request already has stays.
 - The `tracestate` of `context` goes along when the `traceparent` is in the same trace. A request with its own `traceparent` keeps its own `tracestate`, or none.
 - The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.

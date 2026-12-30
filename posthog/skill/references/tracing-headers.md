@@ -62,7 +62,7 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 
 - Only requests inside the block that use `http.Client` get headers. Provide it in a function that **takes** the client, like `posthog.Logs`.
 - Both lists are empty by default. Ask the user which hosts are theirs, and never list one of a third party.
-- `example.com` is that exact host. `*.example.com` is every subdomain at any depth, not `example.com` itself. After `*.` there have to be two labels or more: `*.com` and `*.internal` match nothing, and `Reporter.warn` names them once.
+- `example.com` is that exact host. `*.example.com` is every subdomain at any depth, not `example.com` itself. After `*.` there have to be two labels or more: `*.com` and `*.internal` match nothing, and `Reporter.warn` names them the first time that a client has any.
 - **Prefer exact hosts.** With a wildcard every subdomain gets the person and the session, also one that a third party hosts.
 - In `tracing_headers`, leave out scheme, port and path. `trace_propagation_targets` also takes an origin, such as `https://api.example.com:8443` or `https://*.example.com:8443`.
 - The `traceparent` is the open `std.Log` span, then `context.trace`, then a new trace for each request. One that the request has stays, with its own `tracestate` or none.

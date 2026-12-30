@@ -78,7 +78,7 @@ pub struct TestSpan {
     /// Empty for the first span of a trace.
     pub parent_span_id: str,
     /// The W3C `tracestate`, empty for a span without one.
-    pub trace_state: str,
+    pub trace_state: str = "",
     pub start: std.time.Timestamp,
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.

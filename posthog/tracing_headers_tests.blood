@@ -333,6 +333,8 @@ test "a long tracestate loses whole entries, first the large ones and then the l
     let rest = std.text.join(small.slice(0, 3), ",")
     // 302 + 151 + 201 characters: without the last large one it fits.
     assert state_from(trace, "$large,$rest,$larger") == "$large,$rest"
+    // One large entry is enough to lose, so the small ones after it stay.
+    assert state_from(trace, std.text.join([small[0].clone(), large, small[1].clone(), small[2].clone(), small[3].clone()], ",")) == std.text.join(small.slice(0, 4), ",")
     let exact = std.text.join([entry("a", 128), entry("b", 128), entry("c", 128), entry("d", 125)], ",")
     assert exact.len() == 512 && state_from(trace, exact) == exact
 }
@@ -371,6 +373,22 @@ test "a request keeps its own trace whole, and loses a tracestate without one" {
         assert header(0, "traceparent") == "own" && header(0, "tracestate") == "own=1"
         assert header(1, "traceparent") == "own" && header(1, "tracestate") == ""
         assert header(2, "traceparent") == "00-$TRACE-$SPAN-01" && header(2, "tracestate") == "vendor=abc"
+    }
+}
+
+test "a tracestate of the request does not stay with a new trace" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(config())
+        provide_without_state(c)
+        let _ = c.shutdown()
+        assert header(0, "traceparent") == "00-$TRACE-$SPAN-01" && header(0, "tracestate") == ""
+    }
+}
+
+priv fn provide_without_state(client: Client) needs { Services } {
+    provide { TracingHeaders(client, context: inbound(), trace_propagation_targets: ["a.test"]) } {
+        let request = http.ClientRequest.get("https://a.test/").with_header("tracestate", "own=1") ?? return
+        let _ = http.Client.execute(request) ?? return
     }
 }
 
@@ -431,10 +449,12 @@ priv fn config_of(hosts: Vec<str>, targets: Vec<str>) -> TracingHeadersConfig {
 
 test "hosts that match nothing are named once" {
     assert unusable_hosts(config_of([" API.example.com ", "*.example.com", "localhost", "127.0.0.1", "[::1]"], ["a.test", "https://a.test:8443", "https://*.a.test", "http://[::1]:80"])).is_empty()
-    let bad: Vec<str> = ["*", "*.com", "https://a.test", "a.test:80", "a.test/path", ""]
+    let bad: Vec<str> = ["*", "*.com", "https://a.test", "a.test:80", ""]
     assert unusable_hosts(config_of(bad, [])) == bad
     let bad_targets: Vec<str> = ["*.com", "https://*.com", "https://*", "https://api.*", "a.test:80", "https://"]
     assert unusable_hosts(config_of([], bad_targets)) == bad_targets
+    let secret: Vec<str> = ["user:hunter2@a.test", "a.test/path?token=hunter2", "https://a.test/path?token=hunter2", "https://a.test?token=hunter2", "a.test#hunter2"]
+    assert unusable_hosts(config_of(secret, [])) == ["(an entry with `@`)", "a.test...", "https://a.test...", "https://a.test...", "a.test..."]
     provide { Test } {
         let c = Client.new(project_token: "phc_test")
         call_hosts(c, config_of(["*.com"], []), ["https://a.com/", "https://b.com/"])

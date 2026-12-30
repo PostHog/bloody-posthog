@@ -140,7 +140,8 @@ pub struct TracingHeadersConfig {
 /// stays. The person and the session replace those that the request has. A request in the trace of
 /// the context also gets `TracingContext.trace_state`, unless it has a `traceparent` already.
 ///
-/// A host that can never match, such as `*.com`, is reported once through `Reporter.warn`.
+/// Hosts that can never match, such as `*.com`, go to `Reporter.warn`, the first time that a client
+/// has any.
 ///
 /// Provide it before `http.Client.Redirects`, so that the host of every redirect is checked too. It
 /// never makes a request fail, does not touch those of the SDK, and does nothing for a client that
@@ -215,12 +216,26 @@ priv fn is_target(target: str, host: str, origin: str) -> bool {
     is_host(url.host, host) && url.origin().replace(url.host, host) == origin
 }
 
-/// The entries that no request can match.
+/// The entries that no request can match, as a warning may name them.
 priv fn unusable_hosts(config: TracingHeadersConfig) -> Vec<str> {
-    let out = [host.clone() for host in config.tracing_headers if !is_usable_host(host)]
+    let out = [without_secrets(host) for host in config.tracing_headers if !is_usable_host(host)]
     for target in config.trace_propagation_targets {
         let usable = if target.contains("://") { is_usable_origin(target) } else { is_usable_host(target) }
-        if !usable { out.push(target.clone()) }
+        if !usable { out.push(without_secrets(target)) }
+    }
+    out
+}
+
+/// An entry can be a whole URL by mistake, with a password or a token in it.
+priv fn without_secrets(entry: str) -> str {
+    if entry.contains("@") { return "(an entry with `@`)" }
+    let out = ""
+    let slashes: u64 = 0
+    let is_url = entry.contains("://")
+    for ch in entry.chars() {
+        if ch == '/' { slashes += 1 }
+        if ch == '?' || ch == '#' || (ch == '/' && (!is_url || slashes > 2)) { return "$out..." }
+        out.push_scalar(ch)
     }
     out
 }
