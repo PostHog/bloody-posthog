@@ -492,3 +492,29 @@ test "hosts that match nothing are named once" {
         let _ = c.shutdown()
     }
 }
+
+priv fn call_with_own_and_redirects(client: Client, all_at_once: bool, targets: Vec<str>) needs { Services } {
+    let config = TracingHeadersConfig { tracing_headers: targets.clone(), trace_propagation_targets: targets.clone(), redirects: .Some(.{}) }
+    provide { TracingHeaders(client, config) } {
+        let request = http.ClientRequest.get("https://a.test/")
+        for (name, value) in [("X-POSTHOG-DISTINCT-ID", "own"), ("X-POSTHOG-SESSION-ID", "own"), ("traceparent", "own"), ("tracestate", "own=1")] {
+            request = request.with_header(name, value) ?? return
+        }
+        if all_at_once { let _ = http.Client.execute_all([request], 1) } else { let _ = http.Client.execute(request) ?? return }
+    }
+}
+
+test "the tracing headers of a request itself do not follow a redirect to a host that is not listed" {
+    let (none, other): (Vec<str>, Vec<str>) = ([], ["b.test"])
+    for all_at_once in [false, true] {
+        for (targets, first, second) in [(none.clone(), "own|own||own", "|||"), (other.clone(), "own|own||own", "|||own")] {
+            provide { Fakes, http.Client.Stub(.empty()), Moved } {
+                let c = Client.new(config())
+                call_with_own_and_redirects(c, all_at_once, targets)
+                let _ = c.shutdown()
+                assert tracing_of(0) == first && tracing_of(1) == second
+                assert header(0, "tracestate") == "own=1" && header(1, "tracestate") == (if targets.is_empty() { "" } else { "own=1" })
+            }
+        }
+    }
+}

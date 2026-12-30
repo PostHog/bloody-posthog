@@ -105,7 +105,7 @@ priv fn early(c: Client, caller: std.log.SpanContext) needs { Services, std.Log,
 priv fn among_others(c: Client) needs { Services, std.Log } {
     provide { Traces(c), Logs(c) } {
         provide { LogExceptions(c) } {
-            provide { Request(c, distinct_id: "user-1", session_id: "s-1") } {
+            provide { Request(c, distinct_id: "user-1", session_id: "s-1", trace: std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), trace_state: "vendor=abc") } {
                 std.Log.with_span("outside") { std.Log.info("one"); std.Log.error("two") }
                 more_layers(c)
             }
@@ -130,6 +130,10 @@ test "nothing arrives twice, whatever other layers of the client are there" {
         assert c.shutdown().is_complete()
         assert [l.body.clone() for l in Test.logs()] == ["one", "two", "three", "four"]
         assert [s.name.clone() for s in Test.spans()] == ["outside", "inside"]
+        for s in Test.spans() {
+            assert s.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && s.attribute(SESSION_ID) == .Some(text_value("s-1"))
+            assert s.trace_state == "vendor=abc" && s.trace_id == a_caller()?.trace_id.to_hex()
+        }
         // The request sends all of it, so all of it has the person, also from the layers inside.
         for l in Test.logs() { assert l.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && l.attribute(SESSION_ID) == .Some(text_value("s-1")) }
         let errors = Test.events_named("$$exception")
@@ -235,6 +239,7 @@ priv fn redacted_request(c: Client) needs { Services, std.Log } {
             let nested = json(r#"{"email":"a@example.com"}"#)
             let _ = c.capture_log(LogRecord.new("nested").with("$$exception_list", nested))
             let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested))
+            let _ = c.capture(Event.new("user-1", "$$exception").with("$$exception_list", json(r#"[{"type":"Own","value":"v","email":"a@example.com"}]"#)))
             let _ = c.capture(named("Nested").with("$$exception_list", nested))
             let _ = c.add_span_event("sent", [.Str("email", "a@example.com"), .Str("ok", "event")])
             let _ = c.add_span_link(new_span_context(), [.Str("email", "a@example.com")])
@@ -253,10 +258,11 @@ test "Redact removes what it names from everything that is sent" {
             redacted_request(c)
             assert c.shutdown().is_complete()
         }
-        let (e, error, span) = (Test.events_named("E")[0].clone(), Test.events_named("$$exception")[0].clone(), Test.spans()[1].clone())
+        let (e, error, span) = (Test.events_named("E")[0].clone(), Test.events_named("$$exception")[1].clone(), Test.spans()[1].clone())
         assert e.property("list") == .Some(json(r#"[{"ok":["in a list"]}]"#)) && e.property("$$set") == .Some(json(r#"{"ok":"person"}"#)) && e.property("Email").is_some()
         let list = std.json.encode(error.property("$$exception_list").unwrap_or(.Null))
         assert list.contains("\"value\":\"failed\"") && error.property("value").is_none()
+        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_list").unwrap_or(.Null)) == r#"[{"type":"Own","value":"v"}]"#
         let steps = std.json.encode(error.property("$$exception_steps").unwrap_or(.Null))
         assert steps.contains("\"ok\":\"step\"")
         assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.links.len() == 1 && span.attribute("ok").is_some()
@@ -348,5 +354,28 @@ test "a BeforeSend layer can remove the tracestate" {
             let _ = c.shutdown()
         }
         for s in Test.spans() { assert s.trace_state == "" }
+    }
+}
+
+priv fn call_itself(c: Client) needs { Services, std.Log } {
+    provide { Traces(c) } {
+        let sending = std.Log.span("send")
+        // As the `traceparent` header brings it to the same program.
+        let caller: Option<std.log.SpanContext> = if sending.context() is .Some(ctx) { std.log.SpanContext.parse_traceparent(ctx.to_traceparent()) } else { .None }
+        receive(c, caller)
+        sending.end()
+    }
+}
+
+priv fn receive(c: Client, caller: Option<std.log.SpanContext>) needs { Services, std.Log } {
+    provide { Request(c, trace: caller) } { assert caller.is_some() && !c.add_span_event("early") && !c.set_span_error("early") }
+}
+
+test "a request of the program to itself does not change the span that sent it" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        call_itself(c)
+        let _ = c.shutdown()
+        assert Test.spans().len() == 1 && Test.spans()[0].events.is_empty() && Test.spans()[0].status == "unset"
     }
 }

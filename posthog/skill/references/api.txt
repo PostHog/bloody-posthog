@@ -960,7 +960,8 @@ pub struct TracingHeadersConfig {
     /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
     /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
-    /// Follows redirects, and decides about the headers again for the host of each. Do not provide
+    /// Follows redirects, and decides about the headers again for the host of each. Tracing headers
+    /// that the request has already do not go to another origin either, unless it is listed. Do not provide
     /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
     /// host a redirect leads to.
     pub redirects: Option<http.RedirectConfig> = .None,

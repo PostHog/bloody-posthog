@@ -106,7 +106,8 @@ pub struct TracingHeadersConfig {
     /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
     /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
-    /// Follows redirects, and decides about the headers again for the host of each. Do not provide
+    /// Follows redirects, and decides about the headers again for the host of each. Tracing headers
+    /// that the request has already do not go to another origin either, unless it is listed. Do not provide
     /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
     /// host a redirect leads to.
     pub redirects: Option<http.RedirectConfig> = .None,
@@ -139,24 +140,48 @@ pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): htt
         if is_outside(client) { return http.Client.open(req)? }
         let .Some(policy) = config.redirects else { return open_traced(client, config, req)? }
         // The first of the two is the lower one.
-        provide { HeadersOfEachHop(client, config), http.Client.Redirects(policy) } { http.Client.open(req)? }
+        provide { HeadersOfEachHop(client, config, origins_of([copy_request(req)])), http.Client.Redirects(policy) } { http.Client.open(req)? }
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         warn_unusable_hosts(client, unusable)
         if is_outside(client) { return http.Client.execute_all(reqs, max_in_flight) }
         let .Some(policy) = config.redirects else { return execute_traced(client, config, reqs, max_in_flight) }
-        provide { HeadersOfEachHop(client, config), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
+        provide { HeadersOfEachHop(client, config, origins_of(reqs)), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
     }
     ..
 }
 
-/// Below `http.Client.Redirects`, which sends the request again for each redirect.
-priv layer HeadersOfEachHop(client: Client, config: TracingHeadersConfig): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
-    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_traced(client, config, req)? }
+/// Below `http.Client.Redirects`, which sends the request again for each redirect. `asked` is where
+/// the program itself sent something.
+priv layer HeadersOfEachHop(client: Client, config: TracingHeadersConfig, move asked: Vec<str>): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_traced(client, config, for_hop(config, asked, req))? }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
-        execute_traced(client, config, reqs, max_in_flight)
+        execute_traced(client, config, [for_hop(config, asked, req) for req in reqs], max_in_flight)
     }
     ..
+}
+
+priv fn origins_of(reqs: [http.ClientRequest]) -> Vec<str> {
+    let out: Vec<str> = []
+    for req in reqs { if (try std.url.parse(req.url)) is .Ok(url) { out.push(url.origin()) } }
+    out
+}
+
+/// The request, without the tracing headers that the program gave it when a redirect leads to an
+/// origin that they are not for.
+priv fn for_hop(config: TracingHeadersConfig, asked: Vec<str>, req: http.ClientRequest) -> http.ClientRequest {
+    let out = copy_request(req)
+    let (host, origin) = if (try std.url.parse(req.url)) is .Ok(url) { (url.host.clone(), url.origin()) } else { ("", "") }
+    if asked.contains(origin) { return out }
+    if !gets_ids(config, host) { for name in [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER] { out.headers.remove(name) } }
+    if !gets_trace(config, host, origin) { for name in [TRACEPARENT_HEADER, TRACESTATE_HEADER] { out.headers.remove(name) } }
+    out
+}
+
+priv fn gets_ids(config: TracingHeadersConfig, host: str) -> bool { config.tracing_headers.any({ allowed => is_host(allowed, host) }) }
+
+priv fn gets_trace(config: TracingHeadersConfig, host: str, origin: str) -> bool {
+    config.trace_propagation_targets.any({ target => is_target(target, host, origin) })
 }
 
 priv fn open_traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> http.OpenedResponse
@@ -181,8 +206,8 @@ priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest)
     if !is_tracing(c, config) { return .None }
     let url = std.url.parse(req.url) ?? return .None
     let origin = url.origin()
-    let ids = config.tracing_headers.any({ host => is_host(host, url.host) })
-    let trace = config.trace_propagation_targets.any({ target => is_target(target, url.host, origin) }) && !req.headers.contains(TRACEPARENT_HEADER)
+    let ids = gets_ids(config, url.host)
+    let trace = gets_trace(config, url.host, origin) && !req.headers.contains(TRACEPARENT_HEADER)
     if !ids && !trace { return .None }
     let out = copy_request(req)
     if ids { set_ids(mut out.headers, config.context) }

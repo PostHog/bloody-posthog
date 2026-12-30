@@ -15,10 +15,14 @@ namespace posthog
 /// underneath, this one passes on what is left.
 pub layer Redact(move names: Vec<str>): BeforeSend needs { BeforeSend } {
     fn before_send(move event: Event) -> Option<Event> {
-        // The SDK's own list has no fields of the program, but its `type` and `value` could be names too.
-        let own: Option<std.json.Value> = if event.name == "$$exception" { take_entry(mut event.properties, "$$exception_list") } else { .None }
+        // Without these an exception is not one, and `type` and `value` could be names too.
+        let is_exception = event.name == "$$exception" && !names.contains("$$exception_list")
+        let list: Option<std.json.Value> = if is_exception { take_entry(mut event.properties, "$$exception_list") } else { .None }
         redact_entries(mut event.properties, names)
-        if own is .Some(list) { if !names.contains("$$exception_list") { put_entry(mut event.properties, "$$exception_list", list.clone()) } }
+        if list is .Some(found) {
+            let others = [name.clone() for name in names if !EXCEPTION_KEYS.any({ key => key == name })]
+            put_entry(mut event.properties, "$$exception_list", redacted(found, others))
+        }
         BeforeSend.before_send(move event)
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> {
@@ -32,6 +36,12 @@ pub layer Redact(move names: Vec<str>): BeforeSend needs { BeforeSend } {
         BeforeSend.before_send_span(move span)
     }
 }
+
+/// What `put_exception` writes in `$exception_list`.
+priv const EXCEPTION_KEYS: [str; 18] = [
+    "type", "value", "mechanism", "handled", "synthetic", "exception_id", "stacktrace", "frames", "platform", "lang",
+    "instruction_addr", "image_addr", "function", "filename", "lineno", "in_app", "client_resolved", "inline",
+]
 
 priv fn redact_entries(mut entries: Vec<Entry>, names: Vec<str>) {
     let kept: Vec<Entry> = []

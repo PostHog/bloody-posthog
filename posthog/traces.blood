@@ -149,7 +149,15 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
     if is_remote { data.trace_state = trace_state_field(fields) ?? state_for(ctx, context) }
     let now = std.sys.Clock.now()
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+    let key = live_key(ctx.trace_id, ctx.span_id)
     let (began, evicted, first) = c.traces.with { mut s =>
+        // Another layer of this client recorded it already. Either may know what the other does not.
+        if s.live.remove(key) is .Some(live) {
+            for e in data.attributes { fill_entry(mut live.data.attributes, e.key, e.value.clone()) }
+            if live.data.trace_state.is_empty() { live.data.trace_state = data.trace_state.clone() }
+            let _ = s.live.insert(key, move live)
+            return (true, 0u64, false)
+        }
         data.start_ns = wall_ns
         // On the clock of its parent, so that it does not seem to begin before it.
         if parent is .Some(outer) {
@@ -167,7 +175,7 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
             evicted = old.len()
         }
         let began = s.live.len() < config.max_live_spans
-        if began { let _ = s.live.insert(live_key(ctx.trace_id, ctx.span_id), LiveSpan { data: move data, start_ns: now }) }
+        if began { let _ = s.live.insert(key, LiveSpan { data: move data, start_ns: now }) }
         let lost = evicted + (if began { 0 } else { 1 })
         let first = lost > 0 && !s.live_warned
         if lost > 0 { s.live_warned = true }
@@ -330,6 +338,8 @@ pub fn Client.set_span_error(c: Client, message: str, span: Option<std.log.SpanC
 /// Runs `change` on the open span `span`, or on that of this task, and returns `false` without one.
 priv fn change_live(c: Client, span: Option<std.log.SpanContext>, change: |mut LiveSpan| -> bool from {}) -> bool needs { ActiveSpan } {
     let ctx = if span is .Some(given) { given } else { current_span(c) ?? return false }
+    // The caller's, also when that is this program: its span is not the one of this request.
+    if ctx.is_remote { return false }
     let key = live_key(ctx.trace_id, ctx.span_id)
     c.traces.with { mut s =>
         let .Some(live) = s.live.remove(key) else { return false }
