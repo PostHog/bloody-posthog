@@ -551,7 +551,10 @@ test "in a batch each request keeps its headers for its own origin, and the resu
         let _ = c.shutdown()
         let requests = http.ClientStubCtrl.requests()
         assert urls == "https://a.test/ https://b.test/ https://c.test/ https://a.test/"
-        assert requests.len() == 7
+        // Each with its redirects, in the order of the batch.
+        assert [r.url.clone() for r in requests] == [
+            "https://a.test/", "https://b.test/moved", "https://b.test/", "https://c.test/", "https://c.test/moved", "https://a.test/", "https://b.test/moved",
+        ]
         for i in 0..7u64 {
             let ids = tracing_of(i)
             if requests[i].url.contains("b.test") { assert ids == "|||" }

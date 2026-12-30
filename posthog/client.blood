@@ -22,6 +22,8 @@ priv struct State {
     outside: Vec<u64> = [],
     /// The records that layers of this client are passing to the log underneath now.
     passing: Vec<Passing> = [],
+    /// The tasks whose `Request` layers are asking the log underneath to begin a span now.
+    opening: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
     /// Events that PostHog accepted, and events lost while sending, since the client was made.

@@ -483,3 +483,40 @@ test "an inner request does not take over the session or the tracestate of the o
         }
     }
 }
+
+priv fn outer_with_task(c: Client) needs { Services, std.Log, std.tasks.Tasks } {
+    let (opened, logged) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
+    provide { Request(c, distinct_id: "outer") } {
+        scope {
+            let task = fork {
+                opened.acquire(1)
+                std.Log.info("outer task")
+                logged.release(1)
+            }
+            inner_with_span(c, opened, logged)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn inner_with_span(c: Client, opened: std.sync.Semaphore, logged: std.sync.Semaphore) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "inner") } {
+        std.Log.with_span("inner") {
+            opened.release(1)
+            logged.acquire(1)
+        }
+    }
+}
+
+test "a task of the outer request is not in the span of the inner one" {
+    provide { Test, std.Log.Null } {
+        for traces in [Option<TracesConfig>.Some(TracesConfig {}), .None] {
+            let before = Test.logs().len()
+            let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: traces.clone())
+            outer_with_task(c)
+            let _ = c.shutdown()
+            let log = Test.logs()[before].clone()
+            assert log.body == "outer task" && log.trace_id == "" && log.attribute(DISTINCT_ID) == .Some(text_value("outer"))
+        }
+    }
+}

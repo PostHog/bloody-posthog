@@ -53,11 +53,14 @@ pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend,
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let outer = if parent is .Some { parent } else { active_span(client.spans, span_of_request(root, context)) }
+        let is_forwarded = begin_opening(client)
         // Without tracing a span still gives its records and exceptions the same ids, as in `Logs`.
         let open = if tracing(client) is .Some { record_span(client, level, target, outer, name, fields, context, true) }
             else { open_span(client, level, target, outer, name, fields) }
+        end_opening(client)
         let begun = open?
-        if std.tasks.job_id() == owner { root.with { mut r => if r.span is .None { r.span = .Some(begun.ctx) } } }
+        // That of a request inside this one is not where the tasks of this one belong.
+        if !is_forwarded && std.tasks.job_id() == owner { root.with { mut r => if r.span is .None { r.span = .Some(begun.ctx) } } }
         .Some(move begun)
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
@@ -80,6 +83,22 @@ priv fn enter_request(c: Client, context: TracingContext) -> u64 {
 
 priv fn leave_request(c: Client, context: TracingContext) {
     if context.trace is .Some(ctx) { let _ = pop_span(c.spans, ctx) }
+}
+
+/// Notes that a request asks the log underneath to begin a span. Returns whether one inside it of the
+/// same client does so already, on this task.
+priv fn begin_opening(c: Client) -> bool {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        let is_forwarded = s.opening.contains(job)
+        s.opening.push(job)
+        is_forwarded
+    }
+}
+
+priv fn end_opening(c: Client) {
+    let job = std.tasks.job_id()
+    c.state.with { mut s => if s.opening.find_index({ id => id == job }) is .Some(i) { let _ = s.opening.try_remove(i) } }
 }
 
 /// The span that a task of the request is in while it has none open itself.
