@@ -4,12 +4,12 @@ priv const MAX_FRAMES: u64 = 128
 
 /// What a native `main` provides instead of `posthog.Live`: the same, with stack traces for
 /// errors and what `posthog.supervise` needs to report crashes.
-pub bundle Live = { http.Client.Host, tls.Unaudited, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Posix, Ucrt }
+pub bundle Live = { http.Client.Host, tls.Unaudited, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Dyld, Glibc, Kernel32, Posix, Ucrt }
 
 /// Like `posthog.Test`, with the running program's real stack traces where supported.
 /// Read captured errors with `posthog.Test.events_named("$$exception")`; nothing is sent.
 pub bundle Test = {
-    posthog.TestControl.Memory, posthog.BeforeSend.None, posthog.OsInfo.None, StackTrace, Dyld, Glibc,
+    posthog.TestControl.Memory, posthog.BeforeSend.None, posthog.OsInfo.None, StackTrace, Dyld, Glibc, Kernel32,
     std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
 }
 
@@ -31,6 +31,16 @@ priv shareable extern service Glibc {
     fn copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
 }
 
+/// The Windows calls behind `StackTrace`.
+@target(os: "windows")
+priv shareable extern service Kernel32 {
+    fn backtrace(skip: u32, count: u32, @ptr mut out: [u64], @ptr hash: Option<[u32]>) -> u16 = "RtlCaptureStackBackTrace";
+    /// Where the module with this name is loaded, or without one the program itself.
+    fn module(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW";
+    /// Unlike `memcpy`, it fails instead of crashing where nothing is mapped.
+    fn read(process: u64, from: u64, @ptr mut out: [u8], count: u64, @ptr copied: Option<[u64]>) -> i32 = "ReadProcessMemory";
+}
+
 /// The call behind `Environment`.
 @target(os: "macos", os: "linux")
 priv shareable extern service Posix {
@@ -43,16 +53,18 @@ priv shareable extern service Ucrt {
     fn put(@ptr name: [u8], @ptr value: [u8]) -> i32 = "_putenv_s";
 }
 
-/// Reads the call stack on macOS and Linux, and has no frames elsewhere.
-pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs } {
+/// Reads the call stack on macOS, Linux and Windows, and has no frames elsewhere.
+pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, Kernel32, std.sys.Fs } {
     fn addresses() -> Vec<u64> {
         if std.os.target() is .MacOs { macos_addresses() }
         else if std.os.target() is .Linux { linux_addresses() }
+        else if std.os.target() is .Windows { windows_addresses() }
         else { [] }
     }
     fn image() -> Option<posthog.BinaryImage> {
         if std.os.target() is .MacOs { macos_image() }
         else if std.os.target() is .Linux { linux_image() }
+        else if std.os.target() is .Windows { windows_image() }
         else { .None }
     }
     fn program_image(pid: u32) -> Option<posthog.BinaryImage> {
@@ -127,6 +139,30 @@ priv fn linux_memory(from: u64, count: u64) -> Vec<u8> needs { Glibc } {
     out
 }
 
+/// The calls are found through the unwind tables, which Blood adds to every Windows build.
+priv fn windows_addresses() -> Vec<u64> needs { Kernel32 } {
+    let found = Vec.filled<u64>(MAX_FRAMES, 0)
+    let count = Kernel32.backtrace(0, MAX_FRAMES.to_u32(), mut found.view_of_mut(), .None)
+    found.truncate(count.to_u64())
+    found
+}
+
+priv fn windows_image() -> Option<posthog.BinaryImage> needs { Kernel32 } {
+    let base = Kernel32.module(.None)
+    if base == 0 { return .None }
+    read_pe(base) { from, count => windows_memory(from, count) }
+}
+
+/// What `GetCurrentProcess` returns.
+priv const THIS_PROCESS: u64 = std.u64.MAX
+
+/// Nothing, unless all of it can be read.
+priv fn windows_memory(from: u64, count: u64) -> Vec<u8> needs { Kernel32 } {
+    let out = Vec.filled<u8>(count, 0)
+    if Kernel32.read(THIS_PROCESS, from, mut out.view_of_mut(), count, .None) == 0 { return [] }
+    out
+}
+
 /// Reads the UUID and the `__TEXT` segment from a 64-bit Mach-O's load commands.
 priv fn read_mach_o(header: [u8], commands: [u8], load_address: u64) -> Option<posthog.BinaryImage> {
     let debug_id = ""
@@ -146,6 +182,61 @@ priv fn read_mach_o(header: [u8], commands: [u8], load_address: u64) -> Option<p
     if debug_id.is_empty() { return .None }
     let arch = if std.bytes.load_u32_le(header, 4) == 0x0100000c { "arm64" } else { "x86_64" }
     .Some(posthog.BinaryImage { format: "macho", debug_id, load_address, link_address, size, arch })
+}
+
+/// Windows maps at least a page of headers, and linkers put them at its start.
+priv const PE_HEADER_LIMIT: u64 = 4096
+/// Up to the debug directory, the seventh of the data directories.
+priv const PE_OPTIONAL_BYTES: u64 = 168
+priv const DEBUG_ENTRY_BYTES: u64 = 28
+/// Linkers write fewer than ten.
+priv const MAX_DEBUG_ENTRIES: u64 = 64
+priv const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2
+/// `RSDS`, the GUID and the age. The path of the PDB file follows, and is never read.
+priv const CODEVIEW_BYTES: u64 = 24
+
+/// Reads the headers of a 64-bit PE that is loaded at `load_address`, and the id of its PDB file.
+/// `read` returns the bytes at an address, or fewer when it cannot.
+priv fn read_pe(load_address: u64, read: (u64, u64) -> Vec<u8>) -> Option<posthog.BinaryImage> {
+    let headers = read(load_address, PE_HEADER_LIMIT)
+    if headers.len() < 64 || std.bytes.load_u16_le(headers, 0) != 0x5a4d { return .None } // MZ
+    let at = std.bytes.load_u32_le(headers, 60).to_u64()
+    let optional = at + 24
+    if optional + PE_OPTIONAL_BYTES > headers.len() || std.bytes.load_u32_le(headers, at) != 0x4550 { return .None } // PE
+    let arch = match std.bytes.load_u16_le(headers, at + 4) {
+        0x8664 => "x86_64",
+        0xaa64 => "arm64",
+        _ => return .None,
+    }
+    // PE32+, with at least seven data directories.
+    if std.bytes.load_u16_le(headers, at + 20).to_u64() < PE_OPTIONAL_BYTES || std.bytes.load_u16_le(headers, optional) != 0x20b
+        || std.bytes.load_u32_le(headers, optional + 108) < 7 { return .None }
+    let size = std.bytes.load_u32_le(headers, optional + 56).to_u64()
+    if size == 0 || load_address > std.u64.MAX - size { return .None }
+    let directory = std.bytes.load_u32_le(headers, optional + 160).to_u64()
+    let entries = std.num.min(std.bytes.load_u32_le(headers, optional + 164).to_u64() / DEBUG_ENTRY_BYTES, MAX_DEBUG_ENTRIES)
+    if directory == 0 || entries == 0 || directory + entries * DEBUG_ENTRY_BYTES > size { return .None }
+    let debug = read(load_address + directory, entries * DEBUG_ENTRY_BYTES)
+    for i in 0..debug.len() / DEBUG_ENTRY_BYTES {
+        let entry = i * DEBUG_ENTRY_BYTES
+        let record = std.bytes.load_u32_le(debug, entry + 20).to_u64()
+        if std.bytes.load_u32_le(debug, entry + 12) != IMAGE_DEBUG_TYPE_CODEVIEW || record == 0
+            || std.bytes.load_u32_le(debug, entry + 16).to_u64() < CODEVIEW_BYTES || record + CODEVIEW_BYTES > size { continue }
+        if pdb_debug_id(read(load_address + record, CODEVIEW_BYTES)) is .Some(debug_id) {
+            return .Some(posthog.BinaryImage {
+                format: "pe", debug_id: debug_id.clone(), load_address, link_address: std.bytes.load_u64_le(headers, optional + 24), size, arch,
+            })
+        }
+    }
+    .None
+}
+
+/// The id of a PDB file: its GUID, and its age in hexadecimal unless that is 0.
+priv fn pdb_debug_id(record: [u8]) -> Option<str> {
+    if record.len() < CODEVIEW_BYTES || std.bytes.cmp(record[..4], b"RSDS") != .Equal { return .None }
+    let guid = guid_text(record[4..20])
+    let age = std.bytes.load_u32_le(record, 20).to_u64()
+    .Some(if age == 0 { guid } else { "$guid-${std.text.fmt_hex_u64(age, 1)}" })
 }
 
 priv const PROGRAM_HEADER_BYTES: u64 = 56
@@ -206,11 +297,15 @@ priv fn read_build_id(notes: [u8]) -> Vec<u8> {
     []
 }
 
-/// The id debug symbols are uploaded under: the build id's first 16 bytes as a GUID, whose
-/// first three fields are little-endian.
+/// The id debug symbols are uploaded under: the build id's first 16 bytes as a GUID.
 priv fn elf_debug_id(build_id: [u8]) -> str {
     let bytes = Vec.filled<u8>(16, 0)
     for i in 0..std.num.min(build_id.len(), 16) { bytes[i] = build_id[i] }
+    guid_text(bytes)
+}
+
+/// Sixteen bytes as a lowercase UUID. The first three fields of a GUID are little-endian.
+priv fn guid_text(bytes: [u8]) -> str {
     let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
     let swapped = [bytes[i] for i in order]
     std.text.ascii_lower_str(uuid_text(swapped))

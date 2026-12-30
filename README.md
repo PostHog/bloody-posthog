@@ -632,7 +632,7 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 
 `--include-source` also uploads the source files, so that PostHog shows the code around each line. Symbols belong to one exact build: release the binary that this command made.
 
-Without `--symbols`, Linux builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
+Without `--symbols`, Linux and Windows builds have no id to match symbols by, so their errors are reported without a stack trace and their traps with only the function that trapped. After uploading, you can `strip` a Linux program: it keeps its id.
 
 Stack traces with uploaded symbols work on macOS and on Linux, with glibc or musl (Alpine), with `posthog.native.Live`.
 
@@ -640,8 +640,11 @@ Stack traces with uploaded symbols work on macOS and on Linux, with glibc or mus
 
 Only error tracking is limited on Windows:
 
-- Caught errors are reported with their type and message, but without a stack trace. Blood writes Windows debug symbols as PDB files, which PostHog cannot read yet.
-- `supervise` and `posthog-supervise` report traps, crashes and uncaught failures, but with only the frames that have a name: the function that trapped, and in a program built with `--symbols` and run next to its PDB file, those that led to it. Uploaded symbols are not used.
+- PostHog cannot read PDB files yet, which is where Blood puts the debug symbols of a Windows build. There is nothing to upload.
+- In a program built with `--symbols`, caught errors have a stack trace of addresses, and the id of the PDB file that names them. Until PostHog can read that file, it shows the addresses only. Without `--symbols`, caught errors have their type and message.
+- The PDB files of Blood 0.0.27 have the names of functions, but no source files or lines.
+- `supervise` reports traps, crashes and uncaught failures. A trap has its function, file and line. A program built with `--symbols` also sends the addresses of the functions that led to it, with their names when it runs next to its PDB file.
+- `posthog-supervise` reports only the frames that have a name, because it does not look up where Windows loaded the program.
 - A crash has the name of its exception, such as `EXCEPTION_ACCESS_VIOLATION`, and the status 101 that Blood gives it. A program that Windows ends without an exception handler, such as for a corrupted heap, has the status 128 plus the closest signal.
 - Windows has no signals to pass on. Ending the first copy ends the second too, and Ctrl-C reaches both.
 

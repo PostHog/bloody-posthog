@@ -1,6 +1,6 @@
 # posthog.native
 
-Stack traces for errors on macOS and Linux, and crash reports on macOS, Linux and Windows, for the `posthog` package. It calls into the operating system, so it needs `allow_ffi`.
+Stack traces for errors and crash reports on macOS, Linux and Windows, for the `posthog` package. It calls into the operating system, so it needs `allow_ffi`.
 
 This is version 0.14.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.14.0#readme>.
 

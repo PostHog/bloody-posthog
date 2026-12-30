@@ -1,9 +1,11 @@
 // Runs scripts/supervise as a real process and checks what `supervise` reports.
 // Usage: node scripts/test-supervise.mjs <supervised executable> <posthog-supervise executable> [--oom]
 // `--oom` runs out of memory in services with a limit, which takes Linux, systemd and sudo.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { resolve as resolvePath } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 
 const events = [];
 let refusals = 0;
@@ -67,6 +69,36 @@ function check(name, passed, seen) {
   console.log(`${passed ? "✓" : "✗"} ${name}${passed ? "" : `: ${JSON.stringify(seen)}`}`);
 }
 
+/** Where the record of the PDB file is in a Windows program: `RSDS`, a GUID and an age. */
+function pdbRecord(program) {
+  for (let at = program.indexOf("RSDS"); at >= 0; at = program.indexOf("RSDS", at + 1)) {
+    if (/^[^\0]+\.pdb\0/i.test(program.toString("latin1", at + 24, at + 24 + 260))) return at;
+  }
+  throw new Error("the program names no PDB file");
+}
+
+/** Checks that the addresses are those of the program's own functions, by the PDB file next to it. */
+function checkWindowsStack(name, event) {
+  const program = readFileSync(process.argv[2]);
+  const at = pdbRecord(program);
+  const guid = [[3, 2, 1, 0], [5, 4], [7, 6], [8, 9], [10, 11, 12, 13, 14, 15]]
+    .map((group) => group.map((i) => program.toString("hex", at + 4 + i, at + 5 + i)).join("")).join("-");
+  const [image, ...others] = event?.properties.$debug_images ?? [];
+  check(`${name}: the debug image is that of the program`, others.length === 0 && image?.type === "pe" && image.arch === "x86_64" &&
+    image.debug_id === `${guid}-${program.readUInt32LE(at + 20).toString(16)}` &&
+    image.image_size === program.readUInt32LE(program.readUInt32LE(60) + 80), image);
+  const frames = event?.properties.$exception_list[0].stacktrace?.frames ?? [];
+  const base = BigInt(image?.image_addr ?? 0);
+  // As PostHog does, look up the call and not the address after it.
+  const offsets = frames.map((frame) => BigInt(frame.instruction_addr ?? 0) - base - 1n);
+  check(`${name}: every frame is inside the program`, frames.length > 1 && frames.every((frame) => frame.image_addr === image?.image_addr) &&
+    offsets.every((offset) => offset > 0n && offset < BigInt(image?.image_size ?? 0)), { image, frames });
+  const found = spawnSync("llvm-symbolizer", ["--relative-address", "--no-inlines", "--functions=linkage", `--obj=${process.argv[2]}`, ...offsets.map((offset) => `0x${offset.toString(16)}`)], { encoding: "utf8" });
+  const functions = (found.stdout ?? "").split(/\r?\n\r?\n/).filter(Boolean).map((block) => block.split(/\r?\n/)[0]);
+  console.log(`  ${image?.image_vmaddr} loaded at ${image?.image_addr}\n${(found.stdout ?? String(found.error)).replace(/^/gm, "    ")}`);
+  check(`${name}: the PDB file names the program's functions`, functions.length === frames.length && functions.some((f) => f.includes("supervised.")), { functions, error: String(found.error), stderr: found.stderr });
+}
+
 const cases = [
   ["ordinary", 7, null],
   ["trap", 101, ["bounds_check", "trap"]],
@@ -83,11 +115,12 @@ for (const [how, status, expected] of cases) {
     ? seen.exceptions.length === 1 && exception.type === expected[0] && exception.mechanism.type === expected[1] && !exception.mechanism.handled
     : seen.exceptions.length === 0, seen);
 }
-// Their frames are addresses, which PostHog resolves with the uploaded symbols. Windows has none.
+// Their frames are addresses, which PostHog resolves with the uploaded symbols.
 for (const [how, count] of [["caught", 1], ["caught-worker", 2]]) {
   const seen = await run(how);
-  check(`${how}: every exception is reported${windows ? "" : " with a stack"}`, seen.status === 0 && seen.exceptions.length === count &&
-    seen.exceptions.every((e) => e.mechanism.handled && (windows ? !e.stacktrace : e.stacktrace?.frames.length > 1)), seen);
+  check(`${how}: every exception is reported with a stack`, seen.status === 0 && seen.exceptions.length === count &&
+    seen.exceptions.every((e) => e.mechanism.handled && e.stacktrace?.frames.length > 1), seen);
+  if (windows) for (const event of events) checkWindowsStack(how, event);
 }
 for (const how of ["trap", "failure", "abort"]) {
   const seen = await run(how, [process.argv[2]], { WITH_CONTEXT: "yes" });
@@ -108,6 +141,28 @@ check("logout clears the person and steps", events.length === 1 && events[0].opt
   !("$exception_steps" in events[0].properties), events);
 await run("ordinary", [process.argv[2]], { WITH_CONTEXT: "yes" });
 check("ordinary exit discards crash context", events.length === 0, events);
+
+if (windows) {
+  for (const how of ["trap", "exception"]) {
+    await run(how);
+    checkWindowsStack(how, events[0]);
+  }
+  // Copies without the PDB file next to them, as users get. The second does not name one either.
+  const folder = mkdtempSync(join(tmpdir(), "supervised-"));
+  const [alone, unnamed] = ["alone.exe", "unnamed.exe"].map((name) => join(folder, name));
+  const program = readFileSync(process.argv[2]);
+  writeFileSync(alone, program);
+  program.write("none", pdbRecord(program));
+  writeFileSync(unnamed, program);
+  for (const how of ["caught", "trap"]) {
+    await run(how, [alone]);
+    checkWindowsStack(`${how} without the PDB file`, events[0]);
+    const seen = await run(how, [unnamed]);
+    check(`${how} without a PDB record: reported without addresses`, seen.exceptions.length === 1 && !events[0].properties.$debug_images &&
+      !JSON.stringify(seen.exceptions).includes("instruction_addr") && (how === "trap" || !seen.exceptions[0].stacktrace), events);
+  }
+  rmSync(folder, { recursive: true, force: true });
+}
 
 const early = await run("trap", [process.argv[2]], { EARLY: "starting up\n" });
 check("trap after early output: the stack is still reported", early.exceptions[0]?.stacktrace?.frames.length > 1 && !early.stderr.includes("posthog-supervised"), early);

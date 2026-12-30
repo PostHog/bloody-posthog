@@ -2,6 +2,11 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: on Windows, errors that a program built with `--symbols` captures have a stack trace with `posthog.native.Live`, and crash reports of `supervise` have the addresses of their frames. Both name the PDB file that belongs to the program. PostHog cannot read PDB files yet and shows only the addresses, so existing issues on Windows can be grouped anew. A program without `--symbols` reports errors as before.
+- Changed: `posthog.native.StackTrace` needs one more service on Windows. A `main` that provides `posthog.native.Live` does not change.
+
 ## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.

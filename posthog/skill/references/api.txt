@@ -4,7 +4,7 @@ For the whole documentation of one item: blood show --docs posthog.Client.captur
 native/stack_trace.blood:
   pub layer Environment: posthog.Environment needs { Posix, Ucrt }  // Removes environment variables on macOS, Linux and Windows, and does nothing elsewhere.
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
-  pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
+  pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, Kernel32, std.sys.Fs }  // Reads the call stack on macOS, Linux and Windows, and has no frames elsewhere.
   pub bundle Test  // Like `posthog.Test`, with the running program's real stack traces where supported.
 posthog/before_send.blood:
   pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
@@ -267,7 +267,7 @@ pub shareable service BeforeSend default BeforeSend.None {
 /// The running program's own binary, as its debug symbols identify it.
 @derive(Eq)
 pub struct BinaryImage {
-    /// `macho` or `elf`.
+    /// `macho`, `elf` or `pe`.
     pub format: str,
     pub debug_id: str,
     pub load_address: u64,
@@ -717,7 +717,7 @@ pub struct SpansReport {
 }
 
 /// Reads the call stack, for the stack traces of errors. `Live` has none: the `posthog.native`
-/// package reads them on macOS and Linux, and `posthog.native.Live` provides that.
+/// package reads them on macOS, Linux and Windows, and `posthog.native.Live` provides that.
 pub shareable service StackTrace default StackTrace.None {
     /// Return addresses, innermost first.
     fn addresses() -> Vec<u64>;
