@@ -8,7 +8,13 @@ const module = await WebAssembly.compile(await readFile(process.argv[2]));
 const host = "https://example.test";
 
 const batch = ["/i/v1/analytics/events", "/i/v1/logs", "/i/v1/traces"];
-const until = async (condition) => { while (!condition()) await new Promise((resolve) => setTimeout(resolve, 2)); };
+/** Gives up after a while, because polling for ever would keep a failed run from ending. */
+async function until(condition) {
+  for (const end = performance.now() + 3000; !condition();) {
+    assert.ok(performance.now() < end, `still not true: ${condition}`);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
 
 /** Answers every request once `held` is resolved, and records the paths. */
 function serve(t, { held = Promise.resolve() } = {}) {
