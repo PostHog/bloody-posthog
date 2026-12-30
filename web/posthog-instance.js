@@ -39,7 +39,7 @@ function pageOf(source) {
   let current;
   // A flag of somebody who signed in since the call was made is not this person's.
   const ofSamePerson = (read) => attempt((posthog) =>
-    (current?.distinctId && posthog.get_distinct_id() === current.distinctId ? json(read(posthog)) : undefined));
+    (current?.distinctId && isCapturing(posthog) && posthog.get_distinct_id() === current.distinctId ? json(read(posthog)) : undefined));
 
   return {
     snapshot: () => attempt((posthog) => {
@@ -96,8 +96,18 @@ export async function posthogInstance(module, options) {
 async function createInstance(module, { env, crashReports, captureCrash, posthogJs } = {}, { pooled = false } = {}) {
   const page = posthogJs ? pageOf(posthogJs) : undefined;
   if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
+  // The person of the call that runs, for the report of its trap.
+  let crashPerson;
+  function readCrashPerson() {
+    try {
+      const { distinctId } = crashReports || {};
+      return typeof distinctId === "function" ? distinctId() : distinctId;
+    } catch {
+      return undefined;
+    }
+  }
   if (crashReports) {
-    const report = crashReporter(crashReports === true ? {} : crashReports, env);
+    const report = crashReporter({ ...crashReports, distinctId: () => crashPerson }, env);
     captureCrash = async (...args) => {
       if (!page || page.capturing() === "1") await report(...args);
     };
@@ -154,7 +164,14 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
 
   // Runs `job` once the calls before it have ended, and sets the timers before the next one.
   function enqueue(job) {
-    const result = last.then(job).finally(schedule);
+    // Those who made the call, who may be others when its turn comes.
+    const context = page?.snapshot();
+    const person = readCrashPerson();
+    const result = last.then(() => {
+      page?.enter(context);
+      crashPerson = person;
+      return job();
+    }).finally(schedule);
     last = result.catch(() => {});
     return result;
   }
@@ -162,12 +179,7 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   /** Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
   async function call(name, ...args) {
     const values = args.map(snapshot);
-    // The person who made the call, who may be another one when its turn comes.
-    const context = page?.snapshot();
-    return enqueue(() => {
-      page?.enter(context);
-      return supervised(name, values);
-    });
+    return enqueue(() => supervised(name, values));
   }
 
   // Runs inside `posthog.web.keep`. 1 says that this host flushes the client.
@@ -201,8 +213,16 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
         clearTimeout(client.timer);
         const next = await host(NEXT, handle) >>> 0;
         if (next === INVALID) forget(handle);
-        if (next === INVALID || next === IDLE) continue;
-        client.timer = setTimeout(() => onTimer(handle), next);
+        const hasFlushed = client.hasFlushed;
+        client.hasFlushed = false;
+        if (next === INVALID || next === IDLE || client.isFlushing) continue;
+        // Calls that follow each other closely leave no time for a timer. But a flush that leaves
+        // its queue due must not repeat without one.
+        if (next === 0 && !hasFlushed) {
+          flushDue(handle, client);
+          continue;
+        }
+        client.timer = setTimeout(() => flushDue(handle, client), next);
         client.timer.unref?.();
       }
     } finally {
@@ -210,9 +230,12 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
     }
   }
 
-  function onTimer(handle) {
-    enqueue(async () => {
-      if (clients.has(handle)) await (own ? supervised("posthog_web_tick", [handle]) : host(FLUSH_DUE, handle));
+  function flushDue(handle, client) {
+    client.isFlushing = true;
+    enqueue(() => {
+      client.isFlushing = false;
+      client.hasFlushed = true;
+      return own ? supervised("posthog_web_tick", [handle]) : host(FLUSH_DUE, handle);
     }).catch((error) => {
       forget(handle);
       console.warn("PostHog background flush stopped", error);

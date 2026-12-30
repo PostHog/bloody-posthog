@@ -66,12 +66,21 @@ test("a full queue is sent at once, but capture does not wait for it", { timeout
   const app = await posthogInstance(module);
   const id = await app.call("ph_connect", host, 2, 60_000);
   await app.call("ph_capture", id);
-  await app.call("ph_capture", id);
-  assert.deepEqual(requests, []);
+  // Would wait for ever if it waited for the request.
+  assert.equal(await app.call("ph_capture", id), 1);
   await until(() => requests.length);
   release.resolve();
   assert.equal(await app.shutdown(), true);
   assert.equal(requests[0], batch[0]);
+});
+
+test("captures without a pause do not keep a full queue from being sent", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 2, 60_000);
+  for (let i = 0; i < 20; i++) await app.call("ph_capture", id);
+  assert.ok(requests.filter((path) => path === batch[0]).length >= 5);
+  assert.equal(await app.shutdown(), true);
 });
 
 test("an outage is left time to pass by the timer", { timeout: 5000 }, async (t) => {
@@ -189,14 +198,17 @@ test("a hidden page flushes with keepalive", { timeout: 5000 }, async (t) => {
 
 test("a trap loses the kept clients and their timers", { timeout: 5000 }, async (t) => {
   const requests = serve(t);
+  const warn = t.mock.method(console, "warn", () => {});
   const app = await posthogInstance(module);
   const id = await app.call("ph_connect", host, 100, 10);
+  await app.call("ph_capture", id);
   const captured = app.call("ph_capture", id);
   const trap = app.call("run_case", "trap", "");
   await captured;
   await assert.rejects(trap, WebAssembly.RuntimeError);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(requests, []);
+  assert.equal(warn.mock.calls.filter(({ arguments: [text] }) => /flush/.test(text)).length, 0);
   assert.equal(await app.flush(), false);
   assert.equal(await app.shutdown(), false);
 });
@@ -368,7 +380,19 @@ test("consent that comes after a call is not for that call", async (t) => {
   const js = fakePosthogJs({ capturing: false });
   assert.deepEqual((await runPage(t, js, { meanwhile: () => { js.capturing = true; } })).events, []);
   const later = fakePosthogJs();
-  assert.deepEqual((await runPage(t, later, { meanwhile: () => { later.capturing = false; } })).events, []);
+  const { enabled, events } = await runPage(t, later, { meanwhile: () => { later.capturing = false; } });
+  assert.deepEqual([enabled, events, later.reads], [0, [], []]);
+});
+
+test("a trap belongs to the person who made the call", async (t) => {
+  const people = [];
+  t.mock.method(globalThis, "fetch", async (_, { body }) => { people.push(JSON.parse(body).batch[0].distinct_id); return new Response("{}"); });
+  let person = "user-1";
+  const app = await posthogInstance(module, { crashReports: { projectToken: "phc_test", distinctId: () => person } });
+  const trap = app.call("run_case", "trap", "");
+  person = "user-2";
+  await assert.rejects(trap, WebAssembly.RuntimeError);
+  assert.deepEqual(people, ["user-1"]);
 });
 
 test("the loader reports no trap of a person who opted out", async (t) => {

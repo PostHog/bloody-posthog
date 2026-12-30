@@ -883,7 +883,7 @@ The instance flushes a kept client by itself, as `run` does in native programs: 
 - A handle belongs to one instance. Never accept one from a user. `keep` returns zero if it could not reserve a slot.
 - `app.background(handle, 5000)` sets one interval for events, logs and spans, in milliseconds, instead of those of the client.
 
-Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these, and `app.flush()` says only whether the queues are empty.
+Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these, `app.flush()` says only whether the queues are empty, and events, logs and spans are sent together when the first of them is due.
 
 ### Together with posthog-js
 
@@ -971,11 +971,11 @@ const app = await posthogInstance(module, {
 });
 ```
 
-`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. Without it the report has no person. The host needs `https://`, except on the same machine. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
+`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. It is read when a call is made. Without it the report has no person. The host needs `https://`, except on the same machine. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
 
 Build with `--symbols` for the functions of the trap. A release build without it has no names, and the report then has only the kind of trap. It makes the module about a tenth larger.
 
-To report through a client of your own, such as an initialized `posthog-js`, pass `captureCrash` instead:
+To report through a client of your own, such as an initialized `posthog-js`, pass `captureCrash` instead. It gets every trap, also with `posthogJs`: that client decides about consent.
 
 ```js
 const app = await posthogInstance(module, {
