@@ -10,10 +10,22 @@ function snapshot(value) {
   throw new TypeError("expected a scalar, string or Uint8Array for a Blood argument");
 }
 
+// The operations of `posthog_web_host`, and the answers of NEXT that are not a time in milliseconds.
+const NEXT = 1;
+const FLUSH_DUE = 2;
+const FLUSH = 3;
+const SHUTDOWN = 4;
+const IDLE = 0xffffffff;
+const INVALID = 0xfffffffe;
+
 /**
- * Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this
- * instance take turns, including allocation and cleanup: even the allocator must not enter a
- * suspended Blood stack.
+ * Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`.
+ * Calls on this instance take turns, including allocation and cleanup: even the allocator must not
+ * enter a suspended Blood stack.
+ *
+ * A client that an export passes to `posthog.web.keep` is flushed in the background, at its own
+ * `flush_interval_ms`, when a queue is full and when the page is hidden. Without queued events there
+ * is no timer, and one does not keep Node running.
  *
  * `env` has the variables that native programs read from the environment, such as
  * `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after
@@ -28,12 +40,14 @@ export async function posthogInstance(module, { env, crashReports, captureCrash 
     throw new TypeError("expected a host capture function");
   }
   let app;
-  const posthog = posthogAsync(() => app.memory, { env });
+  const posthog = posthogAsync(() => app.memory, { env, keep });
   checkImports(module, posthog.imports);
   app = (await WebAssembly.instantiate(module, { env: posthog.imports })).exports;
   app.__wasm_call_ctors?.();
   let last = Promise.resolve();
   let trapped = false;
+  // The kept clients by handle, each with its timer.
+  const clients = new Map();
 
   async function invoke(name, values) {
     if (trapped) throw new Error("a Blood export trapped; create a new instance");
@@ -68,48 +82,126 @@ export async function posthogInstance(module, { env, crashReports, captureCrash 
     }
   }
 
-  /** Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
-  async function call(name, ...args) {
-    const values = args.map(snapshot);
-    const result = last.then(() => {
-      if (!captureCrash || trapped) return invoke(name, values);
-      return superviseWasm(app, () => invoke(name, values), captureCrash);
-    });
+  const supervised = (name, values) => captureCrash && !trapped
+    ? superviseWasm(app, () => invoke(name, values), captureCrash)
+    : invoke(name, values);
+
+  // Runs `job` once the calls before it have ended, and sets the timers before the next one.
+  function enqueue(job) {
+    const result = last.then(job).finally(schedule);
     last = result.catch(() => {});
     return result;
   }
 
-  const active = new Set();
-
-  /** Flush a client returned by posthog.web.keep every `intervalMs`, and return `{ shutdown }`, which drains and releases it. */
-  function background(handle, intervalMs = 5000) {
-    if (typeof handle !== "bigint" || !handle) throw new TypeError("expected a live Blood client handle");
-    if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 0x7fffffff) {
-      throw new RangeError("expected a positive timer interval in milliseconds");
-    }
-    if (typeof app.posthog_web_tick !== "function" || typeof app.posthog_web_shutdown !== "function") {
-      throw new Error("export posthog_web_tick and posthog_web_shutdown for background flushing");
-    }
-    if (active.has(handle)) throw new Error("this client already has a timer");
-    active.add(handle);
-    let closing;
-    let timer = setTimeout(tick, intervalMs);
-    async function tick() {
-      try {
-        if (!await call("posthog_web_tick", handle)) throw new Error("invalid Blood client handle");
-        if (!closing) timer = setTimeout(tick, intervalMs);
-      } catch (error) {
-        active.delete(handle);
-        console.warn("PostHog background flush stopped", error);
-      }
-    }
-    function shutdown() {
-      clearTimeout(timer);
-      closing ??= call("posthog_web_shutdown", handle).then(Boolean).finally(() => active.delete(handle));
-      return closing;
-    }
-    return { shutdown };
+  /** Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
+  async function call(name, ...args) {
+    const values = args.map(snapshot);
+    return enqueue(() => supervised(name, values));
   }
 
-  return { call, background };
+  // Runs inside `posthog.web.keep`. 1 says that this host flushes the client.
+  function keep(handle) {
+    if (!clients.size) globalThis.document?.addEventListener("visibilitychange", onVisibility);
+    clients.set(handle, {});
+    return 1;
+  }
+
+  function forget(handle) {
+    clearTimeout(clients.get(handle)?.timer);
+    clients.delete(handle);
+    if (!clients.size) globalThis.document?.removeEventListener("visibilitychange", onVisibility);
+  }
+
+  function onVisibility() {
+    if (document.visibilityState === "hidden") flush().catch(() => {});
+  }
+
+  // Only between calls: while one is suspended, nothing may enter the instance.
+  function nextMs(handle) {
+    try {
+      return app.posthog_web_host(NEXT, handle) >>> 0;
+    } catch {
+      trapped = true;
+      return INVALID;
+    }
+  }
+
+  function schedule() {
+    for (const [handle, client] of [...clients]) {
+      if (trapped) {
+        forget(handle);
+        continue;
+      }
+      if (client.closing) continue;
+      clearTimeout(client.timer);
+      const next = nextMs(handle);
+      if (next === INVALID) forget(handle);
+      else if (next === IDLE) client.flushAt = undefined;
+      else {
+        let delay = next;
+        if (client.intervalMs) {
+          client.flushAt ??= performance.now() + client.intervalMs;
+          delay = Math.min(next, Math.max(0, client.flushAt - performance.now()));
+        }
+        client.timer = setTimeout(() => onTimer(handle, client), delay);
+        client.timer.unref?.();
+      }
+    }
+  }
+
+  function onTimer(handle, client) {
+    client.flushAt = undefined;
+    enqueue(() => operate(client.intervalMs ? FLUSH : FLUSH_DUE, handle)).catch((error) => {
+      forget(handle);
+      console.warn("PostHog background flush stopped", error);
+    });
+  }
+
+  // A program with a Reporter of its own exports the two functions that provide it.
+  const own = typeof app.posthog_web_tick === "function" && typeof app.posthog_web_shutdown === "function";
+  function operate(op, handle) {
+    if (!own) return supervised("posthog_web_host", [op, handle]);
+    return supervised(op === SHUTDOWN ? "posthog_web_shutdown" : "posthog_web_tick", [handle]);
+  }
+
+  /** Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. An outage makes it wait for the next flush. */
+  async function flush() {
+    const open = [...clients].filter(([, client]) => !client.closing);
+    const sent = await Promise.all(open.map(([handle]) => enqueue(async () => {
+      if (!clients.has(handle) || clients.get(handle).closing) return true;
+      await operate(FLUSH, handle);
+      return nextMs(handle) === IDLE;
+    })));
+    return !trapped && sent.every(Boolean);
+  }
+
+  function close(handle, client) {
+    if (!client) return Promise.resolve(false);
+    clearTimeout(client.timer);
+    client.closing ??= enqueue(() => operate(SHUTDOWN, handle)).then(Boolean).finally(() => forget(handle));
+    return client.closing;
+  }
+
+  /** Send the rest of a kept client and release it, or of all of them without `handle`. Returns a promise of whether everything arrived. */
+  async function shutdown(handle) {
+    const handles = handle === undefined ? [...clients.keys()] : [handle];
+    // A trap has lost what the clients had.
+    if (trapped) return false;
+    return (await Promise.all(handles.map((h) => close(h, clients.get(h))))).every(Boolean);
+  }
+
+  /** Flush a client that posthog.web.keep returned at least every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background. */
+  function background(handle, intervalMs) {
+    const client = typeof handle === "bigint" ? clients.get(handle) : undefined;
+    if (!client || client.closing) throw new TypeError("expected a live Blood client handle");
+    if (intervalMs !== undefined && (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 0x7fffffff)) {
+      throw new RangeError("expected a positive timer interval in milliseconds");
+    }
+    client.intervalMs = intervalMs;
+    client.flushAt = undefined;
+    enqueue(() => {});
+    return { shutdown: () => close(handle, client) };
+  }
+
+  return { call, flush, shutdown, background };
 }

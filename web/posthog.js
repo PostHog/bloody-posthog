@@ -53,7 +53,7 @@ const ASK_ENV = 1;
 
 /**
  * The imports that do not wait. `response` holds the latest response's encoded headers and body,
- * and `host` what the module may ask for: `{ env }`.
+ * and `host` what the module may ask for: `{ env, keep }`.
  */
 export function sharedImports(memory, response, host = {}) {
   const { view, text } = access(memory);
@@ -69,6 +69,7 @@ export function sharedImports(memory, response, host = {}) {
       answer = new TextEncoder().encode(found);
       return answer.length;
     },
+    posthog_web_keep: (handle) => host.keep?.(handle) ?? 0,
     posthog_web_answer: (pointer, length) => view(pointer, length).set(answer),
     posthog_web_monotonic_ns: () => BigInt(Math.round(performance.now() * 1e6)),
     posthog_web_wall_ms: () => BigInt(Date.now()),

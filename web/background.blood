@@ -1,22 +1,78 @@
 namespace posthog.web
 
-/// Transfers a client to the JavaScript host. Return the handle to `app.background`, whose
-/// `shutdown` consumes it. Zero means no slot was available and the client was shut down.
+/// What the host answers when a client is kept.
+priv const KEEP_UNDRIVEN: u32 = 0
+priv const KEEP_REFUSED: u32 = 2
+
+/// The operations of `posthog_web_host`. The numbers are in `posthog-instance.js` too.
+priv const OP_NEXT: u32 = 1
+priv const OP_FLUSH_DUE: u32 = 2
+priv const OP_FLUSH: u32 = 3
+priv const OP_SHUTDOWN: u32 = 4
+
+/// Answers of `OP_NEXT` that are not a time.
+priv const IDLE: u32 = 0xffff_ffff
+priv const INVALID: u32 = 0xffff_fffe
+/// The longest time that JavaScript's timers take.
+priv const MAX_TIMER_MS: u64 = 0x7fff_ffff
+
+/// Keeps a client between calls. An instance of `posthogInstance` then flushes it in the
+/// background, at the client's own intervals, and `capture` does not wait for the network. Return
+/// the handle to JavaScript, whose `app.shutdown(handle)` sends the rest and releases the client.
 /// Borrow it in other exports with `std.hot.try_with_box<posthog.Client, R>`.
-pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services } {
+///
+/// Zero means that the client was shut down instead, because no slot was free or the host cannot
+/// keep clients, as in a `posthogPool`. Under the other loaders nothing flushes in the background:
+/// `capture` sends a full queue, and `tick` and `shutdown` do the rest.
+pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services, Browser } {
     match std.hot.try_box_new(move client) {
-        .Ok(handle) => handle,
+        .Ok(handle) => {
+            let answer = Browser.keep(handle)
+            if answer == KEEP_REFUSED {
+                let _ = shutdown(handle)
+                return 0
+            }
+            if answer != KEEP_UNDRIVEN { let _ = std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.start_host_flush() }) }
+            handle
+        },
         .Err(unused) => { let _ = unused.shutdown(); 0 },
     }
 }
 
-/// Flush a live handle from the host timer. Returns false if the handle is invalid or busy.
+/// Sends what a kept client has queued. Returns false if the handle is invalid or busy.
+///
+/// The loader needs no export for this. One named `posthog_web_tick`, together with one for
+/// `shutdown` named `posthog_web_shutdown`, makes it flush with the layers that these provide,
+/// such as a `posthog.Reporter` of your own.
 pub fn tick(handle: u64) -> bool needs { posthog.Services } {
     std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.flush_background() }).is_some()
 }
 
-/// Consume a handle from the host and report whether the last flush was complete.
+/// Consumes a handle, and reports whether everything was sent. JavaScript calls it through
+/// `app.shutdown(handle)`.
 pub fn shutdown(handle: u64) -> bool needs { posthog.Services } {
     let .Some(client) = std.hot.try_box_into_inner<posthog.Client>(handle) else { return false }
     client.shutdown().is_complete()
+}
+
+/// What `posthog-instance.js` calls to flush and release kept clients. The one export of this
+/// package, so that `allow_callbacks` stays the same when it learns more.
+@export("posthog_web_host")
+pub fn host(op: u32, handle: u64) -> u32 needs { Browser } {
+    provide { HostServices } {
+        match op {
+            OP_NEXT => std.hot.try_with_box<posthog.Client, u32>(handle, { client => next_ms(client) }) ?? INVALID,
+            OP_FLUSH_DUE => done(std.hot.try_with_box<posthog.Client, ()>(handle, { client => client.flush_due() }).is_some()),
+            OP_FLUSH => done(tick(handle)),
+            OP_SHUTDOWN => done(shutdown(handle)),
+            _ => 0,
+        }
+    }
+}
+
+priv fn done(ok: bool) -> u32 { if ok { 1 } else { 0 } }
+
+priv fn next_ms(client: posthog.Client) -> u32 needs { std.sys.Clock } {
+    let .Some(ms) = client.next_flush_ms() else { return IDLE }
+    std.num.min(ms, MAX_TIMER_MS).to_u32()
 }

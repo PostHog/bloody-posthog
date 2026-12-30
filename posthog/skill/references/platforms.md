@@ -27,10 +27,11 @@ Dep {
     source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
+    allow_callbacks: ["posthog_web_host"]
 }
 ```
 
-`allow_ffi` is for its calls into JavaScript. Do not add `posthog.native`.
+`allow_ffi` is for its calls into JavaScript, `allow_callbacks` for the one function that JavaScript calls to flush a kept client. Do not add `posthog.native`.
 
 Provide `posthog.web.Live` in each export, instead of `posthog.Live`, and name every export in `package.blood`: `ffi: Ffi { symbols: ["checkout"] }`. [example-web.md](example-web.md) has the whole module.
 
@@ -82,7 +83,7 @@ await checkout(42);
 
 ### What is different
 
-- `run` and `with_background_flush` have no timer. For periodic sends with `posthogInstance`, export `posthog.web.tick` and `posthog.web.shutdown` via wrappers named `posthog_web_tick` and `posthog_web_shutdown` in your program and `ffi.symbols`. Return `posthog.web.keep(move client)` from another export and use `const timer = app.background(handle, 5000)`. Borrow it with `std.hot.try_with_box<posthog.Client, bool>` in later exports on that instance. Call `await timer.shutdown()` to drain and release it before the page closes.
+- `run` and `with_background_flush` have no timer. **To keep a client between calls**, return `posthog.web.keep(move client)` from an export and borrow it in others with `std.hot.try_with_box<posthog.Client, bool>(handle, { client => .. }) ?? false`. The `posthogInstance` then flushes it at its `flush_interval_ms` and `flush_at`, and when the page is hidden. `capture` does not wait for the network. `await app.flush()` sends now, `await app.shutdown()` sends the rest and releases the client: call it before the program ends. On Cloudflare Workers use an instance for each request with `ctx.waitUntil(app.shutdown())`. Other loaders do not flush: call `client.shutdown()` in the export.
 - **There is no environment.** Pass the variables to the loader: `posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: token, POSTHOG_HOST: host } })`, also `POSTHOG_DEBUG`, `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `OTEL_SERVICE_NAME`. Others do not reach the module, so `process.env` is safe to pass. Or pass the token and host as arguments to `Client.new`. With neither it sends nothing. The runtime, client or server, is detected.
 - In a browser set `disable_geoip: false`, since requests come from the person's own address. On Node and other servers leave the default.
 - The project token is visible to visitors, which is fine for `phc_...` and never for `phx_...`.

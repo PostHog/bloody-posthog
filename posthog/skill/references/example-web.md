@@ -20,6 +20,7 @@ Package {
             source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
+            allow_callbacks: ["posthog_web_host"]
         }
     ]
     ffi: Ffi { symbols: ["checkout"] }

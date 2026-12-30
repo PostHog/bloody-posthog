@@ -751,10 +751,11 @@ Dep {
     source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
+    allow_callbacks: ["posthog_web_host"]
 }
 ```
 
-The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript. Provide `posthog.web.Live` instead of `posthog.Live`. Both targets need Clang and `wasm-ld` from LLVM 18 or later.
+The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript, and `allow_callbacks` for the function through which JavaScript flushes a client that you [keep between calls](#flushing-between-calls). Provide `posthog.web.Live` instead of `posthog.Live`. Both targets need Clang and `wasm-ld` from LLVM 18 or later.
 
 ### Freestanding WebAssembly
 
@@ -820,7 +821,7 @@ app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.mem
 
 ### Flushing between calls
 
-For a long-lived page with JSPI, keep the Blood client between calls. Name all four exports in `ffi.symbols`. The last two let the host flush and release the client:
+For a long-lived page or server with JSPI, keep the Blood client between calls. Pass it to `posthog.web.keep` in one export and borrow it in the others, all named in `ffi.symbols`:
 
 ```blood
 @export("connect_client")
@@ -838,27 +839,26 @@ pub fn track(handle: u64, user: [u8]) -> bool {
         }) ?? false
     }
 }
-
-@export("posthog_web_tick")
-pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
-
-@export("posthog_web_shutdown")
-pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
 ```
 
 ```js
 const handle = await app.call("connect_client", token);
-const timer = app.background(handle, 5000);
-try {
-    await app.call("track", handle, user);
-    // Keep using this client while the page is active.
-} finally {
-    const complete = await timer.shutdown();
-    if (!complete) console.warn("Not all events, logs and spans were sent");
-}
+await app.call("track", handle, user);
+// Before the program ends, or when it no longer needs the client:
+const complete = await app.shutdown();
+if (!complete) console.warn("Not all events, logs and spans were sent");
 ```
 
-The timer flushes events, logs and spans on the same instance, respecting retry delays. It uses its own interval in milliseconds (default 5000) instead of the SDK's flush intervals. A capture that reaches `flush_at` can still wait for the network. A handle belongs to one instance; never accept one from a user. `keep` returns zero if it could not reserve a slot, which `background` rejects. Await `shutdown` before the page closes: it stops the timer, drains the queues and releases the client. A browser can suspend timers or close the page before a send finishes.
+The instance flushes a kept client by itself, as `run` does in native programs: every `flush_interval_ms`, and at once when a queue reaches `flush_at`. `capture` does not wait for the network. When a page is hidden, the instance flushes too, since a page may be closed without another event. That is best effort: a browser may still end the page first, and a request over 60 kB does not outlive it.
+
+- `await app.flush()` sends now, and says whether everything arrived.
+- `await app.shutdown(handle)` sends the rest and releases one client. Without a handle it does so for all of them.
+- A timer runs only while something is queued, and does not keep Node running. Call `shutdown` before the process ends.
+- On Cloudflare Workers, timers end with the request, and one request may not wait for another. Use an instance for each request, and send after the response with `ctx.waitUntil(app.shutdown())`.
+- A handle belongs to one instance. Never accept one from a user. `keep` returns zero if it could not reserve a slot.
+- `app.background(handle, 5000)` sets one interval for events, logs and spans, in milliseconds, instead of those of the client.
+
+Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these.
 
 ### WASI Preview 1 on Node
 
@@ -897,7 +897,7 @@ await checkout(42);
 
 ### Differences from native programs
 
-- Use [a host timer](#flushing-between-calls) for periodic sends. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
+- Periodic sends need [a kept client](#flushing-between-calls). `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
 - Redirects are followed only within the same origin, except that a browser hides them from a page, where they fail, and follows them anywhere for a worker.
 - In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.

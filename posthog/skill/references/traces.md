@@ -87,7 +87,7 @@ fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errn
 |---|---|---|
 | `service_name`, `service_version`, `environment` | those of `LogsConfig` | set the name in one of the two, or as `OTEL_SERVICE_NAME`: PostHog groups by it |
 | `resource_attributes` | none | those of `LogsConfig` are added |
-| `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_export_batch_size` | 512 | the most spans in a request, and how many trigger a send |
 | `max_queue_size` | 2048 | **new** spans are dropped beyond it |
 | `max_live_spans` | 10000 | open at the same time. More are not sent |

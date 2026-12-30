@@ -84,13 +84,15 @@ function tag_of(found,    part) {
   sub(/".*/, "", part)
   return part
 }
-function dep(name, path, ffi,    found, line) {
+function dep(name, path, ffi, callback,    found, line) {
   found = block(package, "Dep", "name: \"" name "\"")
-  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.14.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") " }"
+  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.14.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") (callback != "" ? ", allow_callbacks: [\"" callback "\"]" : "") " }"
   if (found == "") { need("add to `deps` in package.blood", line); return }
   if (tag_of(found) != "" && installed != "" && tag_of(found) != installed) need("the `" name "` dependency needs the tag of `posthog`", "tag: \"" installed "\"")
   if (missing_caps(found, ALL)) need("the `" name "` dependency needs", caps_line(ALL))
   if (ffi && found !~ /allow_ffi: *true/) need("the `" name "` dependency needs", "allow_ffi: true")
+  # Blood asks for it only when the package is installed, not for a member of the same workspace.
+  if (callback != "" && tag_of(found) != "" && (!match(found, /allow_callbacks:[^]]*\]/) || index(substr(found, RSTART, RLENGTH), "\"" callback "\"") == 0)) need("the `" name "` dependency needs", "allow_callbacks: [\"" callback "\"]")
 }
 function grant(via, list,    found, line) {
   found = block(granted, "Grant", "via:[" via "]")
@@ -126,7 +128,7 @@ BEGIN {
   ARGV[1] = ""
   dep("posthog", "posthog", 0)
   if (block(package, "Dep", "name: \"posthog.native\"") != "") dep("posthog.native", "native", 1)
-  if (block(package, "Dep", "name: \"posthog.web\"") != "") dep("posthog.web", "web", 1)
+  if (block(package, "Dep", "name: \"posthog.web\"") != "") dep("posthog.web", "web", 1, "posthog_web_host")
   # Blood takes one grant for each package, through the dependency that the program names itself.
   # In a workspace another member may name http, and the grants then start there.
   if (block(package, "Dep", "name: \"http\"") != "" || member_has_http) via = "\"http\""

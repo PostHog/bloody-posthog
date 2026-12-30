@@ -7,36 +7,143 @@ import { posthogInstance } from "../web/posthog-instance.js";
 const module = await WebAssembly.compile(await readFile(process.argv[2]));
 const host = "https://example.test";
 
-test("the host timer drains a Blood queue and shutdown waits for a suspended flush", { timeout: 5000 }, async (t) => {
-  const app = await posthogInstance(module);
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
+const batch = ["/i/v1/analytics/events", "/i/v1/logs", "/i/v1/traces"];
+const until = async (condition) => { while (!condition()) await new Promise((resolve) => setTimeout(resolve, 2)); };
+
+/** Answers every request once `held` is resolved, and records the paths. */
+function serve(t, { held = Promise.resolve() } = {}) {
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url) => {
     requests.push(new URL(url).pathname);
-    if (requests.length === 1) {
-      started.resolve();
-      await release.promise;
-    }
+    await held;
     return new Response('{"results":{}}');
   });
-  const id = await app.call("ph_connect");
+  return requests;
+}
+
+test("a kept client flushes at its interval, and shutdown waits for a suspended flush", { timeout: 5000 }, async (t) => {
+  const app = await posthogInstance(module);
+  const release = Promise.withResolvers();
+  const requests = serve(t, { held: release.promise });
+  const id = await app.call("ph_connect", host, 100, 10);
   assert.equal(await app.call("ph_capture", id), 1);
   assert.deepEqual(requests, []);
-  assert.throws(() => app.background(0n), /handle/);
-  assert.throws(() => app.background(id, 0), /interval/);
-  const timer = app.background(id, 10);
-  assert.throws(() => app.background(id), /already/);
-  await started.promise;
+  await until(() => requests.length);
   const more = app.call("ph_capture", id);
-  const close = timer.shutdown();
-  assert.equal(timer.shutdown(), close);
+  const close = app.shutdown(id);
   release.resolve();
   assert.equal(await more, 1);
   assert.equal(await close, true);
-  const batch = ["/i/v1/analytics/events", "/i/v1/logs", "/i/v1/traces"];
   assert.deepEqual(requests, [...batch, ...batch]);
   assert.equal(await app.call("ph_capture", id), 0);
+  assert.equal(await app.shutdown(id), false);
+});
+
+test("a kept client has a timer only while something is queued", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const set = t.mock.method(globalThis, "setTimeout");
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 60_000);
+  assert.equal(set.mock.callCount(), 0);
+  await app.call("ph_capture", id);
+  assert.equal(set.mock.callCount(), 1);
+  assert.ok(set.mock.calls[0].arguments[1] > 59_000);
+  assert.equal(set.mock.calls[0].result.hasRef(), false);
+  assert.equal(await app.flush(), true);
+  assert.deepEqual(requests, batch);
+  assert.equal(set.mock.callCount(), 1);
+  assert.equal(set.mock.calls[0].result._destroyed, true);
+});
+
+test("a full queue is sent at once, but capture does not wait for it", { timeout: 5000 }, async (t) => {
+  const release = Promise.withResolvers();
+  const requests = serve(t, { held: release.promise });
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 2, 60_000);
+  await app.call("ph_capture", id);
+  await app.call("ph_capture", id);
+  assert.deepEqual(requests, []);
+  await until(() => requests.length);
+  release.resolve();
+  assert.equal(await app.shutdown(), true);
+  assert.equal(requests[0], batch[0]);
+});
+
+test("an outage is left time to pass, also by flush", { timeout: 5000 }, async (t) => {
+  const requests = [];
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(globalThis, "fetch", async (url) => { requests.push(url); throw new TypeError("offline"); });
+  const set = t.mock.method(globalThis, "setTimeout");
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 60_000);
+  await app.call("ph_capture", id);
+  assert.equal(await app.flush(), false);
+  const { length } = requests;
+  assert.ok(length > 0);
+  assert.equal(await app.flush(), false);
+  assert.equal(requests.length, length);
+  assert.ok(set.mock.calls.at(-1).arguments[1] > 1000);
+});
+
+test("background sets another interval", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 60_000);
+  assert.throws(() => app.background(0n), /handle/);
+  assert.throws(() => app.background(id, 0), /interval/);
+  const timer = app.background(id, 10);
+  await app.call("ph_capture", id);
+  await until(() => requests.length === 3);
+  assert.equal(timer.shutdown(), timer.shutdown());
+  assert.equal(await timer.shutdown(), true);
+  assert.throws(() => app.background(id), /handle/);
+});
+
+test("a program's own exports take the place of the package's", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const instantiate = WebAssembly.instantiate;
+  t.mock.method(WebAssembly, "instantiate", async (...args) => {
+    const { exports } = await instantiate(...args);
+    const next = (op, handle) => { assert.equal(op, 1); return exports.posthog_web_host(op, handle); };
+    return { exports: { ...exports, posthog_web_host: next, posthog_web_tick: exports.ph_tick, posthog_web_shutdown: exports.ph_shutdown } };
+  });
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 10);
+  await app.call("ph_capture", id);
+  await until(() => requests.length === 3);
+  await app.call("ph_capture", id);
+  assert.equal(await app.shutdown(), true);
+  assert.deepEqual(requests, [...batch, ...batch]);
+});
+
+test("a hidden page flushes with keepalive", { timeout: 5000 }, async (t) => {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  globalThis.document = page;
+  t.after(() => delete globalThis.document);
+  const kept = [];
+  t.mock.method(globalThis, "fetch", async (_, { keepalive }) => { kept.push(keepalive); return new Response('{"results":{}}'); });
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 60_000);
+  await app.call("ph_capture", id);
+  page.dispatchEvent(new Event("visibilitychange"));
+  page.visibilityState = "hidden";
+  page.dispatchEvent(new Event("visibilitychange"));
+  await until(() => kept.length === 3);
+  assert.deepEqual(kept, [true, true, true]);
+});
+
+test("a trap loses the kept clients and their timers", { timeout: 5000 }, async (t) => {
+  const requests = serve(t);
+  const app = await posthogInstance(module);
+  const id = await app.call("ph_connect", host, 100, 10);
+  const captured = app.call("ph_capture", id);
+  const trap = app.call("run_case", "trap", "");
+  await captured;
+  await assert.rejects(trap, WebAssembly.RuntimeError);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(requests, []);
+  assert.equal(await app.flush(), false);
+  assert.equal(await app.shutdown(), false);
 });
 
 test("isolated requests overlap, but calls on one instance take turns", { timeout: 5000 }, async (t) => {

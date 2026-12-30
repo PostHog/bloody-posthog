@@ -115,7 +115,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 | `resource_attributes` | none | `posthog.LogAttributes.new().with("region", "eu")` |
 | `layer_min_level` | `.Info` | of the `posthog.Logs` layer only: a logger and `capture_log` send every level |
 | `flush_at` | 100 | |
-| `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_batch_size` | 100 | |
 | `max_queue_size` | 10000 | the **oldest** records are dropped beyond it |
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more are dropped until the window ends. `0` is no limit |

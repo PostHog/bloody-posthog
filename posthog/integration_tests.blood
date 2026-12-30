@@ -1268,6 +1268,57 @@ test "an inner background flush delivers before its scope ends, not with the out
     }
 }
 
+test "a host flushes each queue when its time comes" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { flush_interval_ms: 5_000, flush_at: 3, logs: LogsConfig { flush_interval_ms: 3_000 }, ..config() })
+        c.start_host_flush()
+        assert c.next_flush_ms() == .None
+        let _ = c.capture(named("A"))
+        let _ = c.capture_log(LogRecord.new("started"))
+        assert c.next_flush_ms() == .Some(3_000)
+        std.sys.Clock.sleep(std.time.millis(2_000))
+        // Later events do not put off the first one.
+        let _ = c.capture(named("B"))
+        assert c.next_flush_ms() == .Some(1_000)
+        c.flush_due()
+        assert http.ClientStubCtrl.request_count() == 0
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        c.flush_due()
+        assert http.ClientStubCtrl.request_count() == 1 && c.pending() == 2
+        assert c.next_flush_ms() == .Some(2_000)
+        std.sys.Clock.sleep(std.time.millis(2_000))
+        c.flush_due()
+        assert c.pending() == 0 && c.next_flush_ms() == .None
+        // After a pause, the next event waits for a whole interval again.
+        std.sys.Clock.sleep(std.time.millis(60_000))
+        let _ = c.capture(named("C"))
+        assert c.next_flush_ms() == .Some(5_000)
+        let _ = c.shutdown()
+    }
+}
+
+test "a full queue is due at once for a host, and capture does not send it" {
+    provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
+        let c = Client.new(Config { flush_at: 2, request_capture_max_retries: 0, ..config() })
+        c.start_host_flush()
+        for name in ["A", "B", "C"] { let _ = c.capture(named(name)) }
+        assert http.ClientStubCtrl.request_count() == 0 && c.next_flush_ms() == .Some(0)
+        // A failed send is not due again before the outage has had time to pass.
+        c.flush_due()
+        let _ = c.capture(named("D"))
+        let _ = c.capture(named("E"))
+        assert http.ClientStubCtrl.request_count() == 1
+        let wait = c.next_flush_ms() ?? 0
+        assert wait >= 5_000
+        c.flush_due()
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        c.flush_due()
+        assert http.ClientStubCtrl.request_count() == 2 && c.next_flush_ms() == .None
+        let _ = c.shutdown()
+    }
+}
+
 /// Captures an event whenever it is read.
 priv layer CapturingClock(client: Client): std.sys.Clock needs { std.sys.Clock, Services } {
     fn now() -> u64 {

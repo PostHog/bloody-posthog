@@ -16,6 +16,9 @@ export function posthogAsync(memory, host = {}) {
   const response = { headers: new Uint8Array(), body: new Uint8Array() };
   let last = Promise.resolve();
 
+  // A page that is being closed only finishes requests with `keepalive`, whose bodies may have 64 KiB.
+  const outlivesPage = (body) => globalThis.document?.visibilityState === "hidden" && (body?.length ?? 0) <= 60_000;
+
   async function request(...args) {
     const { method, url, headers, body, timeoutMs } = readRequest(memory, args);
     response.headers = response.body = new Uint8Array();
@@ -29,6 +32,7 @@ export function posthogAsync(memory, host = {}) {
         // The SDK follows redirects itself, and only within the same origin. A browser hides where
         // they lead, so there they fail.
         redirect: "manual",
+        ...(outlivesPage(body) && { keepalive: true }),
         signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       });
       if (answer.type === "opaqueredirect") return FAILED;

@@ -4,10 +4,20 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Changed: **breaking** for programs with `posthog.web`. Its dependency needs `allow_callbacks: ["posthog_web_host"]`, also in programs that keep no client. `blood pkg lock` and `check-install.sh` print the line.
+- Changed: `posthogInstance` flushes a client of `posthog.web.keep` by itself: at its `flush_interval_ms` of events, logs and spans, at once when a queue is full, and when the page is hidden. `capture` no longer waits for the network then. The exports `posthog_web_tick` and `posthog_web_shutdown` are needed only for a `Reporter` of your own. `app.background(handle, ms)` still sets another interval, which has no default any more.
+- Added: `app.flush()` and `app.shutdown()` of `posthogInstance`, for example for `ctx.waitUntil` on Cloudflare Workers.
+- Added: `client.start_host_flush()`, `client.next_flush_ms()` and `client.flush_due()`, for other hosts that run the timer.
 - Added: `posthogInstance(module, { env })` gives a WebAssembly module the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN`. `posthogWasi`, `posthogAsync` and `posthogImports` take it too. Only the variables that the SDK reads reach the module.
 - Added: `posthogInstance(module, { crashReports })` has the loader report escaping traps itself. `captureCrash`, for a client of your own, stays.
 - Changed: loader files that are older than the module fail with an error that says so and names the missing imports. Copy them from the folder that `blood pkg info posthog.web` prints.
 - Fixed: functions in WebAssembly trap reports have their own name: `app.pay` instead of `app_app.pay` or, for generic functions, a name that changed with every build. Existing issues for traps can therefore get a new fingerprint. Functions of the SDK no longer count as in-app.
+
+To upgrade a program with `posthog.web`:
+
+- Add `allow_callbacks: ["posthog_web_host"]` next to `allow_ffi: true` in its dependency.
+- Copy the loader files again.
+- If a function of yours calls `posthog.web.keep` and declares `needs { posthog.Services }`, add `posthog.web.Browser` to it.
 
 ## 0.14.0 - 2026-12-30
 

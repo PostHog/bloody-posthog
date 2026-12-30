@@ -21,6 +21,9 @@ pub shareable extern service Browser {
     /// gives next, or -1 for none.
     fn ask(kind: u32, key: [u8]) -> i32 = "posthog_web_ask"
     fn answer(mut into: [u8]) = "posthog_web_answer"
+    /// Hands a kept client to the host. Returns 0 when it does not flush clients, 1 when it does,
+    /// and 2 when it cannot keep any.
+    fn keep(handle: u64) -> u32 = "posthog_web_keep"
 }
 
 /// The numbers are in `posthog.js` too.
@@ -38,7 +41,10 @@ priv const FAILED_TIMEOUT: i32 = -2
 priv const FAILED_URL: i32 = -3
 
 /// What a browser `main` or export provides instead of `posthog.Live`.
-pub bundle Live = { Browser, Clock, Random, Env, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, posthog.OsInfo.None, std.tasks.PoolTasks }
+pub bundle Live = { Browser, HostServices, Env, std.tasks.PoolTasks }
+
+/// `posthog.Services` over the JavaScript host.
+priv bundle HostServices = { Clock, Random, Client, posthog.BeforeSend.None, Console, posthog.StackTrace.None, posthog.OsInfo.None }
 
 /// The time of the JavaScript host.
 pub layer Clock: std.sys.Clock needs { Browser } {
