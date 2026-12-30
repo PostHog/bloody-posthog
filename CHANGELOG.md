@@ -9,7 +9,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
 - Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter`.
 
-To upgrade: a function that provides `posthog.TracingHeaders` and lists its services one by one adds `posthog.Reporter` to `needs`. With `posthog.Services` nothing changes.
+To upgrade: a function that provides `posthog.TracingHeaders` and lists its services one by one adds `posthog.Reporter` to `needs`. With `posthog.Services` nothing changes. Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
 
 ## 0.14.0 - 2026-12-30
 
