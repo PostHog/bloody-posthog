@@ -13,6 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # A commit on the main branch of PostHog/posthog-sdk-test-harness. Both harness jobs run it from source.
+  HARNESS_COMMIT: 6795ba818666a22d46da894061a22eb7ac89fb0d
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -104,28 +108,26 @@ jobs:
     name: SDK compliance
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: read
-    env:
-      HARNESS: ghcr.io/posthog/sdk-test-harness:1.44.0@sha256:f9af6bda6c47cb4ca3e3871ac8b6d3d2536c5f9d2707eae1a90d44ccb4ea3cf0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PostHog/posthog-sdk-test-harness
+          ref: ${{ env.HARNESS_COMMIT }}
+          path: .harness
+          persist-credentials: false
       - uses: ./.github/actions/setup-blood
       - name: Build the adapter
         run: blood build compliance.main -o "$RUNNER_TEMP/adapter"
-      - name: Log in to the container registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install uv
+        run: pipx install uv
       - name: Run the harness
+        working-directory: .harness
         run: |
           PORT=8080 "$RUNNER_TEMP/adapter" &
-          docker run --rm --network host "$HARNESS" run \
+          uv run --frozen posthog-test-harness run \
             --adapter-url http://127.0.0.1:8080 --mock-url http://127.0.0.1:8081 \
             --sdk-type server
 
@@ -134,11 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # From source, to choose the commit of sdk-specs. The published image,
-      # ghcr.io/posthog/sdk-test-harness-v2, has the cases of the commit that its release names.
-      # The head of PostHog/posthog-sdk-test-harness#145, which answers flag fixtures in the v4
-      # shape. Name the commit on its main branch once that is merged.
-      HARNESS_COMMIT: 6d254bdbcf28b6cb41abca5f4f994afd5d38945f
+      # The published image, ghcr.io/posthog/sdk-test-harness-v2, has the cases of the commit that
+      # its release names.
       SPECS_COMMIT: 3cb702eb73cfef7c1ef0e0462800023901787c67
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
