@@ -395,10 +395,10 @@ priv fn forget_job(mut jobs: Vec<u64>, job: u64) { if jobs.find_index({ id => id
 ///     let span = std.Log.span("checkout")
 ///     provide { posthog.LogSpan(span.context()) } { run_tasks() }
 ///     span.end()
-pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log, ActiveSpan needs { std.Log, ActiveSpan } {
+pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log, ActiveSpan needs { std.Log } {
     let spans: std.sync.Mutex<OpenSpans> = std.sync.Mutex.new<OpenSpans>(OpenSpans {})
 
-    fn active() -> Option<std.log.SpanContext> { if context is .Some { context } else { ActiveSpan.active() } }
+    fn active() -> Option<std.log.SpanContext> { context }
     fn enabled(level: std.log.Level, target: str) -> bool { std.Log.enabled(level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let active = if ctx is .Some { ctx } else { active_span(spans, context) }

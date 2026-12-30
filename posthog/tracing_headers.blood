@@ -98,9 +98,9 @@ pub struct TracingHeadersConfig {
     /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
     /// for that scheme and port only.
     pub trace_propagation_targets: Vec<str> = [],
-    /// Follows redirects, and decides about the headers again for the host of each. Leave
-    /// `http.Client.Redirects` out then: around this layer, or in place of this setting outside of
-    /// it, a redirect takes the headers to whatever host it leads to.
+    /// Follows redirects, and decides about the headers again for the host of each. Do not provide
+    /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
+    /// host a redirect leads to.
     pub redirects: Option<http.RedirectConfig> = .None,
 }
 

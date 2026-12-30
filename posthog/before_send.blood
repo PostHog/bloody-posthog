@@ -3,6 +3,10 @@ namespace posthog
 /// Sees each event before it is queued, with the defaults and the SDK's own values filled in.
 /// Return the event, changed or not, or `None` to drop it. Nothing is added afterwards.
 ///
+/// `Redact` removes values by name from events, log records and spans, without a layer of your own.
+/// A layer that is about one of the three only can say `needs { posthog.BeforeSend }` and end with
+/// `..`, which passes the others to the layer underneath. **Those are then sent as they are.**
+///
 /// Runs on the task that captured, with no SDK lock held.
 pub shareable service BeforeSend default BeforeSend.None {
     fn before_send(move event: Event) -> Option<Event>;

@@ -62,7 +62,7 @@ Make sure that nothing else listens on the adapter's port. An adapter that an ea
 Blood installs the SDK from the tag. The GitHub release has the notes from [CHANGELOG.md](CHANGELOG.md).
 
 1. Pick the version. Raise the patch number for fixes and the minor number for features. While the version starts with `0`, a breaking change raises the minor number too.
-2. Run `scripts/release.sh X.Y.Z`. It sets the version in the three `package.blood`, in `LIB_VERSION`, and in the READMEs and the skill, where users copy the tag from. It also renames `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - <date>`.
+2. Run `scripts/release.sh X.Y.Z`. It sets the version in the four `package.blood`, in `LIB_VERSION`, and in the READMEs and the skill, where users copy the tag from. It also renames `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - <date>`.
 3. Check that `CHANGELOG.md` describes every change for users.
 4. Run `scripts/test-package.sh`. It fails when one place has another version, and installs the SDK from a local tag. CI runs it too.
 5. Commit, get the change on `main` and wait for CI to pass.

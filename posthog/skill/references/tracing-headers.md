@@ -14,11 +14,11 @@ They link the events, logs and errors of several services to one person, session
 ```blood
 fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
     let tracing = posthog.TracingContext.read() { name => request.header(name) }
-    provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
-        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
-        defer span.end()
-        std.Log.info("checkout started")
-        let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+    provide { posthog.Request(client, tracing) } {
+        std.Log.with_span("checkout", [.Str("otel.kind", "server")]) {
+            std.Log.info("checkout started")
+            let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+        }
     }
 }
 ```
@@ -33,12 +33,13 @@ For the trace of each product:
 
 | | How |
 |---|---|
-| `std.Log` records | open a span with the trace as its parent, inside `posthog.Logs`: `std.Log.span_at(.Info, "", tracing.trace, "checkout")` |
+| Everything of a request | `posthog.Request(client, tracing)`: [traces.md](traces.md#one-request) |
+| `std.Log` records without it | open a span with the trace as its parent, inside `posthog.Logs`: `std.Log.span_at(.Info, "", tracing.trace, "checkout")` |
 | A logger | `client.logger(distinct_id: tracing.distinct_id, session_id: tracing.session_id, trace: tracing.trace)` |
 | Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` |
 | Exceptions outside a span | `posthog.Event.exception(e).with_tracing(tracing)` |
 
-Other events do not get the trace. For forked tasks, `posthog.LogSpan` carries the parent context into `std.Log` records. For outgoing HTTP calls and manually captured exceptions, open a span in the child with the parent's `context()`.
+Other events do not get the trace. Forked tasks have it inside `posthog.Request`, or inside `posthog.LogSpan(span.context())`: for `std.Log`, `capture_exception` and `posthog.TracingHeaders`.
 
 ## Send
 
@@ -62,7 +63,7 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 - A host matches exactly: `example.com` does not match `api.example.com`. In `tracing_headers`, leave out scheme, port and path. `trace_propagation_targets` also takes an origin, such as `https://api.example.com:8443`.
 - The `traceparent` is the open `std.Log` span, then `context.trace`, then a new trace for each request. One that the request has stays.
 - Old `X-POSTHOG-*` headers on a request are replaced. When an id is not plain ASCII, none is sent.
-- With redirects, write `provide { posthog.TracingHeaders(..) } { provide { http.Client.Redirects(.{}) } { .. } }`. The other way around, a redirect takes the headers to its host.
+- To follow redirects, set `redirects: .Some(.{})`, an `http.RedirectConfig`: the host of each is checked. Do not provide `http.Client.Redirects` as well. In the wrong place it takes the headers to whatever host a redirect leads to.
 - In a browser, another origin has to allow the headers with CORS (`Access-Control-Allow-Headers`), or the request fails.
 - The SDK's own requests never get these headers, and a disabled client adds none.
 

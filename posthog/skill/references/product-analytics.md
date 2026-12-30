@@ -78,6 +78,8 @@ The event's own value wins, also when it is `null`. `defaults` are fixed when th
 
 ## Change or drop events
 
+To remove values by name, provide `posthog.Redact(["email", "card_number"])` inside `posthog.Live`. It covers events with their person properties, log records, spans and exception steps, also inside lists and objects. The names are exact, and texts are not read. For everything else, write a layer:
+
 ```blood
 layer Redact: posthog.BeforeSend {
     fn before_send(move event: posthog.Event) -> Option<posthog.Event> {

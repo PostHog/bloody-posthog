@@ -124,9 +124,10 @@ priv fn push_span_json(mut out: std.bytes.Bytes, s: SpanRecord, ctx: std.log.Spa
         for i in 0..s.links.len() {
             out.push_str(if i > 0 { ",{" } else { "{" })
             push_ids(mut out, s.links[i].ctx)
-            out.push_str(",\"flags\":${wire_flags(s.links[i].ctx.flags, s.links[i].ctx.is_remote)},\"attributes\":")
+            out.push_str(",\"attributes\":")
             push_attributes(mut out, s.links[i].attributes)
             push_dropped(mut out, "droppedAttributesCount", s.links[i].dropped)
+            out.push_str(",\"flags\":${wire_flags(s.links[i].ctx.flags, s.links[i].ctx.is_remote)}")
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -136,9 +137,9 @@ priv fn push_span_json(mut out: std.bytes.Bytes, s: SpanRecord, ctx: std.log.Spa
         .Unset => (),
         .Ok => out.push_str(",\"status\":{\"code\":1}"),
         .Error => {
-            out.push_str(",\"status\":{\"code\":2")
-            if !s.status_message.is_empty() { out.push_byte(','); push_text_field(mut out, "message", s.status_message) }
-            out.push_byte('}')
+            out.push_str(",\"status\":{")
+            if !s.status_message.is_empty() { push_text_field(mut out, "message", s.status_message); out.push_byte(',') }
+            out.push_str("\"code\":2}")
         },
     }
     out.push_byte('}')

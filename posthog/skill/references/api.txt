@@ -1,4 +1,4 @@
-The public API of posthog, posthog.native and posthog.web, written by scripts/api.sh.
+The public API of posthog, posthog.native, posthog.web and posthog.otel, written by scripts/api.sh.
 For the whole documentation of one item: blood show --docs posthog.Client.capture
 
 native/stack_trace.blood:
@@ -6,6 +6,8 @@ native/stack_trace.blood:
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
   pub bundle Test  // Like `posthog.Test`, with the running program's real stack traces where supported.
+otel/record.blood:
+  pub fn record(span: otel.SpanData) -> posthog.SpanRecord  // The record of a finished `otel` span, for `posthog.Client.capture_span`.
 posthog/before_send.blood:
   pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
   pub layer BeforeSend.None: BeforeSend  // Sends every event, log record and span as it is.
@@ -139,7 +141,7 @@ posthog/logs.blood:
   pub fn LogRecord.with_trace_flags(move r: LogRecord, flags: u32) -> LogRecord  // Sets the W3C trace flags.
   pub fn LogRecord.with_trace_id(move r: LogRecord, trace_id: str) -> LogRecord  // Links the record to a trace, by its 32 hexadecimal digits.
   pub fn LogRecord.without(move r: LogRecord, key: str) -> LogRecord  // Removes an attribute, also one that `with_distinct_id`, `with_session_id` or `with_flags` set.
-  pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { std.Log }  // Carries a span into the tasks forked inside this layer.
+  pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log, ActiveSpan needs { std.Log }  // Carries a span into the tasks forked inside this layer.
   pub struct Logger  // Captures log records with one call for each level.
   pub fn Logger.debug(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Debug`.
   pub fn Logger.error(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Error`.
@@ -158,6 +160,8 @@ posthog/os_info.blood:
   pub shareable service OsInfo default OsInfo.None  // What the operating system says about itself, which log records carry as `os.version`.
   pub layer OsInfo.Files: OsInfo needs { std.sys.Fs }  // Reads the version from the files in which macOS and Linux keep it.
   pub layer OsInfo.None: OsInfo  // Says nothing.
+posthog/redact.blood:
+  pub layer Redact(move names: Vec<str>): BeforeSend needs { BeforeSend }  // Removes every value with one of these names from events, log records and spans before they are queued: properties and attributes, person and group properties, the fields of exception steps, and what is inside of lists and objects.
 posthog/reporter.blood:
   pub struct LogLoss  // Log records that were lost together, without their content.
   pub fn LogLoss.summary(loss: LogLoss) -> str  // One line that says how many records were lost and why, and what to change when the reason has one fix.
@@ -172,6 +176,39 @@ posthog/reporter.blood:
   pub layer Reporter.Stderr: Reporter needs { std.sys.Stdio }  // Writes one line to stderr for each call, starting with `posthog:`.
   pub struct SpanLoss  // Spans that were lost together, without their content.
   pub fn SpanLoss.summary(loss: SpanLoss) -> str  // One line that says how many spans were lost and why, and what to change when the reason has one fix.
+posthog/request.blood:
+  pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services }  // Everything for one request, in one layer: it sends the `std.Log` records to Logs, the `std.Log` spans to distributed tracing when `Config.traces` is set, and makes an exception of each `std.Log.error`, with the `info` and `warn` records before it as steps.
+posthog/span_record.blood:
+  pub enum SpanKind  // What a span stands for, from the point of view of this program.
+  pub struct SpanRecord  // One span that has ended, with times of your own, for `Client.capture_span`.
+  pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
+  pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64  // How long the span took, in nanoseconds.
+  pub fn SpanRecord.kind(s: SpanRecord) -> str  // `internal`, `server`, `client`, `producer` or `consumer`.
+  pub fn SpanRecord.name(s: SpanRecord) -> str  // The name.
+  pub fn SpanRecord.new(name: str, start: std.time.Timestamp, end: std.time.Timestamp) -> SpanRecord  // A span that is captured inside the open span of its task, unless `with_parent` or `with_context` says otherwise.
+  pub fn SpanRecord.parent_span_id(s: SpanRecord) -> Option<str>  // The span around it, as 16 hexadecimal digits, or `None` for the first span of a trace.
+  pub fn SpanRecord.span_id(s: SpanRecord) -> str  // The span, as 16 hexadecimal digits.
+  pub fn SpanRecord.status(s: SpanRecord) -> str  // `unset`, `ok` or `error`.
+  pub fn SpanRecord.status_message(s: SpanRecord) -> str  // What went wrong, for a span that says so.
+  pub fn SpanRecord.trace_id(s: SpanRecord) -> str  // The trace, as 32 hexadecimal digits.
+  pub fn SpanRecord.with<T: std.Json>(move s: SpanRecord, key: str, value: T) -> SpanRecord  // Sets an attribute, from any `std.Json` value.
+  pub fn SpanRecord.with_attributes(move s: SpanRecord, attributes: LogAttributes) -> SpanRecord  // Sets each of `attributes`, also numbers that are not finite.
+  pub fn SpanRecord.with_context(move s: SpanRecord, context: std.log.SpanContext) -> SpanRecord  // Sets the ids of the span itself, such as those of `new_span_context`.
+  pub fn SpanRecord.with_dropped_counts(move s: SpanRecord, attributes: u32, events: u32, links: u32) -> SpanRecord  // Says how many attributes, events and links another tracer left out already.
+  pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord  // Adds something that happened during the span.
+  pub fn SpanRecord.with_kind(move s: SpanRecord, kind: SpanKind) -> SpanRecord  // Sets the kind, which is `Internal` without it.
+  pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord  // Adds a link to another span, such as the one that put this message in the queue.
+  pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord  // Replaces the name.
+  pub fn SpanRecord.with_parent(move s: SpanRecord, parent: std.log.SpanContext) -> SpanRecord  // Sets the span around this one, which gives a record without `with_context` its trace.
+  pub fn SpanRecord.with_status(move s: SpanRecord, status: std.log.SpanStatus, message: str = "") -> SpanRecord  // Sets how the work went, and for an `Error` what went wrong.
+  pub fn SpanRecord.with_status_message(move s: SpanRecord, message: str) -> SpanRecord  // Replaces what went wrong, for a span with the status `error`.
+  pub fn SpanRecord.with_trace_state(move s: SpanRecord, trace_state: str) -> SpanRecord  // Sets the W3C `tracestate` that belongs to the trace.
+  pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord  // Removes an attribute, also from the events and links of the span, such as `exception.stacktrace`.
+  pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord  // Removes the events of the span.
+  pub fn new_span_context(parent: Option<std.log.SpanContext> = .None) -> std.log.SpanContext needs { std.sys.Clock, std.sys.Random }  // The ids of a new span inside `parent`, or in a trace of its own without one.
+posthog/spans.blood:
+  pub shareable service ActiveSpan default ActiveSpan.None  // The span that a forked task belongs to while it has none open itself.
+  pub layer ActiveSpan.None: ActiveSpan  // A forked task begins outside of every span.
 posthog/stack_trace.blood:
   pub struct BinaryImage  // The running program's own binary, as its debug symbols identify it.
   pub shareable service StackTrace default StackTrace.None  // Reads the call stack, for the stack traces of errors.
@@ -205,32 +242,21 @@ posthog/testing.blood:
   pub struct TestSpan  // One span as PostHog received it.
   pub fn TestSpan.attribute(s: TestSpan, key: str) -> Option<std.json.Value>  // An attribute's value: `span.attribute("order") == .Some(.Str { value: "o-7" })`.
   pub struct TestSpanEvent  // Something that happened during a `TestSpan`.
+  pub struct TestSpanLink  // Another span that a `TestSpan` is linked to.
 posthog/traces.blood:
-  pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services }  // Queues a span of Blood's `otel` package and says what became of it, for what `std.Log` spans cannot carry: events, links, a status message, or times of your own.
+  pub fn Client.add_span_event(c: Client, name: str, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Adds something that happened to an open `std.Log` span, with the time of this call: `span`, or the open span of this task.
+  pub fn Client.add_span_link(c: Client, to: std.log.SpanContext, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Links an open `std.Log` span to another one, such as the span that put this message in the queue: `span`, or the open span of this task.
+  pub fn Client.capture_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Services }  // Queues a span that has ended and says what became of it, for work with times of your own.
+  pub fn Client.set_span_error(c: Client, message: str, span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Gives an open `std.Log` span the status `error`, and says what went wrong: `span`, or the open span of this task.
   pub fn Client.span_counts(c: Client) -> SpansReport  // The spans of the client since it was made: `sent`, `queued` now, and `lost`, which counts every span that `Reporter.lost_spans` got.
   pub enum SpanCaptured  // What `Client.capture_span` did with a span.
   pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool  // Whether the span was queued.
-  pub struct SpanRecord  // One span that has ended, as `BeforeSend.before_send_span` sees it.
-  pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
-  pub fn SpanRecord.duration_ns(s: SpanRecord) -> u64  // How long the span took, in nanoseconds.
-  pub fn SpanRecord.kind(s: SpanRecord) -> str  // `internal`, `server`, `client`, `producer`, `consumer` or `unspecified`.
-  pub fn SpanRecord.name(s: SpanRecord) -> str  // The name.
-  pub fn SpanRecord.parent_span_id(s: SpanRecord) -> Option<str>  // The span around it, as 16 hexadecimal digits, or `None` for the first span of a trace.
-  pub fn SpanRecord.span_id(s: SpanRecord) -> str  // The span, as 16 hexadecimal digits.
-  pub fn SpanRecord.status(s: SpanRecord) -> str  // `unset`, `ok` or `error`.
-  pub fn SpanRecord.status_message(s: SpanRecord) -> str  // What went wrong, for a span of the `otel` package that says so.
-  pub fn SpanRecord.trace_id(s: SpanRecord) -> str  // The trace, as 32 hexadecimal digits.
-  pub fn SpanRecord.with<T: std.Json>(move s: SpanRecord, key: str, value: T) -> SpanRecord  // Sets an attribute, from any `std.Json` value.
-  pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord  // Replaces the name.
-  pub fn SpanRecord.with_status_message(move s: SpanRecord, message: str) -> SpanRecord  // Replaces what went wrong, for a span with the status `error`.
-  pub fn SpanRecord.without(move s: SpanRecord, key: str) -> SpanRecord  // Removes an attribute, also from the events and links of the span, such as `exception.stacktrace`.
-  pub fn SpanRecord.without_events(move s: SpanRecord) -> SpanRecord  // Removes the events of the span.
   pub layer Traces(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes: those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`.
 posthog/tracing_headers.blood:
   pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
   pub struct TracingContext  // Whom and which trace a request belongs to.
   pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
-  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
+  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/background.blood:
   pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services }  // Transfers a client to the JavaScript host.
@@ -248,8 +274,18 @@ web/host.blood:
 
 The public fields, variants and operations of the types above:
 
+/// The span that a forked task belongs to while it has none open itself. `Request` and `LogSpan`
+/// say so for the tasks that are forked inside of them.
+pub shareable service ActiveSpan default ActiveSpan.None {
+    fn active() -> Option<std.log.SpanContext>;
+}
+
 /// Sees each event before it is queued, with the defaults and the SDK's own values filled in.
 /// Return the event, changed or not, or `None` to drop it. Nothing is added afterwards.
+///
+/// `Redact` removes values by name from events, log records and spans, without a layer of your own.
+/// A layer that is about one of the three only can say `needs { posthog.BeforeSend }` and end with
+/// `..`, which passes the others to the layer underneath. **Those are then sent as they are.**
 ///
 /// Runs on the task that captured, with no SDK lock held.
 pub shareable service BeforeSend default BeforeSend.None {
@@ -693,6 +729,21 @@ pub enum SpanCaptured {
     QueueFull,
 }
 
+/// What a span stands for, from the point of view of this program.
+@derive(Copy, Eq, Show)
+pub enum SpanKind {
+    /// Work inside the program.
+    Internal,
+    /// Answers a request.
+    Server,
+    /// Sends a request.
+    Client,
+    /// Puts a message in a queue.
+    Producer,
+    /// Handles a message of a queue.
+    Consumer,
+}
+
 /// Spans that were lost together, without their content.
 @derive(Eq, Show)
 pub struct SpanLoss {
@@ -700,9 +751,17 @@ pub struct SpanLoss {
     pub reason: LossReason,
 }
 
-/// One span that has ended, as `BeforeSend.before_send_span` sees it. Its ids can be read and not
-/// changed, because other spans name them as their parent.
-pub struct SpanRecord { priv data: otel.SpanData }
+/// One span that has ended, with times of your own, for `Client.capture_span`. Around work that the
+/// program does now, `std.Log.with_span` inside the `Request` or `Traces` layer is simpler.
+///
+///     let _ = client.capture_span(
+///         posthog.SpanRecord.new("import", began, ended).with_kind(.Consumer).with("rows", 3u64)
+///     )
+///
+/// `BeforeSend.before_send_span` gets one too. It can read the ids and not change them, because
+/// other spans name them as their parent.
+pub struct SpanRecord {
+}
 
 /// What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of
 /// `Client.capture_span`.
@@ -800,8 +859,8 @@ pub struct TestSpan {
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.
     pub attributes: std.json.Value,
-    /// Only a span of the `otel` package has any.
     pub events: Vec<TestSpanEvent>,
+    pub links: Vec<TestSpanLink>,
     /// A JSON object of what describes the program, such as `service.name`.
     pub resource: std.json.Value,
 }
@@ -811,6 +870,15 @@ pub struct TestSpan {
 pub struct TestSpanEvent {
     pub name: str,
     pub timestamp: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+}
+
+/// Another span that a `TestSpan` is linked to.
+@derive(Eq, Show)
+pub struct TestSpanLink {
+    pub trace_id: str,
+    pub span_id: str,
     /// A JSON object of the attributes.
     pub attributes: std.json.Value,
 }
@@ -872,6 +940,10 @@ pub struct TracingHeadersConfig {
     /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
     /// for that scheme and port only.
     pub trace_propagation_targets: Vec<str> = [],
+    /// Follows redirects, and decides about the headers again for the host of each. Do not provide
+    /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
+    /// host a redirect leads to.
+    pub redirects: Option<http.RedirectConfig> = .None,
 }
 
 /// The functions `posthog.js` gives the WebAssembly module.

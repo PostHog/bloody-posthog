@@ -11,14 +11,14 @@ check_versions() {
   version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$at/posthog/package.blood")
   grep -qF "LIB_VERSION: str = \"$version\"" "$at/posthog/config.blood" ||
     { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; return 1; }
-  for member in native web; do
+  for member in native web otel; do
     grep -qF "version: \"$version\"" "$at/$member/package.blood" ||
       { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; return 1; }
   done
-  [ "$(grep -oF "tag: \"v$version\"" "$at/README.md" | wc -l)" -eq 3 ] ||
-    { echo "the README does not install v$version of all three packages" >&2; return 1; }
+  [ "$(grep -oF "tag: \"v$version\"" "$at/README.md" | wc -l)" -eq 4 ] ||
+    { echo "the README does not install v$version of all four packages" >&2; return 1; }
   "$at/scripts/changelog.sh" "$version" > /dev/null
-  for readme in posthog native web; do
+  for readme in posthog native web otel; do
     grep -qF "tree/v$version#readme" "$at/$readme/README.md" ||
       { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; return 1; }
   done
@@ -49,7 +49,7 @@ check_versions "$work/release"
 [ "$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$work/release/posthog/package.blood")" = 99.98.97 ]
 
 mkdir "$work/sdk" "$work/app"
-cp -R "$root/posthog" "$root/native" "$root/web" "$root/workspace.blood" "$root/README.md" "$work/sdk"
+cp -R "$root/posthog" "$root/native" "$root/web" "$root/otel" "$root/workspace.blood" "$root/README.md" "$work/sdk"
 git -C "$work/sdk" init -q
 git -C "$work/sdk" add -A
 git -C "$work/sdk" -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "v$version"
@@ -65,22 +65,26 @@ cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1
 "$skill/scripts/check-install.sh" .
 # The script names what a manifest is missing.
-sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' -e '/"otel"/d' package.blood > "$work/broken.blood"
+sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' package.blood > "$work/broken.blood"
 mkdir "$work/broken" && mv "$work/broken.blood" "$work/broken/package.blood"
 # In a workspace, the grants may start at another member's own `http` dependency.
 "$skill/scripts/check-install.sh" "$root/example/web"
 if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
-  echo "check-install.sh accepted a manifest without .Stdio and the tls.io and otel grants" >&2; exit 1
+  echo "check-install.sh accepted a manifest without .Stdio and the tls.io grant" >&2; exit 1
 fi
 grep -qF 'caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]' "$work/missing"
 grep -qF 'Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }' "$work/missing"
-grep -qF 'Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }' "$work/missing"
-# A program that depends on `otel` itself needs no grant for it.
-mkdir "$work/own-otel"
-sed -e '/"otel"/d' -e 's/^    deps: \[/&\n        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }/' package.blood |
-  awk '{ gsub(/\\n/, "\n"); print }' > "$work/own-otel/package.blood"
+# `posthog.otel` needs a grant for `otel`, and none when the program depends on `otel` itself.
+mkdir "$work/no-otel" "$work/own-otel"
+otel_dep='Dep { name: "posthog.otel", source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v'$version'", path: "otel" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }'
+awk -v dep="$otel_dep" '{ print } /^    deps: \[/ { print "        " dep }' package.blood > "$work/no-otel/package.blood"
+if "$skill/scripts/check-install.sh" "$work/no-otel" > "$work/missing"; then
+  echo "check-install.sh accepted posthog.otel without a grant for otel" >&2; exit 1
+fi
+grep -qF 'Grant { via: ["posthog.otel", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }' "$work/missing"
+awk '{ print } /^    deps: \[/ { print "        Dep { name: \"otel\", source: .Blood, caps: [.Clock, .Env, .Random] }" }' "$work/no-otel/package.blood" > "$work/own-otel/package.blood"
 "$skill/scripts/check-install.sh" "$work/own-otel"
-# Nor for `tls`.
+# A program that depends on `tls` itself needs no grant for it.
 mkdir "$work/own-tls"
 sed -e '/"tls"/d' -e 's/^    deps: \[/&\n        Dep { name: "tls", source: .Blood, caps: [.Fs] }/' package.blood |
   awk '{ gsub(/\\n/, "\n"); print }' > "$work/own-tls/package.blood"
@@ -124,7 +128,7 @@ fi
 grep -qF 'add to `deps` in package.blood' "$work/missing"
 # The advice is that of one version, so another one is named instead of checked.
 mkdir "$work/older" "$work/mixed"
-sed -e 's/tag: "v[0-9.]*"/tag: "v0.11.0"/' -e '/"otel"/d' package.blood > "$work/older/package.blood"
+sed -e 's/tag: "v[0-9.]*"/tag: "v0.11.0"/' package.blood > "$work/older/package.blood"
 if "$skill/scripts/check-install.sh" "$work/older" > "$work/missing"; then
   echo "check-install.sh accepted a manifest of another version" >&2; exit 1
 fi
@@ -185,4 +189,27 @@ for name in native web; do
 done
 cd "$work/skill-native"
 blood test
+# The README's program with the `otel` package, installed the same way.
+cp -R "$work/app" "$work/with-otel"
+cd "$work/with-otel"
+sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$work/own-otel/package.blood" > package.blood
+cat > main.blood <<'PROGRAM'
+namespace app
+
+fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
+    let tracer = otel.Tracer.new(otel.TracerConfig {})?
+    if tracer.start_now("charge", .Client).finish_now() is .Some(done) { let _ = client.capture_span(posthog.otel.record(done)) }
+}
+
+pub fn main() fails { std.os.Errno } {
+    provide { posthog.Live } {
+        let client = posthog.Client.new(traces: .Some(posthog.TracesConfig {}))
+        defer client.shutdown()
+        charge(client)?
+    }
+}
+PROGRAM
+rm -f example.blood
+blood pkg lock
+blood check
 echo "installed and ran v$version"

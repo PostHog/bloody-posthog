@@ -27,3 +27,45 @@ test "a span of the otel package arrives whole" {
         assert s.links.len() == 1 && s.links[0].span_id == caller.span_id.to_hex()
     }
 }
+
+priv fn a_full_span() -> otel.SpanData fails { NotFound } {
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+    let caller = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+    let span = tracer.start_span("charge", .Client, .Some(otel.TraceContext { span: caller }), 1_000)
+    span.set_int("retries", 2)
+    span.set_bool("b", true)
+    span.set_float("r", 0.5)
+    span.set_status(.Error("bad"))
+    span.add_event("e", 1_500, [otel.Attribute.str("k", "v")])
+    let .Some(done) = span.finish(2_000) else { fail NotFound {} }
+    done.links.push(otel.Link { context: otel.TraceContext { span: caller }, attributes: [otel.Attribute.str("why", "q")] })
+    done.dropped_attributes_count = 3
+    done.dropped_events_count = 4
+    done.dropped_links_count = 5
+    done.scope = otel.Scope.new(posthog.LIB_NAME, posthog.LIB_VERSION)
+    done
+}
+
+test "the JSON of a span is what the encoder of the otel package writes" {
+    provide { http.Client.Stub(.empty()), posthog.BeforeSend.None, posthog.Reporter.Stderr, std.sys.Stdio.Null, posthog.StackTrace.None, posthog.OsInfo.None, posthog.ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty } {
+        let one = a_full_span()?
+        let theirs = std.text.from_utf8_lossy(otel.encode_spans_json(otel.Resource {}, [one.clone()]))
+        let client = posthog.Client.new(project_token: "phc_test", compression: .None, traces: .Some(posthog.TracesConfig {}))
+        let _ = client.capture_span(record(one))
+        let _ = client.shutdown()
+        let ours = if http.ClientStubCtrl.requests()[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
+        let (x, y) = (span_node(theirs)?, span_node(ours)?)
+        let out = ""
+        for key in ["traceId", "spanId", "parentSpanId", "flags", "name", "kind", "startTimeUnixNano", "endTimeUnixNano", "attributes", "droppedAttributesCount", "events", "droppedEventsCount", "links", "droppedLinksCount", "status"] {
+            let (l, r) = (json_of(x, key), json_of(y, key))
+            if l != r { out.push("\n$key\n $l\n $r") }
+        }
+        assert out == ""
+    }
+}
+
+priv fn span_node(text: str) -> std.json.Value fails { NotFound, std.json.Bad } {
+    std.json.decode<std.json.Value>(text)?.get("resourceSpans")?.at(0)?.get("scopeSpans")?.at(0)?.get("spans")?.at(0)?
+}
+
+priv fn json_of(n: std.json.Value, key: str) -> str { if (try n.get(key)) is .Ok(v) { std.json.encode(v) } else { "absent" } }

@@ -8,7 +8,7 @@ Blood has no exceptions, and nothing is captured automatically. There are three 
 | Its stack trace | the `posthog.native` package | macOS and Linux |
 | A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS, Linux and Windows |
 | A kill because memory ran out | the same | Linux |
-| `std.Log.error` | the `posthog.LogExceptions` layer | everywhere |
+| `std.Log.error` | the `posthog.Request` layer around a request, or `posthog.LogExceptions` | everywhere |
 
 ## Stack traces and crashes need `posthog.native`
 
@@ -106,7 +106,9 @@ It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. Run the executable directly
 
 ## Exceptions from `std.Log`
 
-`posthog.LogExceptions(client)` captures errors but no longer collects steps on a server (the default). For steps, use `posthog.ExceptionSteps(client)` **instead, once per request**, not around the server loop:
+**On a server, use `posthog.Request` for each request:** [traces.md](traces.md#one-request). Its exceptions have the steps, the person and the trace. The two layers here are for exceptions alone.
+
+`posthog.LogExceptions(client)` captures errors but collects no steps on a server (the default). For steps, use `posthog.ExceptionSteps(client)` **instead, once per request**, not around the server loop:
 
 ```blood
 pub fn main() {
@@ -125,15 +127,15 @@ fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
-- **Give `ExceptionSteps` a `provide` of its own.** In the same `provide` as `posthog.Logs` or `posthog.Traces`, Blood refuses it with `provider_cycle`, and the fix that the message names is not the one. Nest it inside them, as `handle_request` in [example-native.md](example-native.md) does: the exception then has the steps and the `$trace_id` of the request.
+- **Give `ExceptionSteps` a `provide` of its own.** In the same `provide` as `posthog.Logs` or `posthog.Traces`, Blood refuses it with `provider_cycle`, and the fix that the message names is not the one. Nest it inside them, or use `posthog.Request` instead of all three.
 - Both layers capture `std.Log.error` as an exception. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
 - Provide either layer in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
-- These exceptions have **no person**. For one, use `capture_exception`.
+- These exceptions have **no person**. For one, use `posthog.Request` or `capture_exception`.
 - Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.
 - Keep the message constant and put what varies in fields, or every message becomes an issue of its own.
 - `ExceptionSteps` shares the newest 32 KiB of `info` and `warn` records with the request's forked tasks. Logged errors, `capture_exception` and `capture(Event.exception(..))` get the steps so far unless the event supplies its own. Each request starts empty.
 - In a single-user app (`runtime: .Some(.Client)`), use `LogExceptions`: steps last for the lifetime of the client.
-- **Log text and fields are sent to PostHog.** Remove sensitive ones in a `BeforeSend` layer provided outside `ExceptionSteps`: `event.without("$$exception_steps").without("order")`.
+- **Log text and fields are sent to PostHog.** Remove fields by name with `posthog.Redact(["order"])`, also from the steps. For the text, write a `BeforeSend` layer: `event.without("$$exception_steps")`. Provide either outside `ExceptionSteps`.
 
 ## Readable stack traces
 

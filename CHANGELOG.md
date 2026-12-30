@@ -2,6 +2,31 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: the `posthog.Request(client, tracing)` layer does everything for one request. It sends the logs and spans of `std.Log`, makes exceptions of `std.Log.error` with the steps before them, links all of it to the person and the session, and continues the trace of the caller. Tasks that the request forks are included. It takes the place of `posthog.Traces`, `posthog.Logs`, `posthog.ExceptionSteps` and `posthog.LogsFor` in one `provide`. Those stay for programs that want only some of it.
+- Added: the `posthog.Redact(["email"])` layer removes values by name from events, log records, spans and exception steps, also inside lists and objects.
+- Added: `client.add_span_event`, `client.add_span_link` and `client.set_span_error` add events, links and what went wrong to an open `std.Log` span, without the `otel` package.
+- Added: `posthog.SpanRecord.new(name, start, end)` describes a span with times of your own for `client.capture_span`, and `posthog.new_span_context()` makes ids for it.
+- Added: `redirects` in `posthog.TracingHeadersConfig` follows redirects and checks the host of each, so that the headers do not reach another host.
+- Added: `TestSpan.links`.
+- Changed: `client.capture_span` takes a `posthog.SpanRecord` instead of an `otel.SpanData`. The new `posthog.otel` package turns one into the other: `client.capture_span(posthog.otel.record(done))`.
+- Changed: the `posthog` package no longer depends on Blood's `otel` package, and needs one grant less. Spans are sent as JSON instead of Protobuf.
+- Changed: `posthog.Services` has a new service, `posthog.ActiveSpan`, which tells the span that a forked task belongs to. `posthog.Live`, `posthog.native.Live`, `posthog.web.Live` and `posthog.Test` provide it.
+- Changed: in `before_send_span`, an attribute that is a list or an object is that value, not its JSON text. It is still sent as text.
+- Fixed: a record that `posthog.Logs` sends no longer arrives twice when a log such as `log.Stderr` prints it inside `posthog.LogsStdio`, or when several layers of one client see it.
+- Fixed: inside `posthog.LogSpan`, an exception that a forked task captures and a request that it sends through `posthog.TracingHeaders` have the span. Before, only `std.Log` had it.
+- Docs: a `BeforeSend` layer can end with `..` to leave operations to the layer underneath, and `blood pkg add --dry-run` prints the grants.
+
+To upgrade:
+
+- If the program passes spans of the `otel` package to `client.capture_span`, add the `posthog.otel` package at the tag of `posthog`, and write `client.capture_span(posthog.otel.record(done))`.
+- Remove `Grant { via: ["posthog", "otel"], .. }`. Blood ignores it.
+- If the program provides the services one by one, add `posthog.ActiveSpan.None`.
+- If a function that provides `posthog.TracingHeaders` does not have `needs { posthog.Services }`, add `posthog.ActiveSpan` to its `needs`.
+
+`posthog/skill/migrations/to-0.15.0.rules` lists the places in the program.
+
 ## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.

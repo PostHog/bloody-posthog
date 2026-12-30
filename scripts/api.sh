@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes the public API of the three packages to posthog/skill/references/api.txt: one signature
+# Writes the public API of the four packages to posthog/skill/references/api.txt: one signature
 # a line with the first sentence of its documentation, then the types with public fields, then what
 # the JavaScript loaders of posthog.web document. With --check it fails when the file is not
 # current, so a change of the public API shows up in the diff of a pull request.
@@ -13,20 +13,20 @@ trap 'rm -f "$new"' EXIT
 
 # Prints the signatures without the namespace of the package, which the file above them tells.
 signatures() {
-  blood map --sig "$@" | sed -E 's/^(  pub [a-z ]*)posthog\.((native|web)\.)?/\1/'
+  blood map --sig "$@" | sed -E 's/^(  pub [a-z ]*)posthog\.((native|web|otel)\.)?/\1/'
 }
 
 {
-  echo "The public API of posthog, posthog.native and posthog.web, written by scripts/api.sh."
+  echo "The public API of posthog, posthog.native, posthog.web and posthog.otel, written by scripts/api.sh."
   echo "For the whole documentation of one item: blood show --docs posthog.Client.capture"
   echo
-  signatures --docs posthog/*.blood native/*.blood web/*.blood |
+  signatures --docs posthog/*.blood native/*.blood web/*.blood otel/*.blood |
     awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; file = $0; next }
          skip || / impl / || !/^  pub / { next }
          file != "" { print file; file = "" } { print }'
   echo
   echo "The public fields, variants and operations of the types above:"
-  for dir in posthog native web; do
+  for dir in posthog native web otel; do
     case $dir in posthog) namespace=posthog ;; *) namespace=posthog.$dir ;; esac
     # Only what the block above lists, so that nothing private is shown.
     for name in $(signatures $dir/*.blood | awk '/_tests\.blood:$/ { skip = 1; next } /^[^ ]/ { skip = 0; next }

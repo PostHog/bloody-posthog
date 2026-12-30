@@ -6,10 +6,11 @@ Structured log records for [PostHog Logs](https://posthog.com/docs/logs). Logs s
 |---|---|
 | A record about a request | `client.logger(distinct_id: ..)`, then `logger.info(..)` |
 | A record with nested values, or a trace by its ids | `client.capture_log(posthog.LogRecord.new(..))` |
-| Everything the program logs with `std.Log` | the `posthog.Logs(client)` layer |
+| Everything a request logs with `std.Log`, with its person, spans and exceptions | the `posthog.Request(client, tracing)` layer: [traces.md](traces.md#one-request) |
+| Everything the program logs with `std.Log`, and nothing else | the `posthog.Logs(client)` layer |
 | Lines printed to stdout and stderr | the `posthog.LogsStdio(client, .{})` layer |
 
-`posthog.LogExceptions` is the layer that makes exceptions of errors, and sends nothing to Logs: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). To have both, provide one inside the other.
+`posthog.LogExceptions` is the layer that makes exceptions of errors, and sends nothing to Logs: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). `posthog.Request` has both.
 
 ## Logger
 
@@ -100,7 +101,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 - Everything is still printed. Each line that is not blank is a record, with `stdout` or `stderr` as the attribute `log.iostream`.
 - The second argument is a `posthog.StdioLogs`, with the level of `stdout` and of `stderr`. `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
 - A line is sent once it ends, or at `shutdown`. One over 64 KiB becomes several records.
-- Provide a log that prints, such as `log.Stderr`, **outside** this layer when `posthog.Logs` sends its records already, or they arrive twice.
+- What a log such as `log.Stderr` prints for a record that `posthog.Logs` or `posthog.Request` sends does not arrive twice. Only a log that prints from a task of its own has to be **outside** this layer.
 - **Not captured:** child processes, C code, `dbg` and the message of a trap, which do not go through `std.sys.Stdio`. They need a collector outside the program.
 - Use it with `run` or `with_background_flush`, as `posthog.Logs`.
 
@@ -124,7 +125,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 
 ## Secrets
 
-Texts and attributes are sent as they are. `before_send` does not see them, so every `BeforeSend` layer has `before_send_log` too, and `before_send_span` for [spans](traces.md#secrets). Blood refuses one without them:
+Texts and attributes are sent as they are. `before_send` does not see them, so every `BeforeSend` layer has `before_send_log` too, and `before_send_span` for [spans](traces.md#secrets). For values by name, `posthog.Redact(["email"])` does all three. Blood refuses a layer of your own without them:
 
 ```blood
 layer Redact: posthog.BeforeSend {

@@ -197,3 +197,38 @@ for symbol in posthog.BeforeSend posthog.LossReason; do
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.12.0 program"
+
+mkdir "$work/spans"
+cd "$work/spans"
+sed -e 's/tag: "v0.6.3"/tag: "v0.14.0"/' -e '/allow_ffi: true/d' -e '/name: "tls"/s/.*/        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }/' \
+  -e 's/^    grants: \[/&\n        Grant { via: ["posthog", "tls"], source: .Blood, caps: [.Fs] }/' "$work/app/package.blood" |
+  awk '{ gsub(/\\n/, "\n"); print }' > package.blood
+cat > main.blood <<'PROGRAM'
+namespace app
+
+fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
+    let tracer = otel.Tracer.new(otel.TracerConfig {})?
+    if tracer.start_now("charge", .Client).finish_now() is .Some(done) { let _ = client.capture_span(done) }
+}
+
+pub fn main() fails { std.os.Errno } {
+    provide { posthog.Live } {
+        provide { posthog.OsInfo.None } {
+            let client = posthog.Client.new(project_token: "phc_test")
+            defer client.shutdown()
+            charge(client)?
+        }
+    }
+}
+PROGRAM
+
+git init -q .
+blood pkg lock
+blood check
+git add -A
+git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.14.0"
+blood rewrite "$root/posthog/skill/migrations/to-0.15.0.rules" --apply | tee "$work/notes"
+for symbol in posthog.Client.capture_span posthog.OsInfo.None; do
+  grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
+done
+echo "migrated a 0.14.0 program"

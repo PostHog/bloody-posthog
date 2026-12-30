@@ -30,7 +30,7 @@ priv struct RequestRoot { span: Option<std.log.SpanContext> = .None }
 /// or `with_background_flush`.
 ///
 /// An event or exception that the program captures itself still names its person.
-pub layer Request(client: Client, move context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services } {
+pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services } {
     let steps: std.sync.Mutex<Steps> = std.sync.Mutex.new<Steps>(Steps {})
     let root: std.sync.Mutex<RequestRoot> = std.sync.Mutex.new<RequestRoot>(RequestRoot {})
     let owner: u64 = enter_request(client, context)

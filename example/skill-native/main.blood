@@ -36,18 +36,14 @@ pub fn main() -> u8 {
     }
 }
 
-/// One request: its span, its log records and the steps of its exceptions, linked to the person
-/// and to the trace of the caller. Leave it out, with `logs` and `traces` above, for events alone.
+/// One request: `Request` sends its span, its log records and the exceptions of `std.Log.error`,
+/// with the person and in the trace of the caller. Leave it out, with `logs` and `traces` above, for
+/// events alone.
 pub fn handle_request(client: posthog.Client, user_id: str, tracing: posthog.TracingContext) -> bool needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client), posthog.Logs(client) } {
-        // In a `provide` of its own: next to the two above, Blood refuses it as `provider_cycle`.
-        provide { posthog.ExceptionSteps(client) } {
-            provide { posthog.LogsFor(distinct_id: user_id.clone(), session_id: tracing.session_id.clone()) } {
-                let span = std.Log.span_at(.Info, "", tracing.trace, "POST /checkout", [.Str("otel.kind", "server")])
-                defer span.end()
-                std.Log.info("checkout started")
-                checkout(client, user_id, 0)
-            }
+    provide { posthog.Request(client, distinct_id: user_id.clone(), session_id: tracing.session_id.clone(), trace: tracing.trace) } {
+        std.Log.with_span("POST /checkout", [.Str("otel.kind", "server")]) {
+            std.Log.info("checkout started")
+            checkout(client, user_id, 0)
         }
     }
 }
