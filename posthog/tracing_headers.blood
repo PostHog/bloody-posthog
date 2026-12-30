@@ -229,15 +229,19 @@ priv fn unusable_hosts(config: TracingHeadersConfig) -> Vec<str> {
 /// An entry can be a whole URL by mistake, with a password or a token in it.
 priv fn without_secrets(entry: str) -> str {
     if entry.contains("@") { return "(an entry with `@`)" }
-    let out = ""
-    let slashes: u64 = 0
-    let is_url = entry.contains("://")
-    for ch in entry.chars() {
-        if ch == '/' { slashes += 1 }
-        if ch == '?' || ch == '#' || (ch == '/' && (!is_url || slashes > 2)) { return "$out..." }
-        out.push_scalar(ch)
+    let scheme = entry.find("://") ?? 0
+    let start = if scheme > 0 && host_end(entry, 0) == scheme + 1 { scheme + 3 } else { 0 }
+    let end = host_end(entry, start)
+    if end == entry.len() { entry.clone() } else { "${entry[0..end]}..." }
+}
+
+/// Where the path, the query or the fragment begins, from `start`.
+priv fn host_end(entry: str, start: u64) -> u64 {
+    for i in start..entry.len() {
+        let b = entry.byte(i)
+        if b == '/' || b == '\\' || b == '?' || b == '#' { return i }
     }
-    out
+    entry.len()
 }
 
 priv fn is_usable_origin(target: str) -> bool {
