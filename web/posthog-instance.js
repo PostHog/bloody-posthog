@@ -24,7 +24,10 @@ function pageOf(source) {
       return otherwise;
     }
   };
-  const isCapturing = (posthog) => Boolean(posthog.is_capturing?.() ?? !posthog.has_opted_out_capturing());
+  // In its cookieless modes posthog-js still captures for somebody who opted out, in a way that this
+  // SDK cannot.
+  const isCapturing = (posthog) => Boolean(posthog.is_capturing?.() ?? true) && !posthog.has_opted_out_capturing()
+    && posthog.get_distinct_id() !== COOKIELESS;
   const json = (value) => (value === undefined || value === null ? undefined : JSON.stringify(value));
 
   // As posthog-js decides whether its own events create a person.
@@ -45,7 +48,7 @@ function pageOf(source) {
     snapshot: () => attempt((posthog) => {
       if (!isCapturing(posthog)) return {};
       const distinctId = posthog.get_distinct_id();
-      if (!distinctId || distinctId === COOKIELESS) return { consent: true };
+      if (!distinctId) return { consent: true };
       const groups = Object.fromEntries(Object.entries(posthog.getGroups()).map(([type, key]) => [type, String(key)]));
       return { consent: true, distinctId, sessionId: posthog.get_session_id(), groups, personProfile: hasProfile(posthog, groups) };
     }, {}),
@@ -53,6 +56,8 @@ function pageOf(source) {
     context: () => json(current),
     // Consent that comes later is not for a call that was made before it.
     capturing: () => attempt((posthog) => (current?.consent && isCapturing(posthog) ? "1" : "0"), "0"),
+    // The capture options for an event of `person`.
+    optionsFor: (person) => (person && person === current?.distinctId && !current.personProfile ? { process_person_profile: false } : {}),
     flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
     payload: (key) => ofSamePerson((posthog) => (posthog.getFeatureFlagResult
       ? posthog.getFeatureFlagResult(key, { send_event: false })?.payload
@@ -110,8 +115,8 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   let crashPerson;
   if (crashReports) {
     const report = crashReporter({ ...crashReports, distinctId: () => crashPerson }, env);
-    captureCrash = async (...args) => {
-      if (!page || page.capturing() === "1") await report(...args);
+    captureCrash = async (event, properties) => {
+      if (!page || page.capturing() === "1") await report(event, properties, page?.optionsFor(crashPerson));
     };
   }
   if (captureCrash !== undefined && typeof captureCrash !== "function") {

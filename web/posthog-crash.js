@@ -103,7 +103,7 @@ export function crashReporter({ projectToken, host, distinctId } = {}, env = {})
   const problem = !token || token.startsWith("phx_") ? "pass the project's `phc_...` token as `projectToken`"
     : !isSafe(base) ? "`host` must start with https://" : undefined;
   if (problem) console.warn(`posthog: traps are not reported: ${problem}`);
-  return async (event, properties) => {
+  return async (event, properties, options = {}) => {
     if (problem) return;
     try {
       const person = String((typeof distinctId === "function" ? distinctId() : distinctId) ?? "").trim();
@@ -128,7 +128,7 @@ export function crashReporter({ projectToken, host, distinctId } = {}, env = {})
             uuid: id,
             distinct_id: person || uuid(),
             timestamp: now,
-            options: person ? {} : { process_person_profile: false },
+            options: person ? options : { process_person_profile: false },
             properties: {
               $lib: "posthog-blood",
               $lib_version: LIB_VERSION,

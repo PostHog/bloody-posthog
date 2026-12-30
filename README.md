@@ -915,7 +915,7 @@ pub fn pay_now(token: [u8], amount: u32) -> bool {
 - `page.flag(key)`, `page.is_enabled(key)` and `page.flag_payload(key)` read the flags that posthog-js has, without a request. posthog-js reports the read, so it counts once for the page. They have no value until posthog-js has loaded its flags.
 - **Nothing is captured after the person opted out, or before posthog-js has loaded.** Consent has to be there when `app.call` is made and when the export runs. `crashReports` sends no trap without it either. A `BeforeSend` layer of your own takes the place of the one that sees to this, so check `posthog.web.is_capturing()` in it.
 - Everything belongs to the person at the time of `app.call`, also when somebody else signs in before its turn. Call `Page.current()` in each export instead of keeping it.
-- In posthog-js's cookieless mode there are no ids to share, and events have no person.
+- In posthog-js's cookieless modes nothing is captured for a visitor without consent, because this SDK cannot capture without ids as posthog-js does.
 - This needs JSPI and posthog-js on the same page. A Web Worker cannot reach the page's posthog-js.
 
 ### WASI Preview 1 on Node

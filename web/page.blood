@@ -4,7 +4,7 @@ namespace posthog.web
 priv const MAX_JSON_DEPTH: u64 = 64
 
 /// The person, session and groups that posthog-js had when JavaScript made this call. Empty when
-/// the instance has no `posthogJs`, and when posthog-js keeps no ids, as in its cookieless mode.
+/// the instance has no `posthogJs`, and when the visitor has not consented.
 ///
 ///     let page = posthog.web.Page.current()
 ///     let _ = client.capture(page.event("Checked Out").with("amount", 12u64))
@@ -89,8 +89,8 @@ priv fn Page.ask_json(p: Page, kind: u32, key: str) -> Option<std.json.Value> ne
     try { .Some(std.json.decode_value_bytes(text, MAX_JSON_DEPTH)?) } catch { std.json.Bad { .. } => .None }
 }
 
-/// Whether the posthog-js of the page captures: `false` once the person opted out, and before
-/// posthog-js has loaded. `true` for an instance without `posthogJs`.
+/// Whether the posthog-js of the page captures: `false` once the person opted out, also in its
+/// cookieless modes, and before posthog-js has loaded. `true` for an instance without `posthogJs`.
 pub fn is_capturing() -> bool needs { Browser } { (ask_host(ASK_CAPTURING, "") ?? "1") == "1" }
 
 /// Drops everything while `is_capturing` is `false`. Part of `Live`. A `posthog.BeforeSend` layer of

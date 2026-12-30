@@ -263,7 +263,7 @@ web/page.blood:
   pub fn Page.is_enabled(p: Page, key: str) -> bool needs { Browser }  // Whether posthog-js has the flag on, with any variant.
   pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event  // Gives an event the session and the groups, and the person if it has none.
   pub fn Page.session_id(p: Page) -> str  // The session, which links to its replay.
-  pub fn is_capturing() -> bool needs { Browser }  // Whether the posthog-js of the page captures: `false` once the person opted out, and before posthog-js has loaded.
+  pub fn is_capturing() -> bool needs { Browser }  // Whether the posthog-js of the page captures: `false` once the person opted out, also in its cookieless modes, and before posthog-js has loaded.
 
 The public fields, variants and operations of the types above:
 
@@ -937,7 +937,7 @@ pub shareable extern service Browser {
 }
 
 /// The person, session and groups that posthog-js had when JavaScript made this call. Empty when
-/// the instance has no `posthogJs`, and when posthog-js keeps no ids, as in its cookieless mode.
+/// the instance has no `posthogJs`, and when the visitor has not consented.
 ///
 ///     let page = posthog.web.Page.current()
 ///     let _ = client.capture(page.event("Checked Out").with("amount", 12u64))
