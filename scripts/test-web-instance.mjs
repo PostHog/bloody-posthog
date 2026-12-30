@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { posthogInstance } from "../web/posthog-instance.js";
+import { posthogInstance, posthogPool } from "../web/posthog-instance.js";
 
 const module = await WebAssembly.compile(await readFile(process.argv[2]));
 const host = "https://example.test";
@@ -187,6 +187,49 @@ test("isolated requests overlap, but calls on one instance take turns", { timeou
   assert.deepEqual(await Promise.all([slow, waiting]), [1, 1]);
   assert.deepEqual(requests, ["/slow/headers", "/large", "/Jos%C3%A9/headers"]);
   assert.deepEqual(allocations, ["alloc", "alloc", "free", "free", "alloc", "alloc", "free", "free"]);
+});
+
+test("a pool runs calls at the same time, and the rest in order", { timeout: 5000 }, async (t) => {
+  const made = t.mock.method(WebAssembly, "instantiate");
+  const requests = [];
+  const answers = [];
+  t.mock.method(globalThis, "fetch", (url) => {
+    requests.push(new URL(url).pathname);
+    return new Promise((resolve) => answers.push(() => resolve(new Response("short and stout", { status: 418, headers: { "X-Teapot": "yes" } }))));
+  });
+  const pool = posthogPool(module, { size: 2 });
+  const bytes = Buffer.from(`${host}/3`);
+  const calls = [`${host}/1`, `${host}/2`, bytes, `${host}/4`].map((base) => pool.call("run_case", "headers", base));
+  bytes.fill(0);
+  await until(() => requests.length === 2);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(requests, ["/1/headers", "/2/headers"]);
+  for (let i = 0; i < 4; i++) {
+    await until(() => answers.length > i);
+    answers[i]();
+  }
+  assert.deepEqual(await Promise.all(calls), [1, 1, 1, 1]);
+  assert.deepEqual(requests.slice(2), ["/3/headers", "/4/headers"]);
+  assert.equal(await pool.call("run_case", "random", ""), 1);
+  assert.equal(made.mock.callCount(), 2);
+});
+
+test("a pool replaces an instance that trapped or could not be made", async (t) => {
+  const made = t.mock.method(WebAssembly, "instantiate");
+  made.mock.mockImplementationOnce(async () => { throw new RangeError("out of memory"); });
+  const reports = [];
+  const pool = posthogPool(module, { size: 1, captureCrash: (...args) => reports.push(args) });
+  const results = await Promise.allSettled(["random", "trap", "random", "random"].map((name) => pool.call("run_case", name, "")));
+  assert.deepEqual(results.map((r) => r.value ?? r.reason.name), ["RangeError", "RuntimeError", 1, 1]);
+  assert.equal(reports.length, 1);
+  assert.equal(made.mock.callCount(), 3);
+  assert.throws(() => posthogPool(module, { size: 0 }), /size/);
+});
+
+test("a pool keeps no client", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  assert.equal(await posthogPool(module).call("ph_connect", host, 100, 10), 0n);
+  assert.match(warn.mock.calls[0].arguments[0], /posthogInstance/);
 });
 
 test("an escaping trap is reported once, and queued calls cannot reenter the failed instance", async () => {

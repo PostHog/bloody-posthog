@@ -810,7 +810,16 @@ const app = await posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: "phc_.
 
 The module gets only what the SDK reads: `POSTHOG_PROJECT_TOKEN`, `POSTHOG_HOST`, `POSTHOG_DEBUG`, `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `OTEL_SERVICE_NAME`. On a server you can therefore pass `process.env`. `posthogWasi`, `posthogAsync` and `posthogImports` take `env` too.
 
-Calls on one instance take turns, even while an export waits for the network. For concurrent requests, call `await posthogInstance(module)` inside each request handler. The instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
+Calls on one instance take turns, even while an export waits for the network. For concurrent requests, use a pool, which runs each call on a free instance of its own:
+
+```js
+import { posthogPool } from "./posthog-instance.js";
+
+const pool = posthogPool(module, { size: 8 });
+await pool.call("checkout", token, user);
+```
+
+It makes up to `size` instances (default 8) when they are needed, and further calls wait their turn. After a trap it replaces the instance. The other options are those of `posthogInstance`. An export that a pool runs shuts its client down before it returns, as `checkout` does: a client [kept between calls](#flushing-between-calls) belongs to one instance, so `posthog.web.keep` returns zero in a pool. On Cloudflare Workers, call `await posthogInstance(module)` inside each request handler instead, because one request may not wait for another. Instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
 With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
 

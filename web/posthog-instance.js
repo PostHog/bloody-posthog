@@ -17,6 +17,7 @@ const FLUSH = 3;
 const SHUTDOWN = 4;
 const IDLE = 0xffffffff;
 const INVALID = 0xfffffffe;
+const KEEP_REFUSED = 2;
 
 /**
  * Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`.
@@ -33,7 +34,11 @@ const INVALID = 0xfffffffe;
  * `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)`
  * by a client of your own.
  */
-export async function posthogInstance(module, { env, crashReports, captureCrash } = {}) {
+export async function posthogInstance(module, options) {
+  return createInstance(module, options);
+}
+
+async function createInstance(module, { env, crashReports, captureCrash } = {}, { pooled = false } = {}) {
   if (crashReports && captureCrash) throw new TypeError("pass either crashReports or captureCrash");
   if (crashReports) captureCrash = crashReporter(crashReports === true ? {} : crashReports, env);
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
@@ -101,6 +106,10 @@ export async function posthogInstance(module, { env, crashReports, captureCrash 
 
   // Runs inside `posthog.web.keep`. 1 says that this host flushes the client.
   function keep(handle) {
+    if (pooled) {
+      console.warn("posthog: a posthogPool cannot keep a client, because its calls run on any instance; use posthogInstance");
+      return KEEP_REFUSED;
+    }
     if (!clients.size) globalThis.document?.addEventListener("visibilitychange", onVisibility);
     clients.set(handle, {});
     return 1;
@@ -203,5 +212,52 @@ export async function posthogInstance(module, { env, crashReports, captureCrash 
     return { shutdown: () => close(handle, client) };
   }
 
-  return { call, flush, shutdown, background };
+  return {
+    call, flush, shutdown, background,
+    /** Whether an export trapped, after which every call fails. */
+    get trapped() { return trapped; },
+  };
+}
+
+/**
+ * Runs calls at the same time, each on one of up to `size` instances of a compiled
+ * WebAssembly.Module, and returns `{ call }`. Further calls wait for the first free instance, in
+ * order. Instances are made when they are needed and used again, except after a trap. Takes the
+ * options of `posthogInstance`.
+ *
+ * For exports that do their work in one call and shut their client down. Handles do not work,
+ * because the next call may run on another instance: `posthog.web.keep` returns zero here.
+ */
+export function posthogPool(module, { size = 8, ...options } = {}) {
+  if (!Number.isInteger(size) || size < 1) throw new RangeError("expected a positive pool size");
+  const free = [];
+  const waiting = [];
+  let count = 0;
+
+  async function run(app, name, values) {
+    try {
+      app ??= await createInstance(module, options, { pooled: true });
+      return await app.call(name, ...values);
+    } finally {
+      const reusable = app && !app.trapped ? app : undefined;
+      const next = waiting.shift();
+      if (next) next(reusable);
+      else if (reusable) free.push(reusable);
+      else count--;
+    }
+  }
+
+  /** Call the export `name` on a free instance and return a promise of its result, like `call` of `posthogInstance`. */
+  async function call(name, ...args) {
+    // The caller may change its buffers while the call waits.
+    const values = args.map(snapshot);
+    if (free.length) return run(free.pop(), name, values);
+    if (count < size) {
+      count++;
+      return run(undefined, name, values);
+    }
+    return run(await new Promise((resolve) => waiting.push(resolve)), name, values);
+  }
+
+  return { call };
 }

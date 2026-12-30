@@ -54,7 +54,7 @@ blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.w
 
 `posthog.js` alone throws outside a Web Worker. For a website that must support every browser, use the Web Worker.
 
-With JSPI, compile once and use `const app = await posthogInstance(module)` from `posthog-instance.js`. Create a separate instance per concurrent request. Calls on one instance take turns: even the allocator cannot enter while an export waits for the network. After a trap, discard the instance.
+With JSPI, compile once and use `const app = await posthogInstance(module)` from `posthog-instance.js`. Calls on one instance take turns: even the allocator cannot enter while an export waits for the network. After a trap, discard the instance. For concurrent requests on a server, `const pool = posthogPool(module, { size: 8 })` from the same file has the same `call`, runs each on a free instance and replaces one that trapped. Its exports shut their client down before they return: `posthog.web.keep` returns zero in a pool. On Cloudflare Workers, make an instance for each request instead.
 
 - `await app.call("checkout", token, host, user, amount)` copies strings and `Uint8Array`s as `[u8]` and frees them afterwards. Pass scalars directly. Match the export's signature; never accept arbitrary export names or pointers from a user.
 - If you use `posthogAsync` directly instead, wrap every SDK export with the same `posthog.wrap` and `await` it. The wrapper does not serialize your own `blood_alloc` and `blood_free` calls.
