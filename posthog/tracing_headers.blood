@@ -263,7 +263,7 @@ priv fn warn_unusable_hosts(c: Client, hosts: Vec<str>) needs { Reporter } {
         s.hosts_warned = true
         first
     }
-    if first { report_warning(c, "`TracingHeaders` has hosts that match no request: ${std.text.join(hosts, ", ")}. Use `api.example.com`, or `*.example.com` for its subdomains") }
+    if first { report_warning(c, "`TracingHeaders` has hosts that match no request: ${std.text.join(hosts, ", ")}. Use `example.com` for that host, or `*.example.com` for every subdomain of it") }
 }
 
 /// Replaces the ids. When one cannot be a header, there is none: a session alone would keep the
