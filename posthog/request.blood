@@ -54,7 +54,7 @@ pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend,
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let outer = if parent is .Some { parent } else { active_span(client.spans, span_of_request(root, context)) }
         // Without tracing a span still gives its records and exceptions the same ids, as in `Logs`.
-        let open = if tracing(client) is .Some { record_span(client, level, target, outer, name, fields, context) }
+        let open = if tracing(client) is .Some { record_span(client, level, target, outer, name, fields, context, true) }
             else { open_span(client, level, target, outer, name, fields) }
         let begun = open?
         if std.tasks.job_id() == owner { root.with { mut r => if r.span is .None { r.span = .Some(begun.ctx) } } }

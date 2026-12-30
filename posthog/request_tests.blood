@@ -461,3 +461,25 @@ test "Redact removes where a frame of an exception was" {
     let names: Vec<str> = ["filename", "type"]
     assert redacted_exception(frame, names, .Exception) == json(r#"[{"type":"E","stacktrace":{"type":"raw","frames":[{"platform":"native","function":"f"}]}}]"#)
 }
+
+priv fn requests_in_one_trace(c: Client, own: std.log.SpanContext, inner: TracingContext) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "outer", session_id: "s-outer", trace: .Some(own), trace_state: "outer=1") } { span_of_inner(c, inner) }
+}
+
+priv fn span_of_inner(c: Client, inner: TracingContext) needs { Services, std.Log } {
+    provide { Request(c, inner) } { std.Log.with_span("inner") { std.Log.info("inner") } }
+}
+
+test "an inner request does not take over the session or the tracestate of the outer one" {
+    let trace = a_caller()?
+    for (person, state) in [("inner", "inner=1"), ("", "")] {
+        provide { Test, std.Log.Null } {
+            let c = traced_client()
+            requests_in_one_trace(c, trace, TracingContext { distinct_id: person.clone(), trace: .Some(trace), trace_state: state.clone() })
+            let _ = c.shutdown()
+            let (span, log) = (Test.spans()[0].clone(), Test.logs()[0].clone())
+            assert span.attribute(DISTINCT_ID) == log.attribute(DISTINCT_ID) && span.attribute(DISTINCT_ID) == (if person.is_empty() { Option<std.json.Value>.None } else { .Some(text_value(person)) })
+            assert span.attribute(SESSION_ID).is_none() && log.attribute(SESSION_ID).is_none() && span.trace_state == state
+        }
+    }
+}
