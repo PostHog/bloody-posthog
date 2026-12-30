@@ -24,11 +24,11 @@ Package {
     ]
     ffi: Ffi { symbols: ["checkout"] }
     grants: [
-        Grant { via: ["posthog", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
+        Grant { via: ["posthog", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["posthog", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
 }
 ```

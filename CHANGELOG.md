@@ -5,6 +5,14 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 ## Unreleased
 
 - Fixed: on Windows, `posthog-supervise` sends only the file name of the program as `program`. Before, it sent the whole path, which can contain the name of a person.
+- Changed: the SDK is built and tested with Blood 0.0.27, and no longer works with 0.0.26, whose `otel` and `tls` packages are different.
+- Changed: `posthog.Live` and `posthog.native.Live` include `tls.Unaudited`, because Blood 0.0.27 has a program choose its TLS. It is the TLS written in Blood that they used before without naming it. A `main` that provides one of them does not change. If you provide `http.Client.Live` or `http.ClientFetch` without them, provide a `tls.Tls` layer too.
+
+To upgrade:
+
+- Add `source: .Blood` to every `Grant` for a Blood package, as in `Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }`. Blood 0.0.27 refuses a grant without it, and 0.0.26 one with it. `posthog/skill/scripts/check-install.sh` names the grants that lack it.
+- If the program depends on `tls` itself, remove its grant for `tls`.
+- Set `toolchain`, if you have it, to `"0.0.27"`, and run `blood pkg update`.
 
 ## 0.13.0 - 2026-12-30
 

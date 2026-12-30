@@ -86,8 +86,9 @@ function dep(name, path, ffi,    found, line) {
 }
 function grant(via, list,    found, line) {
   found = block(granted, "Grant", "via:[" via "]")
-  line = "Grant { via: [" via "], " caps_line(list) " }"
+  line = "Grant { via: [" via "], source: .Blood, " caps_line(list) " }"
   if (found == "") { need("add to `grants` in " grants_file, line); return }
+  if (index(squeezed(found), "source:.Blood") == 0) need("the grant for " via " needs", "source: .Blood")
   if (missing_caps(found, list)) need("the grant for " via " needs", caps_line(list))
 }
 BEGIN {
@@ -115,7 +116,7 @@ BEGIN {
   if (block(package, "Dep", "name: \"http\"") != "" || member_has_http) via = "\"http\""
   else { via = "\"posthog\", \"http\""; grant(via, HTTP) }
   grant(via ", \"schedule\"", "Clock")
-  grant(via ", \"tls\"", "Fs")
+  if (block(package, "Dep", "name: \"tls\"") == "" && !member_has_tls) grant(via ", \"tls\"", "Fs")
   grant(via ", \"tls.io\"", "Fs Net")
   if (block(package, "Dep", "name: \"otel\"") == "" && !member_has_otel) grant("\"posthog\", \"otel\"", "Clock Env Random")
   if (bad) { print "then run `blood pkg lock`"; exit 1 }
@@ -124,6 +125,7 @@ BEGIN {
 
 member_has_http=0
 member_has_otel=0
+member_has_tls=0
 if [ -n "$workspace" ]; then
   members=$(awk -v mode=members "$program" "$workspace/workspace.blood")
   while IFS= read -r member; do
@@ -134,6 +136,7 @@ if [ -n "$workspace" ]; then
       [ -f "$manifest" ] || continue
       if awk -v mode=has -v name=http "$program" "$manifest"; then member_has_http=1; fi
       if awk -v mode=has -v name=otel "$program" "$manifest"; then member_has_otel=1; fi
+      if awk -v mode=has -v name=tls "$program" "$manifest"; then member_has_tls=1; fi
     done
     unset IFS
   done <<MEMBERS
@@ -141,4 +144,4 @@ $members
 MEMBERS
 fi
 
-awk -v grants_file="$grants" -v member_has_http="$member_has_http" -v member_has_otel="$member_has_otel" "$program" "$dir/package.blood"
+awk -v grants_file="$grants" -v member_has_http="$member_has_http" -v member_has_otel="$member_has_otel" -v member_has_tls="$member_has_tls" "$program" "$dir/package.blood"

@@ -141,9 +141,9 @@ test "a span continues the trace of a request, also one that was not sampled" {
         assert header.starts_with("00-0af7651916cd43dd8448eb211c80319c-") && header.ends_with("-00") && !header.contains("b7ad6b7169203331")
         let spans = spans_of(trace_requests()[0])?
         let (inner, handle) = (spans[0].clone(), spans[1].clone())
-        assert handle.name == "handle" && handle.parent_span_id == .Some(caller.span_id) && handle.parent_is_remote
+        assert handle.name == "handle" && handle.parent_span_id == .Some(caller.span_id) && handle.parent_locality == .Remote
         assert handle.otlp_flags() == 0x300
-        assert inner.parent_span_id == .Some(handle.context.span.span_id) && !inner.parent_is_remote && inner.otlp_flags() == 0x100
+        assert inner.parent_span_id == .Some(handle.context.span.span_id) && inner.parent_locality == .Local && inner.otlp_flags() == 0x100
         assert inner.context.span.trace_id == caller.trace_id
     }
 }
