@@ -94,7 +94,7 @@ This version changes how a client gets its project token. See "To upgrade" below
 
 To upgrade:
 
-- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.blood --apply` with [to-0.9.0.rules](posthog/skill/migrations/to-0.9.0.rules).
+- While the program still builds with 0.8.0, run `blood rewrite to-0.9.0.rules --apply` with [to-0.9.0.rules](posthog/skill/migrations/to-0.9.0.rules).
 - Replace `posthog.Client.new(token, host: host)` with `posthog.Client.new(project_token: token, host: host)`, and `posthog.Client.new("", flush_at: 20)` with `posthog.Client.new(flush_at: 20)`.
 - Replace `posthog.supervise(token) { .. }` with `posthog.supervise(project_token: token) { .. }`, or with `posthog.supervise() { .. }` for the token of the environment.
 - A `Reporter` layer that counts lost events now also counts those that a full queue refuses.
@@ -131,7 +131,7 @@ This version changes what `capture`, `flush` and `shutdown` return, and moves st
 
 To upgrade:
 
-- While the program still builds with 0.6.3, run `blood rewrite to-0.7.0.blood --apply` with [to-0.7.0.rules](posthog/skill/migrations/to-0.7.0.rules). It replaces `.is_some()` and `.is_none()` on a capture, and names the places that the steps below are about.
+- While the program still builds with 0.6.3, run `blood rewrite to-0.7.0.rules --apply` with [to-0.7.0.rules](posthog/skill/migrations/to-0.7.0.rules). It replaces `.is_some()` and `.is_none()` on a capture, and names the places that the steps below are about.
 - Remove `allow_ffi: true` from the `posthog` dependency.
 - For stack traces or `supervise`, add the `posthog.native` dependency from the README and provide `posthog.native.Live` instead of `posthog.Live`. Without it, a program that calls `supervise` no longer compiles.
 - Replace `client.capture(..).is_some()` with `.is_queued()`, and other uses of the result with `.uuid()`.

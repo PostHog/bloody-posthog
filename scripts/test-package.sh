@@ -116,7 +116,8 @@ sed -e 's/tag: "v[0-9.]*"/tag: "v0.11.0"/' -e '/"otel"/d' package.blood > "$work
 if "$skill/scripts/check-install.sh" "$work/older" > "$work/missing"; then
   echo "check-install.sh accepted a manifest of another version" >&2; exit 1
 fi
-grep -qF 'is at v0.11.0' "$work/missing" && grep -qF 'references/upgrading.md' "$work/missing"
+grep -qF 'is at v0.11.0' "$work/missing"
+grep -qF 'references/upgrading.md' "$work/missing"
 ! grep -qF 'Grant {' "$work/missing" || { echo "check-install.sh gave the advice of this version to another one" >&2; exit 1; }
 sed -e '/path: "native"/s/tag: "v[0-9.]*"/tag: "v0.11.0"/' "$root/example/skill-native/package.blood" > "$work/mixed/package.blood"
 if "$skill/scripts/check-install.sh" "$work/mixed" > "$work/missing"; then

@@ -146,7 +146,7 @@ No `queued a span` line means that no span was queued. Check `traces` in the con
 **A `200` does not prove that the spans arrived:** PostHog gives it for unknown tokens too, and drops the spans. So look for them in the project once:
 
 - Give the client a resource attribute that only this run has: `traces: .Some(posthog.TracesConfig { resource_attributes: posthog.LogAttributes.new().with("run", run_id) })`.
-- With the PostHog MCP server or the `ph` CLI, look for the spans of the `service_name` in that minute, and compare their number with `report.spans.sent`. Check that a child names its parent, and that the first span of a request has the person.
+- With the PostHog MCP server or the `ph` CLI, look for the spans with that `run` attribute, and compare their number with `report.spans.sent`. Check that a child names its parent, and that the first span of a request has the person.
 - Without either tool, ask the user to open the traces of the `service_name` in PostHog.
 
 ## Tests
