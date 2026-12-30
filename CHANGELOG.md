@@ -2,6 +2,10 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Fixed: on Windows, `posthog-supervise` sends only the file name of the program as `program`. Before, it sent the whole path, which can contain the name of a person.
+
 ## 0.13.0 - 2026-12-30
 
 - Changed: on servers (the default), `LogExceptions` still reports errors but no longer shares log steps across requests. To include steps, provide `posthog.ExceptionSteps(client)` once per request. Single-user clients keep their existing behavior.

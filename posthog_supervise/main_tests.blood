@@ -99,3 +99,11 @@ test "the wrapper uses only the program's mapped image, never a relative address
         }
     }
 }
+
+test "a report names the program without its folder" {
+    for path in ["app.exe", "C:\\Users\\ada\\app.exe", "C:/Users/ada/app.exe", ".\\app.exe", "C:app.exe", "\\\\server\\share\\app.exe"] {
+        assert program_name(.Windows, path) == "app.exe"
+    }
+    for path in ["app", "/home/ada/app", "./app"] { assert program_name(.Posix, path) == "app" }
+    assert program_name(.Posix, "/srv/a\\b") == "a\\b"
+}
