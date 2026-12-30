@@ -10,8 +10,10 @@ function snapshot(value) {
 }
 
 /**
- * Instantiate a compiled WebAssembly.Module. Calls on this instance take turns, including
- * allocation and cleanup: even the allocator must not enter a suspended Blood stack.
+ * Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this
+ * instance take turns, including allocation and cleanup: even the allocator must not enter a
+ * suspended Blood stack. With `captureCrash(event, properties)`, a trap that escapes an export is
+ * reported through it as a fatal `$exception`, and thrown again.
  */
 export async function posthogInstance(module, { captureCrash } = {}) {
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
@@ -57,7 +59,7 @@ export async function posthogInstance(module, { captureCrash } = {}) {
     }
   }
 
-  /** Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
+  /** Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest. */
   async function call(name, ...args) {
     const values = args.map(snapshot);
     const result = last.then(() => {
@@ -70,7 +72,7 @@ export async function posthogInstance(module, { captureCrash } = {}) {
 
   const active = new Set();
 
-  /** Drive a client returned by posthog.web.keep until shutdown drains and releases it. */
+  /** Flush a client returned by posthog.web.keep every `intervalMs`, and return `{ shutdown }`, which drains and releases it. */
   function background(handle, intervalMs = 5000) {
     if (typeof handle !== "bigint" || !handle) throw new TypeError("expected a live Blood client handle");
     if (!Number.isInteger(intervalMs) || intervalMs < 1 || intervalMs > 0x7fffffff) {

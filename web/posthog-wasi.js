@@ -3,7 +3,7 @@ import { WASI } from "node:wasi";
 import { posthogAsync } from "./posthog-async.js";
 
 /**
- * Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI.
+ * Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI, and returns `{ wrap }`.
  * @param {WebAssembly.Module} module the compiled module, not a WASI command with `_start`
  */
 export async function posthogWasi(module) {

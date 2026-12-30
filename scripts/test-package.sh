@@ -19,7 +19,7 @@ check_versions() {
     { echo "the README does not install v$version of all three packages" >&2; return 1; }
   "$at/scripts/changelog.sh" "$version" > /dev/null
   for readme in posthog native web; do
-    grep -qF "branch v$version " "$at/$readme/README.md" ||
+    grep -qF "tree/v$version#readme" "$at/$readme/README.md" ||
       { echo "$readme/README.md is not at $version, the version in posthog/package.blood" >&2; return 1; }
   done
   skill="$at/posthog/skill"
@@ -122,16 +122,39 @@ if "$skill/scripts/check-install.sh" "$work/tests-only" > "$work/missing"; then
   echo "check-install.sh accepted a package that has the SDK only in test_deps" >&2; exit 1
 fi
 grep -qF 'add to `deps` in package.blood' "$work/missing"
+# The advice is that of one version, so another one is named instead of checked.
+mkdir "$work/older" "$work/mixed"
+sed -e 's/tag: "v[0-9.]*"/tag: "v0.11.0"/' -e '/"otel"/d' package.blood > "$work/older/package.blood"
+if "$skill/scripts/check-install.sh" "$work/older" > "$work/missing"; then
+  echo "check-install.sh accepted a manifest of another version" >&2; exit 1
+fi
+grep -qF 'is at v0.11.0' "$work/missing"
+grep -qF 'references/upgrading.md' "$work/missing"
+! grep -qF 'Grant {' "$work/missing" || { echo "check-install.sh gave the advice of this version to another one" >&2; exit 1; }
+sed -e '/path: "native"/s/tag: "v[0-9.]*"/tag: "v0.11.0"/' "$root/example/skill-native/package.blood" > "$work/mixed/package.blood"
+if "$skill/scripts/check-install.sh" "$work/mixed" > "$work/missing"; then
+  echo "check-install.sh accepted posthog.native at another tag than posthog" >&2; exit 1
+fi
+grep -qF 'the `posthog.native` dependency needs the tag of `posthog`' "$work/missing"
+grep -qF 'tag: "v' "$work/missing"
 blood pkg lock
 blood check
 # The installed package has the skill of its version. The cache is elsewhere on Windows.
 cache=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
 hash=$(grep -A8 'name: "posthog"' package.lock | sed -n 's/.*hash: "blake3:\(.*\)"/\1/p' | head -1)
 if [ -d "$cache/$hash" ]; then
-  grep -qF "branch v$version " "$cache/$hash/README.md"
+  grep -qF "tree/v$version#readme" "$cache/$hash/README.md"
   grep -qF "SDK \`v$version\`" "$cache/$hash/skill/SKILL.md"
   [ -f "$cache/$hash/skill/references/api.txt" ] && [ -f "$cache/$hash/skill/references/example-native.md" ]
 fi
+# The READMEs copy the skill from the folder that this prints.
+installed=$(blood pkg info posthog | tr -d '\r' | sed -n 's/^ *cached: //p')
+[ -f "$installed/skill/SKILL.md" ] || { echo "\`blood pkg info posthog\` does not print where the skill is" >&2; exit 1; }
+# With what an upgrade needs: the guide, and every rule file that it names.
+[ -f "$installed/skill/references/upgrading.md" ] || { echo "the installed skill has no upgrading.md" >&2; exit 1; }
+for rules in $(grep -oE 'to-[0-9.]+\.rules' "$root/posthog/skill/references/upgrading.md" | sort -u); do
+  [ -f "$installed/skill/migrations/$rules" ] || { echo "the installed skill has no migrations/$rules, which upgrading.md names" >&2; exit 1; }
+done
 blood build app.main -o "$work/out"
 blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"

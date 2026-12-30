@@ -35,3 +35,23 @@ test "without PostHog the old checkout is used and nothing fails" {
         assert posthog.Test.lost()[0].reason == .Http { status: 503 }
     }
 }
+
+test "a request has a span, a log record and an exception with its steps, in one trace" {
+    provide { posthog.Test, std.Log.Null } {
+        let client = posthog.Client.new(
+            project_token: "phc_test",
+            logs: posthog.LogsConfig { service_name: "app" },
+            traces: .Some(posthog.TracesConfig {}),
+        )
+        assert !handle_request(client, "user-1", posthog.TracingContext {})
+        assert client.shutdown().is_complete()
+        let spans = posthog.Test.spans()
+        assert spans.len() == 1 && spans[0].name == "POST /checkout" && spans[0].kind == "server"
+        let logs = posthog.Test.logs()
+        assert logs.len() == 1 && logs[0].body == "checkout started" && logs[0].trace_id == spans[0].trace_id
+        let errors = posthog.Test.events_named("$$exception")
+        assert errors.len() == 1 && errors[0].distinct_id == "user-1"
+        assert errors[0].property("$$trace_id") == .Some(.Str { value: spans[0].trace_id.clone() })
+        assert errors[0].property("$$exception_steps").is_some()
+    }
+}
