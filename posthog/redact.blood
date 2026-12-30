@@ -3,7 +3,8 @@ namespace posthog
 
 /// Removes every value with one of these names from events, log records and spans before they are
 /// queued: properties and attributes, person and group properties, the fields of exception steps,
-/// and what is inside of lists and objects. The names are exact, letter case included.
+/// and what is inside of lists and objects. The names are exact, letter case included. Only the keys
+/// that PostHog needs to read an exception stay, such as its `type` and `value`.
 ///
 ///     provide { posthog.Live } {
 ///         provide { posthog.Redact(["email", "card_number"]) } { serve() }
@@ -44,9 +45,8 @@ priv fn is_needed(part: ExceptionPart, key: str) -> bool {
         .Exception => ["type", "value", "mechanism", "stacktrace"].any({ k => k == key }),
         .Mechanism => ["type", "handled", "synthetic", "exception_id"].any({ k => k == key }),
         .Stack => ["type", "frames"].any({ k => k == key }),
-        .Frame => [
-            "platform", "lang", "instruction_addr", "image_addr", "function", "filename", "lineno", "in_app", "client_resolved", "inline",
-        ].any({ k => k == key }),
+        // Not where it is: a path can hold the name of a person.
+        .Frame => ["platform", "lang", "instruction_addr", "image_addr", "in_app", "client_resolved", "inline"].any({ k => k == key }),
     }
 }
 

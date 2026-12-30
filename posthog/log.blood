@@ -68,7 +68,10 @@ pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, S
 
 /// The event with the steps of the request, when `client` captured it inside of one.
 priv fn with_steps(c: Client, steps: std.sync.Mutex<Steps>, move event: Event) -> Event {
-    if std.mem.replace(mut event.step_client, .None) == .Some(c.id) { attach_steps(steps, mut event) }
+    if event.step_client == .Some(c.id) {
+        event.step_client = .None
+        attach_steps(steps, mut event)
+    }
     event
 }
 

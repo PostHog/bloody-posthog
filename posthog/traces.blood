@@ -155,7 +155,11 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
     let (began, evicted, first) = c.traces.with { mut s =>
         // Another layer of this client recorded it already. Either may know what the other does not.
         if s.live.remove(key) is .Some(live) {
-            for e in data.attributes { fill_entry(mut live.data.attributes, e.key, e.value.clone()) }
+            for e in data.attributes {
+                // Of two requests the inner one is whom the span is about, and it comes last.
+                if e.key == DISTINCT_ID || e.key == SESSION_ID { put_entry(mut live.data.attributes, e.key, e.value.clone()) }
+                else { fill_entry(mut live.data.attributes, e.key, e.value.clone()) }
+            }
             if live.data.trace_state.is_empty() { live.data.trace_state = data.trace_state.clone() }
             let _ = s.live.insert(key, move live)
             return (true, 0u64, false)
@@ -258,7 +262,7 @@ priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<
     match move below {
         .Some(open) => {
             // Whatever its level: a span inside it may be sent, and would miss its parent.
-            if records && tracing(c) is .Some(config) {
+            if records && !is_refused && tracing(c) is .Some(config) {
                 let _ = begin_live(c, config, open.ctx, parent_of(open, outer), name, fields, context)
             }
             push_span(c.spans, OpenSpan { ctx: open.ctx, is_below: true })

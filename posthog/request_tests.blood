@@ -381,12 +381,13 @@ test "a request of the program to itself does not change the span that sent it" 
     }
 }
 
-priv fn too_many(c: Client) needs { Services, std.Log } {
+priv fn too_many(c: Client, is_kept: bool) needs { Services, std.Log } {
     provide { Traces(c) } {
         provide { Request(c, distinct_id: "user-1") } {
             let one = std.Log.span("one")
-            let two = std.Log.span("two")
-            assert one.is_active() && !two.is_active()
+            // `SpanLog` makes the id of the length.
+            let two = std.Log.span("second")
+            assert one.is_active() && two.is_active() == is_kept
             two.end()
             one.end()
         }
@@ -396,8 +397,67 @@ priv fn too_many(c: Client) needs { Services, std.Log } {
 test "a span without room is lost once, however many layers there are" {
     provide { Test, std.Log.Null } {
         let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_live_spans: 1 }))
-        too_many(c)
+        too_many(c, false)
         let _ = c.shutdown()
         assert Test.lost_spans() == [SpanLoss { count: 1, reason: .TooManyOpenSpans }] && Test.spans().len() == 1
     }
+}
+
+test "a span without room that the log underneath keeps is lost once too" {
+    provide { Test, SpanLog } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_live_spans: 1 }))
+        too_many(c, true)
+        let _ = c.shutdown()
+        assert Test.lost_spans() == [SpanLoss { count: 1, reason: .TooManyOpenSpans }] && Test.spans().len() == 1
+    }
+}
+
+priv fn request_in_request(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "outer", session_id: "s-outer") } { inner_request(c) }
+}
+
+priv fn inner_request(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "inner", session_id: "s-inner") } {
+        std.Log.with_span("inner") { std.Log.info("inner") }
+        std.Log.with_span("named", [.Str("posthogDistinctId", "own")]) {}
+    }
+}
+
+test "of two requests the inner one says whom a span and a record are about" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        request_in_request(c)
+        let _ = c.shutdown()
+        assert Test.logs().len() == 1 && Test.logs()[0].attribute(DISTINCT_ID) == .Some(text_value("inner"))
+        let spans = Test.spans()
+        assert spans[0].attribute(DISTINCT_ID) == .Some(text_value("inner")) && spans[0].attribute(SESSION_ID) == .Some(text_value("s-inner"))
+        assert spans[1].attribute(DISTINCT_ID) == .Some(text_value("own"))
+    }
+}
+
+priv fn capture_with_outer(a: Client, b: Client) needs { Services, std.Log } {
+    provide { Request(a, distinct_id: "user-1") } {
+        std.Log.info("a step")
+        capture_inside(a, b)
+    }
+}
+
+priv fn capture_inside(a: Client, b: Client) needs { Services, std.Log } {
+    provide { Request(b, distinct_id: "user-1") } { let _ = a.capture_exception("caught") }
+}
+
+test "an exception gets the steps of its own client, also inside the request of another" {
+    provide { Test, std.Log.Null } {
+        let (a, b) = (traced_client(), traced_client())
+        capture_with_outer(a, b)
+        let _ = a.shutdown()
+        let _ = b.shutdown()
+        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_steps").unwrap_or(.Null)).contains("a step")
+    }
+}
+
+test "Redact removes where a frame of an exception was" {
+    let frame = json(r#"[{"type":"E","stacktrace":{"type":"raw","frames":[{"platform":"native","filename":"/home/ann/a","function":"f"}]}}]"#)
+    let names: Vec<str> = ["filename", "type"]
+    assert redacted_exception(frame, names, .Exception) == json(r#"[{"type":"E","stacktrace":{"type":"raw","frames":[{"platform":"native","function":"f"}]}}]"#)
 }

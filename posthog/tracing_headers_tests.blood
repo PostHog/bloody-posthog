@@ -519,10 +519,14 @@ test "the tracing headers of a request itself do not follow a redirect to a host
     }
 }
 
-priv fn batch_with_own(client: Client) needs { Services } {
+priv fn batch_with_own(client: Client) -> str needs { Services } {
     provide { TracingHeaders(client, TracingHeadersConfig { redirects: .Some(.{}) }) } {
-        let request = http.ClientRequest.get("https://a.test/").with_header("X-POSTHOG-DISTINCT-ID", "own") ?? return
-        let _ = http.Client.execute_all([request, http.ClientRequest.get("https://b.test/")], 1)
+        let request = http.ClientRequest.get("https://a.test/").with_header("X-POSTHOG-DISTINCT-ID", "own") ?? return "no request"
+        let same = http.ClientRequest.get("https://c.test/").with_header("X-POSTHOG-DISTINCT-ID", "same") ?? return "no request"
+        let results = http.Client.execute_all([request, http.ClientRequest.get("https://b.test/"), same, http.ClientRequest.get("https://a.test/")], 1)
+        let urls: Vec<str> = []
+        for result in move results { urls.push(match result { .Ok(r) => r.url.clone(), .Err(_) => "failed" }) }
+        std.text.join(urls, " ")
     }
 }
 
@@ -531,7 +535,8 @@ priv layer MovedInBatch: http.Client needs { http.Client, http.ClientStubCtrl } 
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
         for req in reqs {
-            http.ClientStubCtrl.set_default_reply(.Some(if req.url.contains("a.test") { reply_with(307, "Location", "https://b.test/moved", "") } else { ok("") }))
+            let next = if req.url.ends_with("c.test/") { "https://c.test/moved" } else { "https://b.test/moved" }
+            http.ClientStubCtrl.set_default_reply(.Some(if req.url.contains("a.test") || req.url.ends_with("c.test/") { reply_with(307, "Location", next, "") } else { ok("") }))
             for r in move http.Client.execute_all([copy_request(req)], max_in_flight) { out.push(move r) }
         }
         out
@@ -539,13 +544,20 @@ priv layer MovedInBatch: http.Client needs { http.Client, http.ClientStubCtrl } 
     ..
 }
 
-test "in a batch a redirect does not take headers to the host of another request" {
+test "in a batch each request keeps its headers for its own origin, and the results their order" {
     provide { Fakes, http.Client.Stub(.empty()), MovedInBatch } {
         let c = Client.new(config())
-        batch_with_own(c)
+        let urls = batch_with_own(c)
         let _ = c.shutdown()
         let requests = http.ClientStubCtrl.requests()
-        assert [r.url.clone() for r in requests] == ["https://a.test/", "https://b.test/", "https://b.test/moved"]
-        assert tracing_of(0) == "own|||" && tracing_of(2) == "|||"
+        assert urls == "https://a.test/ https://b.test/ https://c.test/ https://a.test/"
+        assert requests.len() == 7
+        for i in 0..7u64 {
+            let ids = tracing_of(i)
+            if requests[i].url.contains("b.test") { assert ids == "|||" }
+            // To its own origin a request keeps what the program gave it.
+            if requests[i].url.contains("c.test") { assert ids == "same|||" }
+        }
+        assert tracing_of(0) == "own|||"
     }
 }

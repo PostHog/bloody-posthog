@@ -146,33 +146,50 @@ pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): htt
         warn_unusable_hosts(client, unusable)
         if is_outside(client) { return http.Client.execute_all(reqs, max_in_flight) }
         let .Some(policy) = config.redirects else { return execute_traced(client, config, reqs, max_in_flight) }
-        provide { HeadersOfEachHop(client, config, origins_of(reqs)), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
+        let origins = origins_of(reqs)
+        if origins.len() < 2 || !reqs.any({ req => has_tracing_headers(req) }) { return follow_all(client, config, policy, origins, reqs, max_in_flight) }
+        // One origin after the other, because nothing says which request a redirect belongs to.
+        let done: Vec<(u64, Result<http.ClientResponse, http.ClientError>)> = []
+        for origin in origins {
+            let at = [i for i in 0..reqs.len() if origin_of(reqs[i]) == origin]
+            let results = follow_all(client, config, policy, [origin.clone()], [copy_request(reqs[i]) for i in at], max_in_flight)
+            let n: u64 = 0
+            for result in move results { done.push((at[n], move result)); n += 1 }
+        }
+        done.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for (_, result) in move done { out.push(move result) }
+        out
     }
     ..
 }
 
 /// Below `http.Client.Redirects`, which sends the request again for each redirect. `asked` is where
-/// the program itself sent something. Of a batch, the first wave is what it sent, and nothing says
-/// which of the requests a later one belongs to.
+/// the program itself sent something.
 priv layer HeadersOfEachHop(client: Client, config: TracingHeadersConfig, move asked: Vec<str>): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
-    let is_begun: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_traced(client, config, for_hop(config, asked, req))? }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
-        if !is_begun.swap(true, .Relaxed) { return execute_traced(client, config, reqs, max_in_flight) }
-        // With one origin there is no doubt.
-        let known = if asked.len() == 1 { asked.clone() } else { [] }
-        execute_traced(client, config, [for_hop(config, known, req) for req in reqs], max_in_flight)
+        execute_traced(client, config, [for_hop(config, asked, req) for req in reqs], max_in_flight)
     }
     ..
 }
 
+priv fn follow_all(c: Client, config: TracingHeadersConfig, policy: http.RedirectConfig, move asked: Vec<str>, reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>>
+    needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    provide { HeadersOfEachHop(c, config, move asked), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+/// The scheme, the host and the port, or an empty text for what is no URL.
+priv fn origin_of(req: http.ClientRequest) -> str { if (try std.url.parse(req.url)) is .Ok(url) { url.origin() } else { "" } }
+
 priv fn origins_of(reqs: [http.ClientRequest]) -> Vec<str> {
     let out: Vec<str> = []
-    for req in reqs {
-        if (try std.url.parse(req.url)) is .Ok(url) { if !out.contains(url.origin()) { out.push(url.origin()) } }
-    }
+    for req in reqs { if !out.contains(origin_of(req)) { out.push(origin_of(req)) } }
     out
+}
+
+priv fn has_tracing_headers(req: http.ClientRequest) -> bool {
+    [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER, TRACEPARENT_HEADER, TRACESTATE_HEADER].any({ name => req.headers.contains(name) })
 }
 
 /// The request, without the tracing headers that the program gave it when a redirect leads to an
