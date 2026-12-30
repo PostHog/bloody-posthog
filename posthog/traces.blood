@@ -84,7 +84,7 @@ priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Se
         }
         span.ctx = .Some(new_span_context(span.parent))
     }
-    let (ctx, parent, trace_state) = (span.ctx, span.parent, span.trace_state.clone())
+    let (ctx, parent) = (span.ctx, span.parent)
     let .Some(data) = BeforeSend.before_send_span(move span) else {
         report_debug(c, "BeforeSend dropped a span")
         return .Dropped
@@ -92,7 +92,6 @@ priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Se
     // `BeforeSend` may have returned the record of another span.
     data.ctx = ctx
     data.parent = parent
-    data.trace_state = move trace_state
     let now_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     if blank(data.name) { report_debug(c, "a span without a name is sent as `unknown`") }
     fit_span(mut data, config, now_ns)

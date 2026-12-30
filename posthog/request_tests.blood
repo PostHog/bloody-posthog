@@ -105,7 +105,7 @@ priv fn early(c: Client, caller: std.log.SpanContext) needs { Services, std.Log,
 priv fn among_others(c: Client) needs { Services, std.Log } {
     provide { Traces(c), Logs(c) } {
         provide { LogExceptions(c) } {
-            provide { Request(c, distinct_id: "user-1") } {
+            provide { Request(c, distinct_id: "user-1", session_id: "s-1") } {
                 std.Log.with_span("outside") { std.Log.info("one"); std.Log.error("two") }
                 more_layers(c)
             }
@@ -115,7 +115,11 @@ priv fn among_others(c: Client) needs { Services, std.Log } {
 
 priv fn more_layers(c: Client) needs { Services, std.Log } {
     provide { Traces(c), Logs(c) } {
-        std.Log.with_span("inside") { std.Log.info("three"); std.Log.error("four") }
+        provide { ExceptionSteps(c) } {
+            provide { LogExceptions(c) } {
+                std.Log.with_span("inside") { std.Log.info("three"); std.Log.error("four") }
+            }
+        }
     }
 }
 
@@ -126,7 +130,11 @@ test "nothing arrives twice, whatever other layers of the client are there" {
         assert c.shutdown().is_complete()
         assert [l.body.clone() for l in Test.logs()] == ["one", "two", "three", "four"]
         assert [s.name.clone() for s in Test.spans()] == ["outside", "inside"]
-        assert Test.events_named("$$exception").len() == 2
+        // The request sends all of it, so all of it has the person, also from the layers inside.
+        for l in Test.logs() { assert l.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && l.attribute(SESSION_ID) == .Some(text_value("s-1")) }
+        let errors = Test.events_named("$$exception")
+        assert errors.len() == 2
+        for e in errors { assert e.distinct_id == "user-1" && std.json.encode(e.property("$$exception_steps").unwrap_or(.Null)).contains("\"one\"") }
         assert Logged.lines() == ["info  one 0", "error  two 0", "info  three 0", "error  four 0"]
     }
 }
@@ -224,6 +232,10 @@ test "LogSpan gives the exceptions of a forked task its span" {
 priv fn redacted_request(c: Client) needs { Services, std.Log } {
     provide { Request(c, distinct_id: "user-1") } {
         std.Log.with_span("job", [.Str("email", "a@example.com"), .Str("ok", "span")]) {
+            let nested = json(r#"{"email":"a@example.com"}"#)
+            let _ = c.capture_log(LogRecord.new("nested").with("$$exception_list", nested))
+            let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested))
+            let _ = c.capture(named("Nested").with("$$exception_list", nested))
             let _ = c.add_span_event("sent", [.Str("email", "a@example.com"), .Str("ok", "event")])
             let _ = c.add_span_link(new_span_context(), [.Str("email", "a@example.com")])
             std.Log.info("a step", [.Str("email", "a@example.com"), .Str("ok", "step")])
@@ -241,14 +253,41 @@ test "Redact removes what it names from everything that is sent" {
             redacted_request(c)
             assert c.shutdown().is_complete()
         }
-        let (e, error, span) = (Test.events_named("E")[0].clone(), Test.events_named("$$exception")[0].clone(), Test.spans()[0].clone())
+        let (e, error, span) = (Test.events_named("E")[0].clone(), Test.events_named("$$exception")[0].clone(), Test.spans()[1].clone())
         assert e.property("list") == .Some(json(r#"[{"ok":["in a list"]}]"#)) && e.property("$$set") == .Some(json(r#"{"ok":"person"}"#)) && e.property("Email").is_some()
         let list = std.json.encode(error.property("$$exception_list").unwrap_or(.Null))
         assert list.contains("\"value\":\"failed\"") && error.property("value").is_none()
         let steps = std.json.encode(error.property("$$exception_steps").unwrap_or(.Null))
         assert steps.contains("\"ok\":\"step\"")
         assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.links.len() == 1 && span.attribute("ok").is_some()
-        for part in ["${e.properties}", "${error.properties}", "$span", "${Test.logs()}"] { assert !part.contains("a@example.com") && !part.contains("secret") }
+        for part in ["${e.properties}", "${error.properties}", "${Test.spans()}", "${Test.logs()}", "${Test.events()}"] { assert !part.contains("a@example.com") && !part.contains("secret") }
+    }
+}
+
+priv fn error_twice(c: Client) needs { Services, std.Log } {
+    provide { ExceptionSteps(c) } {
+        std.Log.info("a step")
+        provide { LogExceptions(c) } { std.Log.error("once") }
+    }
+}
+
+test "LogExceptions inside ExceptionSteps leaves the error to it" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        error_twice(c)
+        let _ = c.shutdown()
+        let errors = Test.events_named("$$exception")
+        assert errors.len() == 1 && errors[0].property("$$exception_steps").is_some()
+    }
+}
+
+test "a program on one person's device keeps each step once" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", runtime: .Some(.Client), logs: LogsConfig { service_name: "shop" })
+        among_others(c)
+        let _ = c.shutdown()
+        let steps = std.json.encode(Test.events_named("$$exception")[1].property("$$exception_steps").unwrap_or(.Null))
+        assert steps.split("\"$$message\"").len() == 3
     }
 }
 
@@ -266,7 +305,7 @@ test "a BeforeSend layer that ends with `..` passes on the rest" {
             let _ = c.shutdown()
         }
         assert Test.events_named("E")[0].property("email").is_none()
-        assert Test.logs()[0].attribute("email").is_some() && Test.spans()[0].attribute("email").is_some()
+        assert Test.logs().any({ l => l.attribute("email").is_some() }) && Test.spans().any({ s => s.attribute("email").is_some() })
     }
 }
 
@@ -292,5 +331,22 @@ test "the spans of a request have the tracestate of its caller" {
         request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
         let _ = c.shutdown()
         assert ["${s.name}:${s.trace_state}" for s in Test.spans()] == ["task:vendor=abc", "db:vendor=abc", "read:vendor=abc", "GET /:vendor=abc", "other:"]
+    }
+}
+
+priv layer HideState: BeforeSend needs { BeforeSend } {
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span.with_trace_state("")) }
+    ..
+}
+
+test "a BeforeSend layer can remove the tracestate" {
+    provide { Test, std.Log.Null } {
+        provide { HideState } {
+            let trace = a_caller()?
+            let c = traced_client()
+            request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
+            let _ = c.shutdown()
+        }
+        for s in Test.spans() { assert s.trace_state == "" }
     }
 }

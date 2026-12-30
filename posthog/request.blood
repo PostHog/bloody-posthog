@@ -43,10 +43,12 @@ pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend,
     @inline(never)
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let sends = wants_record(client, level)
-        if std.Log.enabled(level, target) { pass_below(client, level, target, ctx, msg, fields, sends, true) }
+        let logs = if sends { takes_record(client, REQUEST_RANK) } else { false }
+        let errors = takes_error(client, REQUEST_RANK)
+        let _ = pass_below(client, level, target, ctx, msg, fields, if sends { REQUEST_RANK } else { 0 }, REQUEST_RANK)
         let span = if ctx is .Some { ctx } else { active_span(client.spans, span_of_request(root, context)) }
-        record_exception(client, steps, context, level, target, span, msg, fields)
-        if sends && !is_echo(client) { queue_record(client, level, target, span, msg, fields, context) }
+        if errors { record_exception(client, steps, context, level, target, span, msg, fields) }
+        if logs { queue_record(client, level, target, span, msg, fields, context) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         let outer = if parent is .Some { parent } else { active_span(client.spans, span_of_request(root, context)) }

@@ -38,7 +38,10 @@ priv fn a_full_span() -> otel.SpanData fails { NotFound } {
     span.set_status(.Error("bad"))
     span.add_event("e", 1_500, [otel.Attribute.str("k", "v")])
     let .Some(done) = span.finish(2_000) else { fail NotFound {} }
-    done.links.push(otel.Link { context: otel.TraceContext { span: caller }, attributes: [otel.Attribute.str("why", "q")] })
+    let queue = otel.TraceContext { span: caller, trace_state: otel.parse_tracestate("vendor=abc") ?? otel.TraceState.empty() }
+    done.links.push(otel.Link { context: queue, attributes: [otel.Attribute.str("why", "q")], dropped_attributes_count: 7 })
+    done.events[0].dropped_attributes_count = 6
+    done.context.trace_state = otel.parse_tracestate("other=def") ?? otel.TraceState.empty()
     done.dropped_attributes_count = 3
     done.dropped_events_count = 4
     done.dropped_links_count = 5
@@ -56,7 +59,7 @@ test "the JSON of a span is what the encoder of the otel package writes" {
         let ours = if http.ClientStubCtrl.requests()[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
         let (x, y) = (span_node(theirs)?, span_node(ours)?)
         let out = ""
-        for key in ["traceId", "spanId", "parentSpanId", "flags", "name", "kind", "startTimeUnixNano", "endTimeUnixNano", "attributes", "droppedAttributesCount", "events", "droppedEventsCount", "links", "droppedLinksCount", "status"] {
+        for key in ["traceId", "spanId", "parentSpanId", "traceState", "flags", "name", "kind", "startTimeUnixNano", "endTimeUnixNano", "attributes", "droppedAttributesCount", "events", "droppedEventsCount", "links", "droppedLinksCount", "status"] {
             let (l, r) = (json_of(x, key), json_of(y, key))
             if l != r { out.push("\n$key\n $l\n $r") }
         }

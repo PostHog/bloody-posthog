@@ -10,11 +10,15 @@ namespace posthog
 ///     }
 ///
 /// It does not read texts: a secret in the text of a log record or an error, in the name of an
-/// event or a span, or in a distinct id is sent. Write a `BeforeSend` layer for those. With one of
-/// your own underneath, this layer passes on what is left.
+/// event or a span, or in a distinct id is sent. Write a `BeforeSend` layer for those. No such layer
+/// sees the `resource_attributes` of the config, which are sent as they are. With a layer of your own
+/// underneath, this one passes on what is left.
 pub layer Redact(move names: Vec<str>): BeforeSend needs { BeforeSend } {
     fn before_send(move event: Event) -> Option<Event> {
+        // The SDK's own list has no fields of the program, but its `type` and `value` could be names too.
+        let own: Option<std.json.Value> = if event.name == "$$exception" { take_entry(mut event.properties, "$$exception_list") } else { .None }
         redact_entries(mut event.properties, names)
+        if own is .Some(list) { if !names.contains("$$exception_list") { put_entry(mut event.properties, "$$exception_list", list.clone()) } }
         BeforeSend.before_send(move event)
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> {
@@ -33,10 +37,7 @@ priv fn redact_entries(mut entries: Vec<Entry>, names: Vec<str>) {
     let kept: Vec<Entry> = []
     for e in move std.mem.take(mut entries) {
         if names.contains(e.key) { continue }
-        // The SDK's own list, whose `type` and `value` could be a name too. It has no fields of the
-        // program.
-        let value = if e.key == "$$exception_list" { e.value.clone() } else { redacted(e.value, names) }
-        kept.push(Entry { key: e.key.clone(), value })
+        kept.push(Entry { key: e.key.clone(), value: redacted(e.value, names) })
     }
     entries = move kept
 }

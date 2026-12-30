@@ -20,7 +20,7 @@ pub enum SpanKind {
 priv struct SpanEvent { name: str, time_ns: u64, attributes: Vec<Entry>, dropped: u32 = 0 }
 
 /// A span of the same or another trace that this one has to do with.
-priv struct SpanLink { ctx: std.log.SpanContext, attributes: Vec<Entry>, dropped: u32 = 0 }
+priv struct SpanLink { ctx: std.log.SpanContext, trace_state: str = "", attributes: Vec<Entry>, dropped: u32 = 0 }
 
 /// One span that has ended, with times of your own, for `Client.capture_span`. Around work that the
 /// program does now, `std.Log.with_span` inside the `Request` or `Traces` layer is simpler.
@@ -95,14 +95,16 @@ pub fn SpanRecord.with_status(move s: SpanRecord, status: std.log.SpanStatus, me
     s.status_message = if status == .Error { message.clone() } else { "" }
     s
 }
-/// Adds something that happened during the span.
-pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord {
-    s.events.push(SpanEvent { name: name.clone(), time_ns: unix_ns(at), attributes: copy_entries(attributes.entries) })
+/// Adds something that happened during the span. `dropped` is how many of its attributes another
+/// tracer left out already.
+pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new(), dropped: u32 = 0) -> SpanRecord {
+    s.events.push(SpanEvent { name: name.clone(), time_ns: unix_ns(at), attributes: copy_entries(attributes.entries), dropped })
     s
 }
-/// Adds a link to another span, such as the one that put this message in the queue.
-pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord {
-    s.links.push(SpanLink { ctx: to, attributes: copy_entries(attributes.entries) })
+/// Adds a link to another span, such as the one that put this message in the queue. `trace_state` is
+/// the W3C `tracestate` of its trace, and `dropped` as in `with_event`.
+pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new(), trace_state: str = "", dropped: u32 = 0) -> SpanRecord {
+    s.links.push(SpanLink { ctx: to, trace_state: clean_trace_state(trace_state), attributes: copy_entries(attributes.entries), dropped })
     s
 }
 /// Sets each of `attributes`, also numbers that are not finite.

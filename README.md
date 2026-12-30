@@ -747,7 +747,7 @@ pub fn main() {
 }
 ```
 
-It covers events, log records, spans and exception steps, also inside lists and objects. The names are exact. It does not read texts, such as that of an error or a log record.
+It covers events, log records, spans and exception steps, also inside lists and objects. The names are exact. It does not read texts, such as that of an error or a log record. The `resource_attributes` of the config do not go through it.
 
 For everything else, write a `posthog.BeforeSend` layer and provide it in the same place:
 

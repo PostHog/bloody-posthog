@@ -343,8 +343,9 @@ pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
     }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let sends = wants_record(client, level)
-        if std.Log.enabled(level, target) { pass_below(client, level, target, ctx, msg, fields, sends, false) }
-        if !sends || is_echo(client) { return }
+        let turn = if sends { takes_record(client, LOGS_RANK) } else { false }
+        let below = pass_below(client, level, target, ctx, msg, fields, if sends { LOGS_RANK } else { 0 }, 0)
+        if !turn || below.is_logged { return }
         queue_record(client, level, target, if ctx is .Some { ctx } else { current_span(client) }, msg, fields, TracingContext {})
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
@@ -367,26 +368,6 @@ priv fn queue_record(c: Client, level: std.log.Level, target: str, span: Option<
 priv fn wants_record(c: Client, level: std.log.Level) -> bool {
     c.enabled && log_level(level) >= c.config.logs.layer_min_level && !is_outside(c)
 }
-
-/// Whether a layer above sends the record that this task passes on now.
-priv fn is_echo(c: Client) -> bool { c.state.with { mut s => s.echoing.contains(std.tasks.job_id()) } }
-
-/// Hands a record to the log underneath. What the layer above sends itself, as a log record or as
-/// an exception, the layers of the same client below do not send again.
-priv fn pass_below(c: Client, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], sent: bool, captured: bool) needs { std.Log } {
-    let job = std.tasks.job_id()
-    c.state.with { mut s =>
-        if sent { s.echoing.push(job) }
-        if captured { s.forwarding.push(job) }
-    }
-    std.Log.emit(level, target, ctx, msg, fields)
-    c.state.with { mut s =>
-        if sent { forget_job(mut s.echoing, job) }
-        if captured { forget_job(mut s.forwarding, job) }
-    }
-}
-
-priv fn forget_job(mut jobs: Vec<u64>, job: u64) { if jobs.find_index({ id => id == job }) is .Some(i) { let _ = jobs.try_remove(i) } }
 
 /// Carries a span into the tasks forked inside this layer. Provide it inside `Logs`, around
 /// the work that shares the span. An explicit context or a span opened inside wins. Exceptions and

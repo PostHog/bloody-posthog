@@ -198,9 +198,9 @@ posthog/span_record.blood:
   pub fn SpanRecord.with_attributes(move s: SpanRecord, attributes: LogAttributes) -> SpanRecord  // Sets each of `attributes`, also numbers that are not finite.
   pub fn SpanRecord.with_context(move s: SpanRecord, context: std.log.SpanContext) -> SpanRecord  // Sets the ids of the span itself, such as those of `new_span_context`.
   pub fn SpanRecord.with_dropped_counts(move s: SpanRecord, attributes: u32, events: u32, links: u32) -> SpanRecord  // Says how many attributes, events and links another tracer left out already.
-  pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord  // Adds something that happened during the span.
+  pub fn SpanRecord.with_event(move s: SpanRecord, name: str, at: std.time.Timestamp, attributes: LogAttributes = LogAttributes.new(), dropped: u32 = 0) -> SpanRecord  // Adds something that happened during the span.
   pub fn SpanRecord.with_kind(move s: SpanRecord, kind: SpanKind) -> SpanRecord  // Sets the kind, which is `Internal` without it.
-  pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new()) -> SpanRecord  // Adds a link to another span, such as the one that put this message in the queue.
+  pub fn SpanRecord.with_link(move s: SpanRecord, to: std.log.SpanContext, attributes: LogAttributes = LogAttributes.new(), trace_state: str = "", dropped: u32 = 0) -> SpanRecord  // Adds a link to another span, such as the one that put this message in the queue.
   pub fn SpanRecord.with_name(move s: SpanRecord, name: str) -> SpanRecord  // Replaces the name.
   pub fn SpanRecord.with_parent(move s: SpanRecord, parent: std.log.SpanContext) -> SpanRecord  // Sets the span around this one, which gives a record without `with_context` its trace.
   pub fn SpanRecord.with_status(move s: SpanRecord, status: std.log.SpanStatus, message: str = "") -> SpanRecord  // Sets how the work went, and for an `Error` what went wrong.

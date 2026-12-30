@@ -30,8 +30,8 @@ pub fn record(span: otel.SpanData) -> posthog.SpanRecord {
     if span.parent_span_id is .Some(id) {
         out = out.with_parent(std.log.SpanContext { span_id: id, is_remote: span.parent_locality == .Remote, ..span.context.span })
     }
-    for e in span.events { out = out.with_event(e.name, at(e.time_unix_nano), attributes_of(e.attributes)) }
-    for l in span.links { out = out.with_link(l.context.span, attributes_of(l.attributes)) }
+    for e in span.events { out = out.with_event(e.name, at(e.time_unix_nano), attributes_of(e.attributes), e.dropped_attributes_count) }
+    for l in span.links { out = out.with_link(l.context.span, attributes_of(l.attributes), l.context.trace_state.to_header(), l.dropped_attributes_count) }
     out
 }
 

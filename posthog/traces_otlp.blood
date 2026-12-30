@@ -124,6 +124,7 @@ priv fn push_span_json(mut out: std.bytes.Bytes, s: SpanRecord, ctx: std.log.Spa
         for i in 0..s.links.len() {
             out.push_str(if i > 0 { ",{" } else { "{" })
             push_ids(mut out, s.links[i].ctx)
+            if !s.links[i].trace_state.is_empty() { out.push_byte(','); push_text_field(mut out, "traceState", s.links[i].trace_state) }
             out.push_str(",\"attributes\":")
             push_attributes(mut out, s.links[i].attributes)
             push_dropped(mut out, "droppedAttributesCount", s.links[i].dropped)

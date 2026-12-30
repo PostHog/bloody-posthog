@@ -23,7 +23,9 @@ pub layer LogExceptions(client: Client): std.Log needs { std.Log, Services } {
     }
     @inline(never)
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
+        let turn = takes_error(client, EXCEPTIONS_RANK)
+        let below = pass_below(client, level, target, ctx, msg, fields, 0, EXCEPTIONS_RANK)
+        if !turn || below.is_recorded { return }
         if !client.on_server || level == .Error { record_exception(client, client.steps, TracingContext {}, level, target, ctx, msg, fields) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
@@ -47,7 +49,10 @@ pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, S
     }
     @inline(never)
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { pass_below(client, level, target, ctx, msg, fields, false, true) }
+        let turn = takes_error(client, STEPS_RANK)
+        let below = pass_below(client, level, target, ctx, msg, fields, 0, STEPS_RANK)
+        // Its own steps are for the exceptions that the program captures inside of it.
+        if !turn || (below.is_recorded && (level == .Error || !client.on_server)) { return }
         record_exception(client, steps, TracingContext {}, level, target, ctx, msg, fields)
     }
     fn before_send(move event: Event) -> Option<Event> { BeforeSend.before_send(with_steps(client, steps, move event)) }
@@ -71,8 +76,7 @@ priv fn with_steps(c: Client, steps: std.sync.Mutex<Steps>, move event: Event) -
 @inline(always)
 priv fn record_exception(client: Client, steps: std.sync.Mutex<Steps>, context: TracingContext, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) needs { Services } {
     if !client.enabled || level < .Info { return }
-    let job = std.tasks.job_id()
-    if client.state.with({ mut s => s.outside.contains(job) || s.forwarding.contains(job) }) { return }
+    if is_outside(client) { return }
     if level == .Error {
         let one = StackTrace.addresses()
         let other = StackTrace.addresses()

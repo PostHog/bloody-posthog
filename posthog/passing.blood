@@ -1,0 +1,68 @@
+/// How the layers of one client agree on which of them sends a record of `std.Log`, so that it does
+/// not arrive twice. A record goes from the innermost layer to the outermost. The one that knows the
+/// most about it sends it, wherever it is.
+namespace posthog
+
+/// Sends log records.
+priv const LOGS_RANK: u8 = 1
+/// Makes exceptions, without steps on a server.
+priv const EXCEPTIONS_RANK: u8 = 1
+/// Makes exceptions with the steps of the request.
+priv const STEPS_RANK: u8 = 2
+/// Does both, with the person and the trace too.
+priv const REQUEST_RANK: u8 = 3
+
+/// A record that a layer hands to the log underneath, on the task `job`.
+@derive(Copy)
+priv struct Passing {
+    job: u64,
+    /// The rank of the layer that sends it to Logs, or 0.
+    logs: u8,
+    /// The rank of the layer that makes an exception or a step of it, or 0.
+    errors: u8,
+    /// Whether a layer underneath with a higher rank did it instead.
+    is_logged: bool = false,
+    is_recorded: bool = false,
+}
+
+/// Whether a layer of `rank` sends the record to Logs: none of the same rank or a higher one above
+/// it does. Those above it with a lower rank then leave it out.
+priv fn takes_record(c: Client, rank: u8) -> bool {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        if s.passing.any({ p => p.job == job && p.logs >= rank }) { return false }
+        for i in 0..s.passing.len() { if s.passing[i].job == job { s.passing[i].is_logged = true } }
+        true
+    }
+}
+
+/// The same for the exception or the step.
+priv fn takes_error(c: Client, rank: u8) -> bool {
+    let job = std.tasks.job_id()
+    c.state.with { mut s =>
+        if s.passing.any({ p => p.job == job && p.errors >= rank }) { return false }
+        for i in 0..s.passing.len() { if s.passing[i].job == job { s.passing[i].is_recorded = true } }
+        true
+    }
+}
+
+/// Whether a layer sends the record that this task passes on now, which the program's log may print.
+priv fn is_echo(c: Client) -> bool {
+    let job = std.tasks.job_id()
+    c.state.with { mut s => s.passing.any({ p => p.job == job && p.logs > 0 }) }
+}
+
+/// Hands a record to the log underneath, if that wants it, for a layer with these ranks. Returns
+/// what the layers there did with it.
+priv fn pass_below(c: Client, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], logs: u8, errors: u8) -> Passing needs { std.Log } {
+    let own = Passing { job: std.tasks.job_id(), logs, errors }
+    if !std.Log.enabled(level, target) { return own }
+    c.state.with { mut s => s.passing.push(own) }
+    std.Log.emit(level, target, ctx, msg, fields)
+    c.state.with { mut s =>
+        // The last one of this task: those that the emit added are gone.
+        let i = s.passing.len()
+        while i > 0 && s.passing[i - 1].job != own.job { i -= 1 }
+        if i == 0 { own } else { s.passing.try_remove(i - 1).unwrap_or(own) }
+    }
+}
