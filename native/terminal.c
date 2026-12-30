@@ -30,8 +30,27 @@ enum { NO_CONTROLLING_TERMINAL = 0x100 };
 #endif
 enum { READ_WRITE = 2, SET_DESCRIPTOR_FLAGS = 2, CLOSE_ON_EXEC = 1, READABLE = 1, HUNG_UP = 0x10, POST_PROCESS = 1 };
 
-// A struct termios starts with the input and the output flags, and has at most 72 bytes.
-typedef union { terminal_flags flags[2]; char bytes[256]; } settings;
+// A struct termios starts with these four, and has at most 72 bytes.
+enum { INPUT, OUTPUT, CONTROL, LOCAL };
+typedef union { terminal_flags flags[4]; char bytes[256]; } settings;
+
+// The input and local flags of each open terminal when last seen, by its reading end.
+enum { MAX_READER = 1024 };
+static terminal_flags seen[MAX_READER][2];
+
+// A program that turns echo off through stderr to read a password from stdin means the real
+// terminal, so what it changes is changed there too.
+static void copy_changes(int reader) {
+    settings now, real;
+    if (tcgetattr(reader, &now) != 0) return;
+    terminal_flags input = now.flags[INPUT] ^ seen[reader][0], local = now.flags[LOCAL] ^ seen[reader][1];
+    if (!(input | local) || tcgetattr(2, &real) != 0) return;
+    real.flags[INPUT] = (real.flags[INPUT] & ~input) | (now.flags[INPUT] & input);
+    real.flags[LOCAL] = (real.flags[LOCAL] & ~local) | (now.flags[LOCAL] & local);
+    if (tcsetattr(2, 0, &real) != 0) return;
+    seen[reader][0] = now.flags[INPUT];
+    seen[reader][1] = now.flags[LOCAL];
+}
 
 static void copy_size(int to) {
     unsigned short cells[4];
@@ -39,6 +58,7 @@ static void copy_size(int to) {
 }
 
 static int prepare(int reader, char *path, size capacity) {
+    if (reader >= MAX_READER) return -1;
     fcntl(reader, SET_DESCRIPTOR_FLAGS, CLOSE_ON_EXEC);
     if (grantpt(reader) != 0 || unlockpt(reader) != 0) return -1;
     if (ptsname_r(reader, path, capacity) != 0) return -1;
@@ -46,9 +66,11 @@ static int prepare(int reader, char *path, size capacity) {
     if (writer < 0) return -1;
     fcntl(writer, SET_DESCRIPTOR_FLAGS, CLOSE_ON_EXEC);
     // The real terminal turns \n into \r\n, once.
-    settings now;
-    if (tcgetattr(writer, &now) != 0) { close(writer); return -1; }
-    now.flags[1] &= ~(terminal_flags)POST_PROCESS;
+    settings now, real;
+    if (tcgetattr(writer, &now) != 0 || tcgetattr(2, &real) != 0) { close(writer); return -1; }
+    now.flags[OUTPUT] &= ~(terminal_flags)POST_PROCESS;
+    now.flags[INPUT] = seen[reader][0] = real.flags[INPUT];
+    now.flags[LOCAL] = seen[reader][1] = real.flags[LOCAL];
     if (tcsetattr(writer, 0, &now) != 0) { close(writer); return -1; }
     copy_size(writer);
     return writer;
@@ -67,8 +89,11 @@ int posthog_terminal_open(int *reader, char *path, size capacity) {
 // Returns how much was read, 0 when no process has the terminal open, or -1 for nothing yet.
 long posthog_terminal_read(int reader, char *into, size capacity, int timeout_ms) {
     copy_size(reader);
+    copy_changes(reader);
     poll_entry entry = { reader, READABLE, 0 };
     if (poll(&entry, 1, timeout_ms) <= 0) return -1;
+    // Before the prompt that may have just arrived is shown.
+    copy_changes(reader);
     long count = read(reader, into, capacity);
     if (count >= 0) return count;
     // Linux fails the read once the last process has closed the terminal.

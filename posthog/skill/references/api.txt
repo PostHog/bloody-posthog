@@ -773,7 +773,8 @@ pub shareable service Terminal default Terminal.None {
     /// when that is not a terminal.
     fn open() -> Option<ChildTerminal>;
     /// Appends what the program wrote to `into` and returns how much, 0 when nothing has the
-    /// terminal open any more, or `None` when nothing came in time. Also passes on a new size.
+    /// terminal open any more, or `None` when nothing came in time. Also passes on a new size, and to
+    /// this process's terminal the keyboard settings that the program changed, such as no echo.
     fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
     fn close(descriptor: i32);
 }

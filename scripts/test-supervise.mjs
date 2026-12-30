@@ -128,13 +128,14 @@ const terminal = `
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 reader, writer = pty.openpty()
 fcntl.ioctl(writer, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 91, 0, 0))
-program = subprocess.Popen(sys.argv[1:], stderr=writer)
+program = subprocess.Popen(sys.argv[1:], stdin=writer, stderr=writer)
 time.sleep(float(os.environ.get("STALL", "0")))
 ended = False
 while True:
     if select.select([reader], [], [], 0.05)[0]: sys.stderr.buffer.write(os.read(reader, 65536))
     elif ended: break
     else: ended = program.poll() is not None
+if not termios.tcgetattr(writer)[3] & termios.ECHO: sys.stderr.write("left without echo")
 sys.exit(program.wait())`;
 if (!windows) {
   for (const [name, command] of [["terminal", [process.argv[2]]], ["wrapped terminal", [process.argv[3], process.argv[2]]]]) {
@@ -145,6 +146,8 @@ if (!windows) {
   }
   const ordinary = await run("ordinary", ["python3", "-c", terminal, process.argv[2]]);
   check("terminal: nothing is lost when the program ends at once", ordinary.status === 7 && ordinary.stderr === "started kept -\r\n", ordinary);
+  const hidden = await run("hidden", ["python3", "-c", terminal, process.argv[3], process.argv[2]]);
+  check("terminal: a program can hide what is typed through stderr, and show it again as it ends", hidden.stderr === "started kept -\r\n-echo\r\necho\r\n", hidden);
   const stalled = await run("flood", ["python3", "-c", terminal, process.argv[2]], { STALL: "3" });
   check("terminal: a stopped one loses nothing", stalled.status === 101 && stalled.exceptions[0]?.type === "bounds_check" && stalled.stderr.includes("line-79-0123456789\r\nblood trap: "), { ...stalled, stderr: stalled.stderr.slice(-300) });
   const noTerminal = await run("terminal");
