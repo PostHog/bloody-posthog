@@ -203,7 +203,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 
 - `evaluate_flags` sends one request and waits for it. It never fails: if the request does, every flag reads as missing, and `flags.error()` says why, as `.Some(.Timeout)` or `.Some(.Api { status: 401 })`.
 - `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
-- You can evaluate flags before `client.with_background_flush` and read them inside it. With `posthog.run`, evaluate inside the block: `run` takes ownership of the client that the flags borrow.
+- You can evaluate flags before `client.with_background_flush` and read them inside it. With `posthog.run`, evaluate inside the block: `run` takes ownership of the client that the flags borrow. For flags that you need earlier, see below.
 - `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
 
 `is_enabled` and `get_flag` never wait for the network. They queue a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also queue `$experiment_exposure`. Without `with_background_flush`, a full queue is sent by the next `capture` or `evaluate_flags`. For a read that should not count, pass `send_feature_flag_events: false`:
@@ -211,6 +211,19 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 ```blood
 flags.is_enabled("new-checkout", send_feature_flag_events: false)
 ```
+
+To bring flags into `run`, keep them in a struct or return them from a function, detach them from the client and attach them again where you read them. Neither sends a request, and the same client does not report a read from before `detach` a second time:
+
+```blood
+let client = posthog.Client.new()
+let kept = client.evaluate_flags(posthog.FlagContext.new("user-1")).detach()
+posthog.run(move client) { client =>
+    let flags = client.attach_flags(kept)
+    if flags.is_enabled("new-checkout") { new_checkout() }
+}
+```
+
+Attach them to a client of the same project. On another project's client the flags keep their values, but reads send no events.
 
 `is_enabled` is `false` for a flag without a value: a wrong key, a failed request, a used-up quota. For a flag that should stay on then, give the read a default. A flag that PostHog evaluated keeps its own answer, also when that is off:
 

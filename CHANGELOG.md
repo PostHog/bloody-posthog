@@ -2,6 +2,10 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Added: `flags.detach()` gives a copy of evaluated flags that does not borrow the client, and `client.attach_flags(kept)` makes it readable again without a request. With them, flags evaluated before `posthog.run` can be read inside it, kept in a struct or returned from a function.
+
 ## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.
