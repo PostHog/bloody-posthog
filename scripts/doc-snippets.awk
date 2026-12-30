@@ -26,6 +26,7 @@ function emit(text, where,    first, whole, lines, n, i, body) {
   if (text !~ /enum PayError/ && (uses(text, "pay") || (!whole && text ~ /(^|[^A-Za-z_.$])e([^A-Za-z_]|$)/))) print "@derive(Copy, Show)\nenum PayError { Declined { code: u32 } }" > file
   stub(text, "pay", "fn pay(_cart: Cart) fails { PayError } { fail .Declined { code: 51 } }")
   stub(text, "checkout", "fn checkout(client: posthog.Client, user_id: str, amount: u64) -> bool needs { posthog.Services } {\n    client.capture(posthog.Event.new(user_id, \"Checked Out\").with(\"amount\", amount)).is_queued()\n}")
+  stub(text, "handle_request", "fn handle_request(client: posthog.Client, user_id: str, _tracing: posthog.TracingContext) -> bool needs { posthog.Services } {\n    client.capture(posthog.Event.new(user_id, \"Checked Out\")).is_queued()\n}")
   stub(text, "use_color", "fn use_color(_color: str) {}")
   stub(text, "new_checkout", "fn new_checkout() {}")
   stub(text, "old_checkout", "fn old_checkout() {}")

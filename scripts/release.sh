@@ -39,7 +39,7 @@ cat "$edited" > CHANGELOG.md
 scripts/examples.sh
 
 # A place that this script does not know yet would stay at the old version.
-left=$(git grep -lF "$old" -- . ':!CHANGELOG.md' ':!migrations' ':!scripts/test-migration.sh' ':!package.lock' ':!.github' || true)
+left=$(git grep -lF "$old" -- . ':!CHANGELOG.md' ':!posthog/skill/migrations' ':!posthog/skill/references/upgrading.md' ':!scripts/test-migration.sh' ':!package.lock' ':!.github' || true)
 [ -z "$left" ] || { echo "these files still mention $old: add them to scripts/release.sh, or use X.Y.Z in them" >&2; echo "$left" >&2; exit 1; }
 
 echo "set the version to $new. Next: check CHANGELOG.md, run scripts/test-package.sh, and follow CONTRIBUTING.md"

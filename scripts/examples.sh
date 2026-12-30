@@ -31,7 +31,7 @@ write() {
 }
 [ "${1:-}" != "--check" ] || check=1
 write native "A native program" \
-  "A server or command-line program with analytics, feature flags, caught errors and crash reports, and its tests." \
+  "A server or command-line program with analytics, feature flags, caught errors, crash reports, logs and traces, and its tests." \
   package.blood main.blood main_tests.blood
 write web "A WebAssembly module" \
   "A module with analytics, feature flags and caught errors, and the JavaScript that loads it." \

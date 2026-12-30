@@ -230,6 +230,7 @@ pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool { c == .Queued }
 /// fills the queue to `TracesConfig.max_export_batch_size` sends it before returning, unless `run`
 /// or `with_background_flush` does it on another task.
 pub fn Client.capture_span(c: Client, move span: otel.SpanData) -> SpanCaptured needs { Services } {
+    warn_traces_off(c)
     // An outage can leave the queue full, and then no span is accepted that would send it.
     send_spans_if_due(c)
     let captured = submit_span(c, move span)
@@ -249,6 +250,18 @@ pub fn Client.span_counts(c: Client) -> SpansReport { spans_report(c) }
 priv fn tracing(c: Client) -> Option<view TracesConfig> from { c } {
     if !c.enabled { return .None }
     match c.config.traces { .Some(found) => .Some(found), .None => .None }
+}
+
+/// Says once that the program uses the `Traces` layer or `capture_span` with a client without
+/// `traces`, which sends no span.
+priv fn warn_traces_off(c: Client) needs { Reporter } {
+    if !c.enabled || c.config.traces is .Some || is_outside(c) { return }
+    let first = c.traces.with { mut s =>
+        let first = !s.off_warned
+        s.off_warned = true
+        first
+    }
+    if first { report_warning(c, "spans are not sent, because the client has no `traces`: add `traces: .Some(posthog.TracesConfig {})` to its config") }
 }
 
 /// Queues `span`, and says whether it did.
@@ -373,7 +386,11 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
 /// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.
 /// Ending a span never waits for the network, so send with `run` or `with_background_flush`.
 pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
-    fn enabled(level: std.log.Level, target: str) -> bool { wants_span(client, level) || std.Log.enabled(level, target) }
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        // Here, because `std.Log` asks this first and opens no span after a `false`.
+        warn_traces_off(client)
+        wants_span(client, level) || std.Log.enabled(level, target)
+    }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
     }

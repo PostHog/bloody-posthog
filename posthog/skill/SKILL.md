@@ -9,7 +9,7 @@ Written for SDK `v0.13.0` and Blood `0.0.26`. The SDK is a proof of concept, not
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
-Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/posthog/skill`. The `posthog` package has its skill in its `skill` folder, so the one in Blood's package cache is always that of the installed version.
+Check the version first: the `tag` of the `posthog` dependency in `package.blood` has to be the version above. With another one, read the skill of that tag instead: `https://github.com/PostHog/bloody-posthog/tree/<tag>/posthog/skill`. The `posthog` package has its skill in its `skill` folder, so the one in Blood's package cache is always that of the installed version. `blood pkg info posthog` prints the folder of the installed package as `cached:`, and the skill is its `skill` folder. To move a program to a newer version: [upgrading.md](references/upgrading.md).
 
 ## Read next
 
@@ -22,9 +22,10 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
 | Link services: `traceparent`, session and person headers | [tracing-headers.md](references/tracing-headers.md) |
 | Windows, browsers, Node, WASI Preview 1, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
-| A whole program with tests | [example-native.md](references/example-native.md) |
+| A newer version of the SDK, `blood rewrite` | [upgrading.md](references/upgrading.md) |
+| A whole program with tests, and one request with its trace, logs and exceptions | [example-native.md](references/example-native.md) |
 | A whole WebAssembly module and its loader | [example-web.md](references/example-web.md) |
-| Every public signature, field and variant | [api.txt](references/api.txt) |
+| Every public signature, field and variant, and the functions of the JavaScript loaders | [api.txt](references/api.txt) |
 
 ## What works where
 
@@ -105,6 +106,26 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 7. **Failures do not surface as Blood failures.** `capture` returns what became of the event (`.Queued`, `.Disabled`, `.Dropped`, `.Refused { reason }`), flags read as missing with the cause in `flags.error()`, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
 8. **Do not send secrets or personal data** in properties, errors, log fields or spans. Remove what slips through in a `BeforeSend` layer, which has all three operations: `before_send` for events, `before_send_log` for logs, `before_send_span` for spans.
 
+## Layers
+
+Most of the SDK is a layer that the program provides. Where a layer goes decides what it sees:
+
+| Layer | Does | Provide it |
+|---|---|---|
+| `posthog.Live`, `posthog.native.Live`, `posthog.web.Live` | everything a client needs | once in `main`, or in each export on WebAssembly |
+| `posthog.Test`, `posthog.native.Test` | answers the SDK in memory | in each test, instead of `Live` |
+| your `posthog.BeforeSend` or `posthog.Reporter` | changes or drops what is sent, gets losses | in a second `provide` inside `Live` |
+| `posthog.Logs(client)` | sends `std.Log` records to Logs | around the program's work, in a function that takes the client |
+| `posthog.Traces(client)` | sends `std.Log` spans, with `traces` in the config | the same. It can share a `provide` with `Logs` |
+| `posthog.ExceptionSteps(client)` | makes an exception of `std.Log.error`, with the steps of one request | once for each request, in a `provide` of its own inside `Logs` and `Traces` |
+| `posthog.LogExceptions(client)` | the same without steps, or with them in a single-user program | once, in a `provide` of its own, in place of `ExceptionSteps` |
+| `posthog.LogsFor(distinct_id: ..)` | links records and spans to a person and a session | for each request, inside the layers above and around its first span |
+| `posthog.LogSpan(span.context())` | carries a span into forked tasks | around the forks |
+| `posthog.LogsStdio(client, .{})` | sends printed lines to Logs | around the code that prints |
+| `posthog.TracingHeaders(client, ..)` | adds tracing headers to the program's own HTTP requests | around those requests |
+
+Every layer that takes the client goes in a function that **takes** the client, not in the one that creates it. `handle_request` in [example-native.md](references/example-native.md) has the order for one request, and its test.
+
 ## Compiler errors to expect
 
 | Error | Fix |
@@ -124,6 +145,9 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
 | `layer_service_mismatch`: missing `before_send_log` or `before_send_span` | every `BeforeSend` layer has all three operations: see rule 8 |
 | `layer_captures_borrow` on `posthog.LogExceptions(client)` | provide it in a function that takes the client |
+| `provider_cycle` on a `provide` with `posthog.ExceptionSteps(client)` | not the fix that the message names: give it a `provide` of its own, inside the one with `posthog.Logs` or `posthog.Traces` |
+| `type_mismatch`: expected another type, found `posthog.LogContext` on `client.logger(..)` | a logger takes a `posthog.LoggerContext`, or named settings: `client.logger(distinct_id: id)`. `LogContext` is for `posthog.LogsFor` |
+| `non_exhaustive_match` on a `posthog.LossReason` | a version can add a case, as `.RateLimited` and `.TooManyOpenSpans` were: end the `match` with `_ =>` |
 
 ## Config
 
@@ -233,6 +257,7 @@ test "a person with the flag gets the new checkout" {
 
    It worked when the events you expect are `queued`, a `POST` to `/i/v1/analytics/events` answers `200`, and no line is without `debug:`. In code, `client.flush()` returns the same numbers: `report.sent`, `report.lost`, `report.queued`.
 3. A `200` means PostHog took the events, not that they are right. When the PostHog MCP server or the `ph` CLI is available, query the project for the event by its name or uuid and check its person and properties. Otherwise ask the user to look at the project's activity view.
+4. Logs, spans and exceptions have lines and checks of their own: [logs.md](references/logs.md#check-that-it-works), [traces.md](references/traces.md#check-that-it-works), [error-tracking.md](references/error-tracking.md#check-that-it-works).
 
 A line without `debug:` is a problem, and ends with what to change:
 
@@ -246,6 +271,7 @@ A line without `debug:` is a problem, and ends with what to change:
 | `the event queue is full` | an outage, or events come faster than they are sent |
 | `log record(s) lost`, `the log queue is full`, `log records in 10000 ms` | see [logs.md](references/logs.md#sending) |
 | `span(s) lost`, `the span queue is full`, `spans are open at the same time` | see [traces.md](references/traces.md#sending) |
+| `spans are not sent, because the client has no` `traces` | the program uses `posthog.Traces` or `capture_span`, and the config has no `traces: .Some(posthog.TracesConfig {})` |
 | `shutdown_timeout`, `shutdown_outage` | PostHog could not be reached before the program ended |
 | `the feature flags request failed` | flags read as missing: see [feature-flags.md](references/feature-flags.md) |
 

@@ -6,7 +6,18 @@ A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analy
 
 ## Coding agents
 
-[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking, logs and traces on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
+[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking, logs and traces on every platform, with their limits. It is part of the `posthog` package, so an installed package has the skill of its own version. Once the SDK is [installed](#install), copy it to where your agent reads skills:
+
+```sh
+mkdir -p .claude/skills/posthog && cp -R "$(blood pkg info posthog | sed -n 's/^ *cached: //p')/skill/." .claude/skills/posthog && chmod -R u+w .claude/skills/posthog
+```
+
+Before that, an agent can read [`SKILL.md`](posthog/skill/SKILL.md) here and follow its "Install". The skill has:
+
+- a script that checks the install, `scripts/check-install.sh`, which prints the lines that a `package.blood` is missing;
+- [`references/api.txt`](posthog/skill/references/api.txt), with every public signature and the functions of the JavaScript loaders;
+- [`references/upgrading.md`](posthog/skill/references/upgrading.md) and the `migrations` folder, with the rule files that `blood rewrite` runs to move a program to a newer version;
+- [a whole program](posthog/skill/references/example-native.md) that CI builds and tests.
 
 ## Install
 

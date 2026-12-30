@@ -122,6 +122,25 @@ test "nothing is recorded without traces in the config, or by a disabled client"
     }
 }
 
+test "spans for a client without traces in the config are a warning, once for each client" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test")
+        assert !one_span(c) && !one_span(c)
+        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 1
+        assert c.capture_span(otel_span("a")) == .Disabled
+        let _ = c.shutdown()
+        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 1
+        let off = Client.new(project_token: "phc_test", disabled: true)
+        assert !one_span(off) && off.capture_span(otel_span("a")) == .Disabled
+        let _ = off.shutdown()
+        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 1
+        let only_otel = Client.new(project_token: "phc_test")
+        assert only_otel.capture_span(otel_span("a")) == .Disabled
+        let _ = only_otel.shutdown()
+        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 2
+    }
+}
+
 priv fn continue_trace(client: Client, caller: std.log.SpanContext) -> str needs { std.Log, Services } {
     provide { Traces(client) } {
         let span = std.Log.span_at(.Info, "", .Some(caller), "handle")

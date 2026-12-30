@@ -125,6 +125,7 @@ fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
+- **Give `ExceptionSteps` a `provide` of its own.** In the same `provide` as `posthog.Logs` or `posthog.Traces`, Blood refuses it with `provider_cycle`, and the fix that the message names is not the one. Nest it inside them, as `handle_request` in [example-native.md](example-native.md) does: the exception then has the steps and the `$trace_id` of the request.
 - Both layers capture `std.Log.error` as an exception. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
 - Provide either layer in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
 - These exceptions have **no person**. For one, use `capture_exception`.
@@ -154,3 +155,17 @@ hog error-tracking upload app --include-source --release-name app --release-vers
 - `--include-source` uploads your source code. Ask the user first.
 - Stack traces work on macOS and Linux. For Alpine and other musl systems, build with `--target x86_64-unknown-linux-musl` or `--target aarch64-unknown-linux-musl`.
 - Caught errors on Windows and WebAssembly have the type and message only. Crash reports on Windows have the functions that the program itself can name. Uploading symbols of either does not help.
+
+## Check that it works
+
+An exception is an event with the name `$exception`, so the lines of `POSTHOG_DEBUG=1` are those of an event:
+
+```
+posthog: debug: queued "$exception" as 0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00
+posthog: debug: POST https://us.i.posthog.com/i/v1/analytics/events: 200 for 1 event(s), attempt 1
+```
+
+- In a test, read it with `posthog.Test.events_named("$$exception")`: [example-native.md](example-native.md) has one.
+- To see a crash report, end the program on purpose once, with an `assert false` inside `supervise`. The report is sent by the first copy of the program, after the second one ended.
+- With the PostHog MCP server or the `ph` CLI, query the project for the `$exception` event by its uuid. Check `$exception_list` for the type, the message and the frames. For frames without a function or a line, see [Readable stack traces](#readable-stack-traces).
+- Without either tool, ask the user to open error tracking in PostHog.
