@@ -2,6 +2,16 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
+- Docs: why a full queue drops new events and spans, but the oldest log records.
+
+To upgrade:
+
+- Add an arm for `.SendInProgress` to a `match` on `posthog.LossReason` without `_`.
+- If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
+
 ## 0.14.0 - 2026-12-30
 
 - Added: a client without `traces` in its config warns once when the program uses the `posthog.Traces` layer or `client.capture_span` with it: `spans are not sent, because the client has no traces`. Before, nothing said why no span arrived. A disabled client stays silent.

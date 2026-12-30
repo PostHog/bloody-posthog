@@ -440,7 +440,8 @@ pub struct FlushReport {
     pub lost: u64,
     /// Events still queued. After `shutdown` there are none.
     pub queued: u64,
-    /// Why it stopped before the queue was empty: an outage, a timeout or a cancelled task.
+    /// Why it stopped before the queue was empty: an outage, a timeout, a cancelled task or
+    /// the send of another task.
     pub stopped: Option<LossReason>,
     /// The same counts for log records, which are not part of those above.
     pub logs: LogsReport = LogsReport {},
@@ -627,6 +628,9 @@ pub enum LossReason {
     ShutdownOutage,
     /// The task that was sending got cancelled.
     ShutdownCancelled,
+    /// A `flush` stopped waiting for the send of another task, which keeps running.
+    /// What is queued stays queued, for a later flush.
+    SendInProgress,
 }
 
 /// One event that will not be delivered. It has no content of the event.
