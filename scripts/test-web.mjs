@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const [wasm, host, command, ...commandArgs] = process.argv.slice(2);
-const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs"];
+const names = ["headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry", "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs", "traces"];
 const root = new URL("..", import.meta.url);
 const CAPTURE = "/i/v1/analytics/events";
 const requests = [];
@@ -35,7 +35,8 @@ const api = createServer(async (request, response) => {
   const seen = requests.filter((r) => r.path === path).length;
   if (request.method === "POST") {
     const raw = Buffer.concat(chunks);
-    const body = JSON.parse(request.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw);
+    const plain = request.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw;
+    const body = request.headers["content-type"] === "application/x-protobuf" ? plain.toString("latin1") : JSON.parse(plain);
     requests.push({ path, headers: request.headers, body });
   }
   const reply = (status, body, headers = {}) => response.writeHead(status, headers).end(body);
@@ -170,6 +171,9 @@ check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "On
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
 const logged = sentTo("/logs/i/v1/logs?token=phc_test");
 check("a log record is sent once", logged.length === 1 && logged[0].body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue === "started");
+const traced = sentTo("/traces/i/v1/traces");
+check("spans are sent once, as protobuf", traced.length === 1 && traced[0].headers.authorization === "Bearer phc_test"
+  && ["checkout", "pay", "service.name"].every((text) => traced[0].body.includes(text)));
 check("an outage is given time to pass", events(`/stuck${CAPTURE}`).join(" ") === "One One,Two");
 // A browser hides redirects from a page, and follows them for a worker whatever the SDK wants.
 check("redirects within the origin are followed", sentTo(`/arrived${CAPTURE}`).length === (host === "page" ? 0 : 1));

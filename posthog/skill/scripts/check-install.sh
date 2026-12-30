@@ -104,7 +104,7 @@ BEGIN {
     }
     exit
   }
-  if (mode == "has_http") { exit block(package, "Dep", "name: \"http\"") == "" }
+  if (mode == "has") { exit block(package, "Dep", "name: \"" name "\"") == "" }
   granted = load(grants_file)
   ARGV[1] = ""
   dep("posthog", "posthog", 0)
@@ -117,11 +117,13 @@ BEGIN {
   grant(via ", \"schedule\"", "Clock")
   grant(via ", \"tls\"", "Fs")
   grant(via ", \"tls.io\"", "Fs Net")
+  if (block(package, "Dep", "name: \"otel\"") == "" && !member_has_otel) grant("\"posthog\", \"otel\"", "Clock Env Random")
   if (bad) { print "then run `blood pkg lock`"; exit 1 }
   print "ok: package.blood installs the PostHog SDK"
 }'
 
 member_has_http=0
+member_has_otel=0
 if [ -n "$workspace" ]; then
   members=$(awk -v mode=members "$program" "$workspace/workspace.blood")
   while IFS= read -r member; do
@@ -129,7 +131,9 @@ if [ -n "$workspace" ]; then
     # Without IFS a path with a space stays one word, and `*` still expands.
     IFS=
     for manifest in "$workspace"/$member/package.blood; do
-      if [ -f "$manifest" ] && awk -v mode=has_http "$program" "$manifest"; then member_has_http=1; fi
+      [ -f "$manifest" ] || continue
+      if awk -v mode=has -v name=http "$program" "$manifest"; then member_has_http=1; fi
+      if awk -v mode=has -v name=otel "$program" "$manifest"; then member_has_otel=1; fi
     done
     unset IFS
   done <<MEMBERS
@@ -137,4 +141,4 @@ $members
 MEMBERS
 fi
 
-awk -v grants_file="$grants" -v member_has_http="$member_has_http" "$program" "$dir/package.blood"
+awk -v grants_file="$grants" -v member_has_http="$member_has_http" -v member_has_otel="$member_has_otel" "$program" "$dir/package.blood"

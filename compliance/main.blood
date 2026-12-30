@@ -81,6 +81,7 @@ struct Traffic { retries: u64 = 0, last_error: Option<str> = .None }
 layer Recorder: posthog.Reporter, posthog.BeforeSend, Ledger {
     let entries: std.sync.Shared<std.sync.Mutex<Entries>> = std.sync.Shared.new_mutex<Entries>(Entries {})
     fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log) }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }
     fn lost(loss: posthog.Loss) {
         std.sync.Shared.with_mutex(entries, { mut s =>
             s.lines.push(loss.summary())

@@ -2,11 +2,11 @@
 
 > 🎄 A Christmas proof of concept. It is not production ready.
 
-A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) reports errors and crashes to error tracking, and sends logs (`POST /i/v1/logs`). It has no local flag evaluation or AI capture.
+A PostHog SDK for [Blood](https://github.com/anomalyco/blood). It captures analytics events through capture v1 (`POST /i/v1/analytics/events`), evaluates feature flags (`POST /flags/?v=4`) reports errors and crashes to error tracking, and sends logs (`POST /i/v1/logs`) and the spans of distributed tracing (`POST /i/v1/traces`). It has no local flag evaluation or AI capture.
 
 ## Coding agents
 
-[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking and logs on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
+[`posthog/skill`](posthog/skill/SKILL.md) teaches a coding agent to use this SDK: analytics, feature flags, error tracking, logs and traces on every platform, with their limits. Copy the folder to where your agent reads skills, such as `.claude/skills/posthog`. It is part of the `posthog` package, so an installed package has the skill of its own version. It has a script that checks the install, `scripts/check-install.sh`.
 
 ## Install
 
@@ -28,11 +28,12 @@ Package {
         Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
         Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
     ]
 }
 ```
 
-The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. The SDK is tested with Blood 0.0.25.
+The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` itself has no grant for it. The SDK needs Blood 0.0.26 or later, and is tested with 0.0.26.
 
 `posthog/skill/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
 
@@ -325,15 +326,15 @@ Each line that is not blank is a record of level `.Info`, with `stdout` or `stde
 
 If your own log prints, for example `log.Stderr`, provide it outside `posthog.LogsStdio` when `posthog.Logs` sends its records already. Otherwise they arrive twice.
 
-**Not captured:** what does not go through `std.sys.Stdio` inside the layer: child processes that write to the same streams, C code, `dbg`, and the message of a trap. For those, use a collector outside the program. The spans of `std.Log` are not captured either.
+**Not captured:** what does not go through `std.sys.Stdio` inside the layer: child processes that write to the same streams, C code, `dbg`, and the message of a trap. For those, use a collector outside the program. The spans of `std.Log` are not logs: see [Traces](#traces).
 
 **NaN and infinite numbers:** Blood's JSON turns them into `null`, so `with` sends `[Unserializable]` in their place. Inside a list or a struct they are left out. Use `with_float`, or the `.Float` field of a logger or `std.Log`, to send them as the text `NaN`, `Infinity` or `-Infinity`.
 
-Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
+Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs and spans when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
 
 `client.log_counts()` has the counts since the client was made: `sent`, `queued`, and `lost`, which includes the records that a full queue or the rate limit dropped.
 
-**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. Every such layer has both operations, so one that redacts events has to say what it does with logs:
+**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. Every such layer has all three operations, so one that redacts events has to say what it does with logs and spans:
 
 ```blood
 layer RedactLogs: posthog.BeforeSend {
@@ -342,8 +343,64 @@ layer RedactLogs: posthog.BeforeSend {
         if log.body().contains("password") { return .None }
         .Some(log.without("email"))
     }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }
 }
 ```
+
+### Traces
+
+[Distributed tracing](https://posthog.com/docs/distributed-tracing) shows how long each step of a request took, across functions and services. Turn it on with `traces` in the config, and provide the `posthog.Traces` layer. It sends the spans that your program makes with `std.Log`:
+
+```blood
+pub fn main() {
+    provide { posthog.Live, std.Log.Null } {
+        let logs = posthog.LogsConfig { service_name: "checkout", environment: "production" }
+        posthog.run(posthog.Client.new(logs: logs, traces: .Some(posthog.TracesConfig {}))) { client => run_app(client) }
+    }
+}
+
+fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client), posthog.Logs(client) } {
+        std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server"), .Str("order", "o-7")]) {
+            std.Log.with_span("db.query") { std.Log.info("loaded") }
+        }
+    }
+}
+```
+
+A span inside another one is its child, and one whose block fails has the status `error`. Its fields are attributes, except that `otel.kind` sets the kind: `server`, `client`, `producer`, `consumer` or `internal`. Keep the name constant and put what varies in a field, because PostHog groups spans by name. `posthog.Logs` is only needed for log records, which then have the ids of the span around them. `posthog.LogsFor` links the spans that begin inside it to a person and a session too.
+
+A task that you fork does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`. The same function continues the trace of another service, with the `trace` that `posthog.TracingContext.read` finds in its request: see [Tracing headers](#tracing-headers).
+
+`std.Log` spans have no events, links, status message or times of your own. For those, make spans with Blood's `otel` package and pass each one to `client.capture_span(done)`:
+
+```blood
+fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
+    let tracer = otel.Tracer.new(otel.TracerConfig {})?
+    let span = tracer.start_now("charge", .Client)
+    span.set_str("provider", "stripe")
+    span.set_status(.Error("insufficient funds"))
+    if span.finish_now() is .Some(done) { let _ = client.capture_span(done) }
+}
+```
+
+`traces` takes these fields. A number that is 0 becomes the default:
+
+| Field | Default | |
+| --- | --- | --- |
+| `service_name`, `service_version`, `environment` | those of `logs` | |
+| `resource_attributes` | none | those of `logs` are added |
+| `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush` |
+| `max_export_batch_size` | 512 | the most spans in a request, and how many trigger a send |
+| `max_queue_size` | 2048 | new spans are dropped beyond it, because the spans before them may be their parents |
+| `max_live_spans` | 10000 | open at the same time. More are not sent |
+| `max_span_age_ms` | 3600000 | the age from which an open span makes room for a new one at that limit |
+| `max_attributes_per_span`, `max_events_per_span` | 128 | the first ones are kept |
+| `max_attribute_value_length` | 8192 | in bytes. The rest of a text is cut off |
+
+Spans have a queue and requests of their own. `report.spans` and `client.span_counts()` have their counts. A batch whose attempts all fail is lost, and automatic flushes then wait 30 seconds. Ending a `std.Log` span never waits for the network, so without `run` or `with_background_flush` spans wait for `flush` or `shutdown`. As for logs, PostHog accepts spans for tokens it does not know, and drops them: check once that yours arrive.
+
+**Names and attributes of spans can hold secrets.** Remove them in `before_send_span` of a [`BeforeSend`](#change-or-drop-events) layer. It also decides which traces to keep: a decision by `span.trace_id()` keeps the spans of one trace together.
 
 ### Tracing headers
 
@@ -365,7 +422,7 @@ fn handle(client: posthog.Client, request: http.Request) needs { posthog.Service
 
 - `with_tracing` gives an event the person and the session, unless it has its own. An event without either is sent without a person profile.
 - The span continues the caller's trace, so the log records inside it are in the same trace as those of the caller. Without spans, pass the trace on yourself: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
-- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
+- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
 - **Anyone can send these headers.** Never use them to decide who somebody is or what they may do. When you know the person, set the distinct id yourself.
 
 **Send them** with the `posthog.TracingHeaders` layer around the requests to your own services:
@@ -396,7 +453,7 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 - The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.
 - To follow redirects, provide `http.Client.Redirects` inside `posthog.TracingHeaders`, so that the host of each redirect is checked too.
 
-The SDK does not send spans, and does not read or pass on `tracestate`.
+The headers do not need `traces` in the config. [Traces](#traces) sends the spans themselves. The SDK does not read or pass on `tracestate`.
 
 ### Errors from your log
 
@@ -436,6 +493,7 @@ layer HideLogs: posthog.BeforeSend {
         .Some(event.without("$$exception_steps").without("order"))
     }
     fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("order")) }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span.without("order")) }
 }
 ```
 
@@ -555,6 +613,7 @@ layer Redact: posthog.BeforeSend {
         .Some(event.without("email"))
     }
     fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span.without("email")) }
 }
 
 pub fn main() {
@@ -584,11 +643,12 @@ layer Alerts: posthog.Reporter {
         }
     }
     fn lost_logs(loss: posthog.LogLoss) { page("lost ${loss.count} log records: ${loss.reason.code()}") }
+    fn lost_spans(loss: posthog.SpanLoss) { page("lost ${loss.count} spans: ${loss.reason.code()}") }
     fn warn(message: str) { page(message) }
 }
 ```
 
-`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. An event that a full queue refuses arrives in `lost` too, with the reason `.QueueFull`. `warn` receives everything else as text: a failed flags request, a token that disables the client, and once for as long as it stays full, a full queue. The default reporter writes that one line and none for the refused events. `lost_logs` receives how many log records were lost and the reason, also for those that a full queue (`.QueueFull`) or the rate limit (`.RateLimited`) drops. A layer can leave it out, and then `warn` gets a line. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
+`lost` receives each event's uuid, name and reason. The reason is a `posthog.LossReason`: `.Http { status }`, `.Timeout`, `.MissingDistinctId`, PostHog's own refusal as `.Server { details }`, and the others that `blood show posthog.LossReason` lists. `reason.code()` is the name in the stderr line, such as `http_401` or PostHog's `invalid_options`, and `reason.hint()` is what to change. Events that `shutdown` could not send have the reason `.ShutdownTimeout`, `.ShutdownOutage` when it stopped because PostHog could not be reached, or `.ShutdownCancelled` when its task was cancelled. `shutdown` does not start a wait that would pass its timeout. An event that a full queue refuses arrives in `lost` too, with the reason `.QueueFull`. `warn` receives everything else as text: a failed flags request, a token that disables the client, and once for as long as it stays full, a full queue. The default reporter writes that one line and none for the refused events. `lost_logs` receives how many log records were lost and the reason, also for those that a full queue (`.QueueFull`) or the rate limit (`.RateLimited`) drops. `lost_spans` does the same for spans, with `.QueueFull` and `.TooManyOpenSpans`. A layer can leave these two out, and then `warn` gets a line. `debug` receives what `Config.debug` reports, and a layer can leave it out. A failed flags request loses no events: its flags read as missing, `flags.error()` says why, and the reads say it in `$feature_flag_error`.
 
 The queue is in memory. A process that traps or is killed loses it.
 
@@ -617,8 +677,9 @@ test "a checkout is captured with its flag" {
 | `Test.respond_with(status)` | makes every later request end with a status: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent` with `name`, `distinct_id`, `uuid`, `timestamp`, `properties` and `options` |
 | `Test.logs()` | the log records that arrived, as `posthog.TestLog` with `body`, `level`, `attributes`, `resource`, `timestamp`, `trace_id`, `span_id` and `trace_flags` |
+| `Test.spans()` | the spans that arrived, as `posthog.TestSpan` with `name`, `kind`, `status`, `status_message`, `trace_id`, `span_id`, `parent_span_id`, `start`, `end`, `attributes`, `events` and `resource` |
 | `Test.flag_requests()` | how often flags were evaluated |
-| `Test.lost()`, `Test.lost_logs()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr: lost events, lost log records as a count for each reason, and the rest |
+| `Test.lost()`, `Test.lost_logs()`, `Test.lost_spans()`, `Test.warnings()` | what the SDK reported instead of writing it to stderr: lost events, lost log records and spans as a count for each reason, and the rest |
 
 The whole SDK runs, so the events are those PostHog would get: with the defaults, after your `BeforeSend` layer, and only once they are sent by `flush`, `shutdown` or the end of `run`. Retries wait on the test clock and take no time. `posthog.Test` does not check the project token, apply PostHog's limits or decide a flag from its rules, and it reads no stack traces. Those need a run against a real project.
 

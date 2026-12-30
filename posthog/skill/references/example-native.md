@@ -29,6 +29,7 @@ Package {
         Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
         Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
     ]
 }
 ```
@@ -49,6 +50,7 @@ layer Redact: posthog.BeforeSend {
         .Some(event.without("email"))
     }
     fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span.without("email")) }
 }
 
 pub fn main() -> u8 {

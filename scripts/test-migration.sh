@@ -161,3 +161,38 @@ for symbol in posthog.BeforeSend posthog.LogsConfig posthog.Client.capture_log p
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.10.0 program"
+
+mkdir "$work/traces"
+cd "$work/traces"
+sed -e 's/tag: "v0.6.3"/tag: "v0.12.0"/' -e '/allow_ffi: true/d' "$work/app/package.blood" > package.blood
+cat > main.blood <<'PROGRAM'
+namespace app
+
+layer Redact: posthog.BeforeSend {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> { .Some(event.without("email")) }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
+}
+
+fn is_outage(reason: posthog.LossReason) -> bool { reason is .ShutdownOutage }
+
+pub fn main() {
+    provide { posthog.Live } {
+        provide { Redact } {
+            let client = posthog.Client.new(project_token: "phc_test")
+            let report = client.shutdown()
+            if report.stopped is .Some(reason) { let _ = is_outage(reason) }
+        }
+    }
+}
+PROGRAM
+
+git init -q .
+blood pkg lock
+blood check
+git add -A
+git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.12.0"
+blood rewrite "$root/migrations/to-0.13.0.blood" --apply | tee "$work/notes"
+for symbol in posthog.BeforeSend posthog.LossReason; do
+  grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
+done
+echo "migrated a 0.12.0 program"

@@ -115,15 +115,15 @@ priv fn send_once(c: Client, pipe: Pipe, url: str, body: [u8], request_id: str, 
     let sdk = "$LIB_NAME/$LIB_VERSION"
     try {
         let request = http.ClientRequest.post(url)
-            .with_header("Content-Type", "application/json")?
+            .with_header("Content-Type", if pipe == .Traces { "application/x-protobuf" } else { "application/json" })?
             .with_header("User-Agent", sdk)?
             .with_header("PostHog-Sdk-Info", sdk)?
             .with_bytes_body(body.to_vec())
             .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
         // The logs endpoint takes the token in the URL.
+        if pipe != .Logs { request = request.with_header("Authorization", "Bearer ${c.project_token}")? }
         if pipe == .Events {
-            request = request.with_header("Authorization", "Bearer ${c.project_token}")?
-                .with_header("PostHog-Request-Id", request_id)?
+            request = request.with_header("PostHog-Request-Id", request_id)?
                 .with_header("PostHog-Attempt", "$attempt")?
                 .with_header("PostHog-Request-Timestamp", wire_time(std.sys.Clock.wall()))?
         }
@@ -149,7 +149,7 @@ priv fn redirect_target(url: str, response: http.ClientResponse) -> Option<str> 
 }
 
 priv fn send(c: Client, pipe: Pipe, body: [u8], request_id: str, attempt: u64, deadline: Deadline) -> Reply needs { Services } {
-    let url = if pipe == .Logs { logs_url(c) } else { "${c.host}$CAPTURE_PATH" }
+    let url = match pipe { .Events => "${c.host}$CAPTURE_PATH", .Logs => logs_url(c), .Traces => "${c.host}$TRACES_PATH" }
     for hop in 0..=MAX_REDIRECTS {
         let reply = send_once(c, pipe, url, body, request_id, attempt, deadline)
         let next: Option<str> = if reply is .Response { response } { redirect_target(url, response) } else { .None }

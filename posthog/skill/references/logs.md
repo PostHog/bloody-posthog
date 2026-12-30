@@ -66,7 +66,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - Text printed straight to stdout or stderr is not captured by this layer: see [below](#stdout-and-stderr).
 - Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
-- A record inside `std.Log.with_span` has the span's trace. The spans are not sent. A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
+- A record inside `std.Log.with_span` has the span's trace. `posthog.Traces` sends the spans: [traces.md](traces.md). A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. A forked task does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
 
 ## Stdout and stderr
@@ -107,7 +107,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 
 ## Secrets
 
-Texts and attributes are sent as they are. `before_send` does not see them, so every `BeforeSend` layer has `before_send_log` too, and Blood refuses one without it:
+Texts and attributes are sent as they are. `before_send` does not see them, so every `BeforeSend` layer has `before_send_log` too, and `before_send_span` for [spans](traces.md#secrets). Blood refuses one without them:
 
 ```blood
 layer Redact: posthog.BeforeSend {
@@ -116,6 +116,7 @@ layer Redact: posthog.BeforeSend {
         if log.body().contains("password") { return .None }
         .Some(log.without("email"))
     }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }
 }
 ```
 
@@ -125,7 +126,7 @@ layer Redact: posthog.BeforeSend {
 - `client.log_counts()` has the counts since the client was made, and its `lost` has every lost record. `sent + lost + queued` is the number of records that were `.Queued` or `.RateLimited`.
 - The other counts of the report, `pending()`, `Test.lost()` and `Reporter.lost` are about events only.
 - During an outage records stay queued. Automatic flushes try again after 30 seconds, `flush` always tries.
-- At shutdown, logs keep a quarter of `shutdown_timeout_ms` when events take long to fail.
+- At shutdown, logs and spans keep a quarter of `shutdown_timeout_ms` when events take long to fail.
 - Losses are one line on stderr. In code, the `lost_logs` operation of a `Reporter` layer gets a `posthog.LogLoss` with `count` and `reason`, also for records over the rate limit (`.RateLimited`) or the queue (`.QueueFull`). A layer without it gets `warn`:
 
 | On stderr | Meaning |

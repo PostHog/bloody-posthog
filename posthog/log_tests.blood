@@ -126,6 +126,7 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
         .Some(event.without("$$exception_steps").without("order"))
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "BeforeSend sees the steps and fields, and can remove them" {

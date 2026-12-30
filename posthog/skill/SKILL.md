@@ -1,6 +1,6 @@
 ---
 name: posthog
-description: Add PostHog to a Blood program with the `posthog` package (bloody-posthog) - product analytics events, feature flags, error tracking, crash reports and logs on macOS, Linux, Windows and WebAssembly. Use when a task touches `.blood` code that imports `posthog` or `posthog.web`, or asks to capture events, identify people, check flags or experiments, or report errors, traps or crashes from Blood.
+description: Add PostHog to a Blood program with the `posthog` package (bloody-posthog) - product analytics events, feature flags, error tracking, crash reports, logs and distributed tracing on macOS, Linux, Windows and WebAssembly. Use when a task touches `.blood` code that imports `posthog` or `posthog.web`, or asks to capture events, identify people, check flags or experiments, report errors, traps or crashes, or send spans or traces from Blood.
 ---
 
 # PostHog for Blood
@@ -18,6 +18,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Events, people, groups, batching, `BeforeSend` | [product-analytics.md](references/product-analytics.md) |
 | Flags, variants, payloads, experiments | [feature-flags.md](references/feature-flags.md) |
 | PostHog Logs, `std.Log` | [logs.md](references/logs.md) |
+| Distributed tracing, spans, `std.Log.with_span`, the `otel` package | [traces.md](references/traces.md) |
 | Caught errors, crashes, stack traces, `std.Log.error` as an exception | [error-tracking.md](references/error-tracking.md) |
 | Link services: `traceparent`, session and person headers | [tracing-headers.md](references/tracing-headers.md) |
 | Windows, browsers, Node, Bun, Deno, Cloudflare Workers | [platforms.md](references/platforms.md) |
@@ -32,6 +33,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Events | yes | yes | yes | yes |
 | Feature flags | yes | yes | yes | yes |
 | Logs | yes | yes | yes | yes |
+| Traces | yes | yes | yes | yes |
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
 | Crash reports (`supervise`) | with `posthog.native` | with `posthog.native` | with `posthog.native` | no |
@@ -60,13 +62,14 @@ grants: [
     Grant { via: ["posthog", "http", "schedule"], caps: [.Clock] }
     Grant { via: ["posthog", "http", "tls"], caps: [.Fs] }
     Grant { via: ["posthog", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { via: ["posthog", "otel"], caps: [.Clock, .Env, .Random] }
 ]
 ```
 
 Then run [`scripts/check-install.sh`](scripts/check-install.sh) with the folder of `package.blood`. It prints every line that is missing, and `ok` when none is.
 
 - In a workspace, `grants` go in `workspace.blood`.
-- Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`.
+- Blood allows one `Grant` per target. If the program already depends on `http`, drop the first grant and start the others at `http`: `["http", "schedule"]`, `["http", "tls"]`, `["http", "tls.io"]`. If it depends on `otel`, drop the last one.
 - The `caps` need the user's approval. Do not trim them: HTTPS needs them.
 - Stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
 - WebAssembly needs a second package: [platforms.md](references/platforms.md).
@@ -100,7 +103,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 5. **A trap or a kill loses the queue**, which is only in memory.
 6. **Pass the distinct id every time.** The client remembers no person. Never use one shared id, such as `"server"`, for different people.
 7. **Failures do not surface as Blood failures.** `capture` returns what became of the event (`.Queued`, `.Disabled`, `.Dropped`, `.Refused { reason }`), flags read as missing with the cause in `flags.error()`, and the reason goes to stderr or your `Reporter`. Always write a safe default for a missing flag.
-8. **Do not send secrets or personal data** in properties, errors or log fields. Remove what slips through in a `BeforeSend` layer, which has both operations: `before_send` for events, `before_send_log` for logs.
+8. **Do not send secrets or personal data** in properties, errors, log fields or spans. Remove what slips through in a `BeforeSend` layer, which has all three operations: `before_send` for events, `before_send_log` for logs, `before_send_span` for spans.
 
 ## Compiler errors to expect
 
@@ -119,6 +122,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |
+| `layer_service_mismatch`: missing `before_send_log` or `before_send_span` | every `BeforeSend` layer has all three operations: see rule 8 |
 | `layer_captures_borrow` on `posthog.LogExceptions(client)` | provide it in a function that takes the client |
 
 ## Config
@@ -140,6 +144,7 @@ fn serve(client: posthog.Client) needs { posthog.Services } {
 | `request_flags_timeout_ms` | 3000 | for each attempt |
 | `compression` | `.Gzip` | or `.None` |
 | `logs` | none | `posthog.LogsConfig`: see [logs.md](references/logs.md) |
+| `traces` | none, which is off | `.Some(posthog.TracesConfig {})`: see [traces.md](references/traces.md) |
 | `disable_geoip` | `true` | `false` in a browser or an app on the person's device |
 | `defaults` | none | `posthog.Defaults` for every event |
 | `disabled` | `false` | sends nothing. In tests, provide `posthog.Test` instead |
@@ -199,8 +204,9 @@ test "a person with the flag gets the new checkout" {
 | `Test.respond_with(status)` | every later request ends with it: 503 for an outage, 401 for a wrong token, 200 to work again |
 | `Test.events()`, `Test.event_names()`, `Test.events_named(name)` | the events that arrived, as `posthog.TestEvent`: `name`, `distinct_id`, `uuid`, `timestamp`, `properties`, `options`, and `property(key)` |
 | `Test.logs()` | the log records that arrived, as `posthog.TestLog`: `body`, `level`, `attributes`, `resource`, `timestamp`, `trace_id`, `span_id`, `trace_flags`, and `attribute(key)` |
+| `Test.spans()` | the spans that arrived, as `posthog.TestSpan`: `name`, `kind`, `status`, `status_message`, `trace_id`, `span_id`, `parent_span_id`, `start`, `end`, `attributes`, `events`, `resource`, and `attribute(key)` |
 | `Test.flag_requests()` | how often flags were evaluated |
-| `Test.lost()`, `Test.lost_logs()`, `Test.warnings()` | what would be on stderr: lost events, lost log records (`count` and `reason`), and the rest |
+| `Test.lost()`, `Test.lost_logs()`, `Test.lost_spans()`, `Test.warnings()` | what would be on stderr: lost events, lost log records and spans (`count` and `reason`), and the rest |
 
 - **An event arrives when it is sent**, not when it is captured: read `Test.events()` after `flush`, `shutdown` or the end of `run`.
 - The SDK's own events arrive too: `$feature_flag_called` for each flag read, `$exception` for a captured error.
@@ -237,6 +243,7 @@ A line without `debug:` is a problem, and ends with what to change:
 | `unserializable_property` | a property is not valid JSON or is nested deeper than 120 levels. The whole event is dropped |
 | `the event queue is full` | an outage, or events come faster than they are sent |
 | `log record(s) lost`, `the log queue is full`, `log records in 10000 ms` | see [logs.md](references/logs.md#sending) |
+| `span(s) lost`, `the span queue is full`, `spans are open at the same time` | see [traces.md](references/traces.md#sending) |
 | `shutdown_timeout`, `shutdown_outage` | PostHog could not be reached before the program ended |
 | `the feature flags request failed` | flags read as missing: see [feature-flags.md](references/feature-flags.md) |
 
