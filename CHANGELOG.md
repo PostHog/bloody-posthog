@@ -23,6 +23,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
 - Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter` and `posthog.ActiveSpan`.
 - Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
+- Changed: the SDK is built and tested with Blood 0.0.28. It still works with 0.0.27.
 - Docs: why a full queue drops new events and spans, but the oldest log records.
 
 To upgrade:

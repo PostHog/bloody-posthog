@@ -43,7 +43,7 @@ Package {
 }
 ```
 
-The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.27.
+The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.28.
 
 `posthog.Live` and `posthog.native.Live` use `tls.Unaudited`, the TLS that is written in Blood. Its authors say that it is not audited and not for production.
 
