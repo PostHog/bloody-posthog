@@ -35,7 +35,7 @@ For the trace of each product:
 |---|---|
 | `std.Log` records | open a span with the trace as its parent, inside `posthog.Logs`: `std.Log.span_at(.Info, "", tracing.trace, "checkout")` |
 | A logger | `client.logger(distinct_id: tracing.distinct_id, session_id: tracing.session_id, trace: tracing.trace)` |
-| Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Logs` or `posthog.LogExceptions` |
+| Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` |
 | Exceptions outside a span | `posthog.Event.exception(e).with_tracing(tracing)` |
 
 Other events do not get the trace. For forked tasks, `posthog.LogSpan` carries the parent context into `std.Log` records. For outgoing HTTP calls and manually captured exceptions, open a span in the child with the parent's `context()`.
@@ -66,4 +66,4 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 - In a browser, another origin has to allow the headers with CORS (`Access-Control-Allow-Headers`), or the request fails.
 - The SDK's own requests never get these headers, and a disabled client adds none.
 
-Spans are not sent to PostHog, and `tracestate` is not read or passed on.
+The headers work without `traces` in the config. To send the spans too, see [traces.md](traces.md). `tracestate` is not read or passed on.

@@ -129,6 +129,7 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
         .Some(event.without("$$exception_steps").without("order"))
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log.without("order")) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 priv fn manual_checkout(client: Client) needs { std.Log, Services } {

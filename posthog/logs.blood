@@ -326,8 +326,8 @@ priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Fie
 /// `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
 /// Logging never waits for the network, so send with `run` or `with_background_flush`.
 ///
-/// A record inside a `std.Log` span has the span's trace. The spans themselves are not sent, and
-/// those below `Info` count only when `LogsConfig.layer_min_level` or the log underneath wants them. A
+/// A record inside a `std.Log` span has the span's trace. `Traces` sends the spans themselves. Those
+/// below `Info` count only when `LogsConfig.layer_min_level` or the log underneath wants them. A
 /// forked task inherits a span with `provide { posthog.LogSpan(span.context()) }` around the fork.
 ///
 /// `LogExceptions` is the other layer, which turns errors into exceptions. A program can provide
@@ -391,13 +391,20 @@ pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log needs { st
 ///
 ///     provide { posthog.LogsFor(distinct_id: user_id.clone()) } { handle(request) }
 ///
-/// The ids are the fields `posthogDistinctId` and `sessionId`, so every log underneath gets them.
+/// The spans that begin inside it are linked too, for `Traces`. The ids are the fields
+/// `posthogDistinctId` and `sessionId`, so every log underneath gets them.
 pub layer LogsFor(move context: LogContext): std.Log needs { std.Log } {
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let all = fields.to_vec()
         if !blank(context.distinct_id) && !has_field(fields, DISTINCT_ID) { all.push(.Str(DISTINCT_ID, context.distinct_id)) }
         if !blank(context.session_id) && !has_field(fields, SESSION_ID) { all.push(.Str(SESSION_ID, context.session_id)) }
         std.Log.emit(level, target, ctx, msg, all)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let all = fields.to_vec()
+        if !blank(context.distinct_id) && !has_field(fields, DISTINCT_ID) { all.push(.Str(DISTINCT_ID, context.distinct_id)) }
+        if !blank(context.session_id) && !has_field(fields, SESSION_ID) { all.push(.Str(SESSION_ID, context.session_id)) }
+        std.Log.begin_span(level, target, parent, name, all)
     }
     ..
 }

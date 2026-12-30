@@ -34,7 +34,7 @@ test("the host timer drains a Blood queue and shutdown waits for a suspended flu
   release.resolve();
   assert.equal(await more, 1);
   assert.equal(await close, true);
-  const batch = ["/i/v1/analytics/events", "/i/v1/logs"];
+  const batch = ["/i/v1/analytics/events", "/i/v1/logs", "/i/v1/traces"];
   assert.deepEqual(requests, [...batch, ...batch]);
   assert.equal(await app.call("ph_capture", id), 0);
 });

@@ -1,0 +1,4 @@
+Migration { rules: [
+    .Note { symbol: "posthog.BeforeSend", message: "every layer needs before_send_span since 0.13.0: add `fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span) }` to send spans as they are, or remove from them what the layer removes from events", origin: .Git }
+    .Note { symbol: "posthog.LossReason", message: "has a new case since 0.13.0, .TooManyOpenSpans: a `match` without `_` needs an arm for it", origin: .Git }
+] }

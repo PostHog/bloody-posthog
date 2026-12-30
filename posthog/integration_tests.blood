@@ -708,16 +708,19 @@ test "tasks can capture through one client" {
 priv layer Rewrite: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { rewrite(move event) }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 priv layer DropPersonOption: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { drop_person_option(move event) }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 priv layer BreakEvent: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { break_event(move event) }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "defaults fill only what the event leaves unset" {

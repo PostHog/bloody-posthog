@@ -85,6 +85,7 @@ layer Redact: posthog.BeforeSend {
         .Some(event.without("email"))
     }
     fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> { .Some(log.without("email")) }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> { .Some(span.without("email")) }
 }
 ```
 

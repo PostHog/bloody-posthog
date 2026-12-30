@@ -9,7 +9,7 @@ pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.we
 @export("ph_connect")
 pub fn connect() -> u64 {
     provide { posthog.web.Live } {
-        posthog.web.keep(posthog.Client.new(project_token: "phc_test", host: "https://example.test"))
+        posthog.web.keep(posthog.Client.new(project_token: "phc_test", host: "https://example.test", traces: .Some(posthog.TracesConfig { service_name: "web" })))
     }
 }
 
@@ -17,6 +17,7 @@ pub fn connect() -> u64 {
 pub fn capture(handle: u64) -> bool {
     provide { posthog.web.Live } {
         std.hot.try_with_box<posthog.Client, bool>(handle, { client =>
+            provide { std.Log.Null } { trace(client) }
             client.logger(distinct_id: "one").info("started")
             client.capture(posthog.Event.new("one", "test")).is_queued()
         }) ?? false

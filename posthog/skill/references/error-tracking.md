@@ -42,7 +42,7 @@ fn buy(client: posthog.Client, cart: Cart) needs { posthog.Services } {
 - With several error types, write an arm for each: `PayError.Declined { code } => ..`. A last `e` that covers more than one type cannot be printed.
 - With `posthog.native.Live`, **the stack trace is that of the `capture_exception` call**, because a Blood failure does not record where it began. Capture close to the source, not in one handler at the top, or every error has the same stack.
 - It returns a `posthog.Captured`, like `capture`.
-- Inside a `std.Log` span of the `posthog.Logs` or `posthog.LogExceptions` layer it has the span's `$trace_id` and `$span_id`. For the trace of a request: [tracing-headers.md](tracing-headers.md).
+- Inside a `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer it has the span's `$trace_id` and `$span_id`. For the trace of a request: [tracing-headers.md](tracing-headers.md).
 - Capture an error once. Do not capture it and raise it again to a caller that captures it too.
 - Without a distinct id the event has no person.
 - Capturing does not handle the error: still return, fail or recover.

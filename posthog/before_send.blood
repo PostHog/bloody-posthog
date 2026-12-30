@@ -10,10 +10,15 @@ pub shareable service BeforeSend default BeforeSend.None {
     /// attributes. Return the record, changed or not, or `None` to drop it. Every layer has to say
     /// what it does with logs, so that one which redacts events does not send their text as it is.
     fn before_send_log(move log: LogRecord) -> Option<LogRecord>;
+    /// Sees each span before it is queued, once it has ended: the place to remove secrets from its
+    /// name and attributes. Return the span, changed or not, or `None` to drop it. Every layer has
+    /// to say what it does with spans, as with logs.
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord>;
 }
 
-/// Sends every event and log record as it is.
+/// Sends every event, log record and span as it is.
 pub layer BeforeSend.None: BeforeSend {
     fn before_send(move event: Event) -> Option<Event> { .Some(event) }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }

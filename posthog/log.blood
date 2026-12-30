@@ -57,6 +57,7 @@ pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, S
         BeforeSend.before_send(move event)
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { BeforeSend.before_send_log(move log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { BeforeSend.before_send_span(move span) }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
         open_span(client, level, target, parent, name, fields)
     }

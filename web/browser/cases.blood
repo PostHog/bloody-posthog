@@ -6,7 +6,7 @@ namespace webcases
 pub fn run_case_wasi(index: u32, port: u32) -> bool {
     let names: Vec<str> = [
         "headers", "large", "batch", "timeout", "refused", "bad url", "clock", "random", "retry",
-        "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs",
+        "queue", "outage", "redirects", "too large", "flags", "flags down", "log", "logs", "traces",
     ]
     run_case(std.bytes.of_str(names[index.to_u64()]), std.bytes.of_str("http://127.0.0.1:$port"))
 }
@@ -35,6 +35,7 @@ pub fn run_case(name: [u8], host: [u8]) -> bool {
             "flags down" => flags_down(base),
             "log" => provide { std.Log.Null } { log_feedback(base) },
             "logs" => logs(base),
+            "traces" => provide { std.Log.Null } { traces(base) },
             _ => false,
         }
     }
@@ -176,4 +177,18 @@ fn logs(base: str) -> bool needs { posthog.Services, std.sys.Env, std.tasks.Task
     client.with_background_flush() { client.logger(distinct_id: "user-1").info("started", [.Uint("items", 3)]) }
     let report = client.shutdown()
     report.is_complete() && report.logs.queued == 0 && report.logs.sent == 0
+}
+
+/// Spans go out with the last flush, like logs.
+fn traces(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Log, std.tasks.Tasks } {
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/traces", traces: .Some(posthog.TracesConfig { service_name: "web" }))
+    client.with_background_flush() { trace(client) }
+    let counts = client.span_counts()
+    client.shutdown().is_complete() && counts.sent == 2 && counts.queued == 0
+}
+
+fn trace(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client) } {
+        std.Log.with_span("checkout") { std.Log.with_span("pay") {} }
+    }
 }

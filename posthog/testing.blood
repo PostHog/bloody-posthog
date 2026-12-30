@@ -64,6 +64,43 @@ pub fn TestLog.attribute(l: TestLog, key: str) -> Option<std.json.Value> {
     try { .Some(l.attributes.get(key)?) } catch { NotFound { .. } => .None }
 }
 
+/// One span as PostHog received it.
+@derive(Eq, Show)
+pub struct TestSpan {
+    pub name: str,
+    /// `internal`, `server`, `client`, `producer` or `consumer`.
+    pub kind: str,
+    /// `unset`, `ok` or `error`.
+    pub status: str,
+    pub status_message: str,
+    pub trace_id: str,
+    pub span_id: str,
+    /// Empty for the first span of a trace.
+    pub parent_span_id: str,
+    pub start: std.time.Timestamp,
+    pub end: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+    /// Only a span of the `otel` package has any.
+    pub events: Vec<TestSpanEvent>,
+    /// A JSON object of what describes the program, such as `service.name`.
+    pub resource: std.json.Value,
+}
+
+/// Something that happened during a `TestSpan`.
+@derive(Eq, Show)
+pub struct TestSpanEvent {
+    pub name: str,
+    pub timestamp: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+}
+
+/// An attribute's value: `span.attribute("order") == .Some(.Str { value: "o-7" })`.
+pub fn TestSpan.attribute(s: TestSpan, key: str) -> Option<std.json.Value> {
+    try { .Some(s.attributes.get(key)?) } catch { NotFound { .. } => .None }
+}
+
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
 pub shareable service TestControl {
     fn put_flag(key: str, move value: std.json.Value);
@@ -71,9 +108,11 @@ pub shareable service TestControl {
     fn answer_with(status: u16);
     fn received() -> Vec<TestEvent>;
     fn received_logs() -> Vec<TestLog> { [] }
+    fn received_spans() -> Vec<TestSpan> { [] }
     fn flag_request_count() -> u64;
     fn reported_lost() -> Vec<LostEvent>;
     fn reported_lost_logs() -> Vec<LogLoss> { [] }
+    fn reported_lost_spans() -> Vec<SpanLoss> { [] }
     fn reported_warnings() -> Vec<str>;
 }
 
@@ -110,6 +149,10 @@ pub fn Test.events_named(name: str) -> Vec<TestEvent> needs { TestControl } {
 /// like an event.
 pub fn Test.logs() -> Vec<TestLog> needs { TestControl } { TestControl.received_logs() }
 
+/// The spans PostHog received, in the order they arrived: a span ends, and arrives, before the one
+/// around it. A span is here once it is sent, like an event.
+pub fn Test.spans() -> Vec<TestSpan> needs { TestControl } { TestControl.received_spans() }
+
 /// How many times flags were evaluated, each of which is a request that PostHog bills.
 pub fn Test.flag_requests() -> u64 needs { TestControl } { TestControl.flag_request_count() }
 
@@ -119,6 +162,9 @@ pub fn Test.lost() -> Vec<LostEvent> needs { TestControl } { TestControl.reporte
 /// The log records the SDK reported as lost, as one count for each reason, in the order the
 /// reasons first came up: also those that a full queue or the rate limit dropped.
 pub fn Test.lost_logs() -> Vec<LogLoss> needs { TestControl } { TestControl.reported_lost_logs() }
+
+/// The spans the SDK reported as lost, as one count for each reason, like `Test.lost_logs`.
+pub fn Test.lost_spans() -> Vec<SpanLoss> needs { TestControl } { TestControl.reported_lost_spans() }
 
 /// The warnings the SDK reported, which `Live` writes to stderr.
 pub fn Test.warnings() -> Vec<str> needs { TestControl } { TestControl.reported_warnings() }
@@ -135,9 +181,11 @@ priv struct TestServer {
     flags: Vec<TestFlag> = [],
     events: Vec<TestEvent> = [],
     logs: Vec<TestLog> = [],
+    spans: Vec<TestSpan> = [],
     flag_requests: u64 = 0,
     lost: Vec<LostEvent> = [],
     lost_logs: Vec<LogLoss> = [],
+    lost_spans: Vec<SpanLoss> = [],
     warnings: Vec<str> = [],
 }
 
@@ -191,6 +239,17 @@ pub layer TestControl.Memory: http.Client, Reporter, TestControl {
             s.lost_logs.push(loss.clone())
         })
     }
+    fn lost_spans(loss: SpanLoss) {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            for i in 0..s.lost_spans.len() {
+                if s.lost_spans[i].reason == loss.reason {
+                    s.lost_spans[i].count += loss.count
+                    return
+                }
+            }
+            s.lost_spans.push(loss.clone())
+        })
+    }
     fn warn(message: str) { std.sync.Shared.with_mutex(server, { mut s => s.warnings.push(message.clone()) }) }
 
     fn put_flag(key: str, move value: std.json.Value) {
@@ -208,9 +267,11 @@ pub layer TestControl.Memory: http.Client, Reporter, TestControl {
     fn answer_with(status: u16) { std.sync.Shared.with_mutex(server, { mut s => s.status = status }) }
     fn received() -> Vec<TestEvent> { std.sync.Shared.with_mutex(server, { mut s => s.events.clone() }) }
     fn received_logs() -> Vec<TestLog> { std.sync.Shared.with_mutex(server, { mut s => s.logs.clone() }) }
+    fn received_spans() -> Vec<TestSpan> { std.sync.Shared.with_mutex(server, { mut s => s.spans.clone() }) }
     fn flag_request_count() -> u64 { std.sync.Shared.with_mutex(server, { mut s => s.flag_requests }) }
     fn reported_lost() -> Vec<LostEvent> { std.sync.Shared.with_mutex(server, { mut s => s.lost.clone() }) }
     fn reported_lost_logs() -> Vec<LogLoss> { std.sync.Shared.with_mutex(server, { mut s => s.lost_logs.clone() }) }
+    fn reported_lost_spans() -> Vec<SpanLoss> { std.sync.Shared.with_mutex(server, { mut s => s.lost_spans.clone() }) }
     fn reported_warnings() -> Vec<str> { std.sync.Shared.with_mutex(server, { mut s => s.warnings.clone() }) }
 }
 
@@ -234,14 +295,15 @@ priv fn test_chunk(mut s: TestServer, handle: http.BodyHandle, max_bytes: u64) -
     .Some(chunk)
 }
 
-/// Answers a request of the SDK as PostHog does, and keeps its events or log records.
+/// Answers a request of the SDK as PostHog does, and keeps its events, log records or spans.
 priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>) {
     let flags = req.url.ends_with(FLAGS_PATH)
     if flags { s.flag_requests += 1 }
     if s.status < 200 || s.status > 299 { return (s.status, []) }
     if flags { return (s.status, test_flags_body(s.flags)) }
     let logs = req.url.contains("$LOGS_PATH?token=")
-    if !logs && !req.url.ends_with(CAPTURE_PATH) { return (404, []) }
+    let traces = req.url.ends_with(TRACES_PATH)
+    if !logs && !traces && !req.url.ends_with(CAPTURE_PATH) { return (404, []) }
     let sent: Vec<u8> = match req.body {
         .Empty => [],
         .Bytes { data } => data.clone(),
@@ -249,6 +311,7 @@ priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>
     }
     let zipped = (req.headers.get("Content-Encoding") ?? "") == "gzip"
     let plain = if zipped { std.compress.gzip.decompress(sent, std.compress.gzip.DEFAULT_MAX_OUT) ?? return (400, []) } else { move sent }
+    if traces { return if keep_spans(mut s, plain) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     let doc = std.json.Doc.parse_bytes(plain) ?? return (400, [])
     if logs { return if keep_logs(mut s, doc.root()) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     let .Some(batch) = doc.root().get("batch") else { return (400, []) }
@@ -294,6 +357,43 @@ priv fn keep_logs(mut s: TestServer, root: std.json.DocNode) -> bool {
         })
     }
     true
+}
+
+/// Keeps the spans of an OTLP request, and returns whether it is one.
+priv fn keep_spans(mut s: TestServer, body: [u8]) -> bool {
+    let request = otel.decode_export_trace_request(body) ?? return false
+    for envelope in request.resource_spans {
+        let resource = attributes_object(envelope.resource.attributes)
+        for scope in envelope.scope_spans {
+            for span in scope.spans {
+                s.spans.push(TestSpan {
+                    name: span.name.clone(),
+                    kind: kind_name(span.kind),
+                    status: status_name(span.status),
+                    status_message: status_text(span.status),
+                    trace_id: span.context.span.trace_id.to_hex(),
+                    span_id: span.context.span.span_id.to_hex(),
+                    parent_span_id: if span.parent_span_id is .Some(id) { id.to_hex() } else { "" },
+                    start: std.time.Timestamp { ns: span.start_time_unix_nano.to_i64() },
+                    end: std.time.Timestamp { ns: span.end_time_unix_nano.to_i64() },
+                    attributes: attributes_object(span.attributes),
+                    events: [TestSpanEvent {
+                        name: e.name.clone(),
+                        timestamp: std.time.Timestamp { ns: e.time_unix_nano.to_i64() },
+                        attributes: attributes_object(e.attributes),
+                    } for e in span.events],
+                    resource: resource.clone(),
+                })
+            }
+        }
+    }
+    true
+}
+
+priv fn attributes_object(attributes: Vec<otel.Attribute>) -> std.json.Value {
+    let object = std.json.object()
+    for a in attributes { object.push(a.key, json_of(a.value)) }
+    object.finish()
 }
 
 /// The object that a list of OTLP keys and values stands for.

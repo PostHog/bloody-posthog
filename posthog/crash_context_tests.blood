@@ -81,6 +81,7 @@ priv layer RedactCrash: BeforeSend {
         .Some(event.with_distinct_id("redacted").without("$$exception_steps"))
     }
     fn before_send_log(move log: LogRecord) -> Option<LogRecord> { .Some(log) }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span) }
 }
 
 test "the supervisor's BeforeSend sees the crash context before it leaves the process" {
