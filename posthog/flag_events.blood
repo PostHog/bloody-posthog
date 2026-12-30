@@ -95,31 +95,31 @@ priv fn int_value(n: i64) -> std.json.Value { .Number { value: std.json.Number {
 
 /// The event both kinds of report start from: who read the flag, and in which evaluation.
 priv fn read_event(f: FeatureFlagEvaluations, name: str, key: str, response: std.json.Value, record: Option<u64>) -> Event {
-    let e = Event.new(f.distinct_id, name).with("$$feature_flag", key).with("$$feature_flag_response", response)
+    let e = Event.new(f.data.distinct_id, name).with("$$feature_flag", key).with("$$feature_flag_response", response)
         .with("locally_evaluated", false)
-    e.groups = copy_entries(f.groups)
-    e.disable_geoip = f.disable_geoip
+    e.groups = copy_entries(f.data.groups)
+    e.disable_geoip = f.data.disable_geoip
     if record is .Some(i) {
-        if f.records[i].id is .Some(id) { e = e.with("$$feature_flag_id", id) }
-        if f.records[i].version is .Some(version) { e = e.with("$$feature_flag_version", version) }
+        if f.data.records[i].id is .Some(id) { e = e.with("$$feature_flag_id", id) }
+        if f.data.records[i].version is .Some(version) { e = e.with("$$feature_flag_version", version) }
     }
-    if f.request_id is .Some(id) { e = e.with("$$feature_flag_request_id", id) }
-    if f.evaluated_at is .Some(at) { e = e.with("$$feature_flag_evaluated_at", at) }
+    if f.data.request_id is .Some(id) { e = e.with("$$feature_flag_request_id", id) }
+    if f.data.evaluated_at is .Some(at) { e = e.with("$$feature_flag_evaluated_at", at) }
     e
 }
 
 /// Reports the read of `key`, whose record is at `record`.
 priv fn report_read(f: FeatureFlagEvaluations, key: str, record: Option<u64>) needs { Services } {
     let response = std.json.Value.Null
-    let errors = f.errors.clone()
+    let errors = f.data.errors.clone()
     let attribution: Option<Attribution> = .None
     let has_experiment: Option<bool> = .None
     let reason: Option<str> = .None
     if record is .Some(i) {
-        if f.records[i].value is .Some(value) { response = flag_json(value) } else { errors.push("evaluation_failed") }
-        attribution = f.records[i].attribution.clone()
-        has_experiment = f.records[i].has_experiment
-        reason = f.records[i].reason.clone()
+        if f.data.records[i].value is .Some(value) { response = flag_json(value) } else { errors.push("evaluation_failed") }
+        attribution = f.data.records[i].attribution.clone()
+        has_experiment = f.data.records[i].has_experiment
+        reason = f.data.records[i].reason.clone()
     } else { errors.push("flag_missing") }
 
     let called = read_event(f, "$$feature_flag_called", key, response, record).with("$$feature/$key", response)
@@ -127,10 +127,10 @@ priv fn report_read(f: FeatureFlagEvaluations, key: str, record: Option<u64>) ne
     if reason is .Some(text) { called = called.with("$$feature_flag_reason", text) }
     if has_experiment is .Some(linked) { called = called.with("$$feature_flag_has_experiment", linked) }
 
-    let parts: Vec<std.json.Value> = [text_value(f.distinct_id), text_value(key), response.clone()]
+    let parts: Vec<std.json.Value> = [text_value(f.data.distinct_id), text_value(key), response.clone()]
     let shape = Shape {}
     // Only an explicit `false` allows trimming: an experiment needs the full event.
-    let minimal = f.minimal_events && has_experiment == .Some(false)
+    let minimal = f.data.minimal_events && has_experiment == .Some(false)
     if minimal { shape.allowed = .Some([p.clone() for p in MINIMAL_PROPERTIES]) }
 
     if attribution is .Some(a) {
@@ -157,7 +157,7 @@ priv fn report_read(f: FeatureFlagEvaluations, key: str, record: Option<u64>) ne
             shape.allowed = .Some(move wider)
         }
     }
-    capture_once(f.client, read_key("$$feature_flag_called", parts, f.groups), move called, shape)
+    capture_once(f.client, read_key("$$feature_flag_called", parts, f.data.groups), move called, shape)
 
     if attribution is .Some(a) {
         if a.rule is .Some(rule) {
@@ -171,7 +171,7 @@ priv fn report_read(f: FeatureFlagEvaluations, key: str, record: Option<u64>) ne
 priv fn report_exposure(f: FeatureFlagEvaluations, key: str, response: std.json.Value, record: Option<u64>, rule_id: str, variant: str) needs { Services } {
     let exposure = read_event(f, "$$experiment_exposure", key, response, record)
         .with("$$feature_flag_variant_key", variant).with("$$feature_flag_rule_id", rule_id)
-    let parts: Vec<std.json.Value> = [text_value(f.distinct_id), text_value(key), int_value(2), text_value(rule_id), text_value(variant)]
-    capture_once(f.client, read_key("$$experiment_exposure", parts, f.groups), move exposure,
+    let parts: Vec<std.json.Value> = [text_value(f.data.distinct_id), text_value(key), int_value(2), text_value(rule_id), text_value(variant)]
+    capture_once(f.client, read_key("$$experiment_exposure", parts, f.data.groups), move exposure,
         Shape { forbidden: [p.clone() for p in EXPOSURE_FORBIDDEN] })
 }

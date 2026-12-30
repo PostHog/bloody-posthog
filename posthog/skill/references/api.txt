@@ -79,9 +79,12 @@ posthog/exception.blood:
   pub fn Event.with_fingerprint(move e: Event, fingerprint: str) -> Event  // Groups the exception with every other that has the same fingerprint.
   pub enum ExceptionLevel  // How serious PostHog shows an exception to be.
 posthog/feature_flags.blood:
+  pub fn Client.attach_flags(c: Client, move flags: DetachedFlags) -> FeatureFlagEvaluations from { c } needs { Reporter }  // Makes detached flags readable again, without a request.
   pub fn Client.evaluate_flags(c: Client, context: FlagContext) -> FeatureFlagEvaluations from { c } needs { Services }  // Evaluates feature flags with one request to PostHog.
+  pub struct DetachedFlags  // Evaluated flags that do not borrow the client: to keep them in a struct, return them, or bring them into `run`, which takes the client.
   pub fn Event.with_flags(move e: Event, flags: FeatureFlagEvaluations) -> Event  // Puts the values of `flags` on the event as `$feature/<key>`, without another request.
   pub struct FeatureFlagEvaluations  // The feature flags of one `FlagContext`, as they were when `Client.evaluate_flags` returned.
+  pub fn FeatureFlagEvaluations.detach(f: FeatureFlagEvaluations) -> DetachedFlags  // A copy that does not borrow the client, with what was read so far.
   pub fn FeatureFlagEvaluations.error(f: FeatureFlagEvaluations) -> Option<FlagsError>  // Why flags are missing, when the evaluation did not get them all: a failed request, a quota, a disabled client.
   pub fn FeatureFlagEvaluations.get_flag(f: FeatureFlagEvaluations, key: str, read: FlagRead = FlagRead {}) -> Option<FlagValue> needs { Services }  // The flag's value, or `None` when it was not evaluated.
   pub fn FeatureFlagEvaluations.get_flag_payload(f: FeatureFlagEvaluations, key: str) -> Option<std.json.Value>  // The flag's payload.
@@ -230,7 +233,7 @@ posthog/tracing_headers.blood:
   pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
   pub struct TracingContext  // Whom and which trace a request belongs to.
   pub fn TracingContext.read(header: str -> Option<str> from { header }) -> TracingContext  // Reads the tracing headers of a request with `header`, which gets a name and returns the value, in any letter case.
-  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
+  pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/background.blood:
   pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services }  // Transfers a client to the JavaScript host.
@@ -357,6 +360,11 @@ pub struct CrashContext {
 pub struct Defaults {
 }
 
+/// Evaluated flags that do not borrow the client: to keep them in a struct, return them, or bring
+/// them into `run`, which takes the client. Read them through `Client.attach_flags`.
+pub struct DetachedFlags {
+}
+
 /// Changes this process's environment variables, which takes a call into the operating system.
 /// The `posthog.native` package has the layer.
 pub shareable service Environment {
@@ -381,6 +389,8 @@ pub enum ExceptionLevel { Fatal, Error, Warning, Log, Info, Debug }
 /// `is_enabled` and `get_flag` report the read as a `$feature_flag_called` event, once per
 /// person, flag and value, and as an `$experiment_exposure` when an experiment assigned the
 /// value. Pass the evaluations to `Event.with_flags` to put the same values on your own events.
+///
+/// They borrow the client. `detach` gives a copy that does not.
 pub struct FeatureFlagEvaluations {
 }
 
@@ -800,6 +810,8 @@ pub struct TestSpan {
     pub span_id: str,
     /// Empty for the first span of a trace.
     pub parent_span_id: str,
+    /// The W3C `tracestate`, empty for a span without one.
+    pub trace_state: str = "",
     pub start: std.time.Timestamp,
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.
@@ -864,17 +876,21 @@ pub struct TracingContext {
     pub session_id: str = "",
     /// The span that the request was sent from.
     pub trace: Option<std.log.SpanContext> = .None,
+    /// What tracing systems say about `trace`, as the W3C `tracestate`: `vendor=abc,other=def`.
+    pub trace_state: str = "",
 }
 
 /// Which requests the `TracingHeaders` layer adds headers to, and what they say.
 pub struct TracingHeadersConfig {
     /// The person, the session and the trace to pass on, such as what `TracingContext.read` found.
     pub context: TracingContext = TracingContext {},
-    /// The hosts that get the person and the session, such as `api.example.com`. Only that exact
-    /// host: no port, no path, and not its subdomains.
+    /// The hosts that get the person and the session, without port and path: `api.example.com` for
+    /// that exact host, or `*.example.com` for every subdomain of `example.com`, but not for
+    /// `example.com` itself. **A wildcard trusts whoever runs any of the subdomains.**
     pub tracing_headers: Vec<str> = [],
-    /// The hosts that get a `traceparent`: `api.example.com`, or `https://api.example.com:8443`
-    /// for that scheme and port only.
+    /// The hosts that get a `traceparent` and a `tracestate`: `api.example.com`, or
+    /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
+    /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
 }
 

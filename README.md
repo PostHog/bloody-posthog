@@ -203,7 +203,7 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 
 - `evaluate_flags` sends one request and waits for it. It never fails: if the request does, every flag reads as missing, and `flags.error()` says why, as `.Some(.Timeout)` or `.Some(.Api { status: 401 })`.
 - `get_flag` gives the value, or `None` for a flag that was not evaluated. `get_flag_payload` gives the payload as a `std.json.Value`.
-- You can evaluate flags before `client.with_background_flush` and read them inside it. With `posthog.run`, evaluate inside the block: `run` takes ownership of the client that the flags borrow.
+- You can evaluate flags before `client.with_background_flush` and read them inside it. With `posthog.run`, evaluate inside the block: `run` takes ownership of the client that the flags borrow. For flags that you need earlier, see below.
 - `with_flags` puts the values on an event as `$feature/<key>`. To attach fewer, pass `flags.only(["new-checkout"])` or `flags.only_accessed()`.
 
 `is_enabled` and `get_flag` never wait for the network. They queue a `$feature_flag_called` event, once per person, flag and value. When an experiment assigned the value they also queue `$experiment_exposure`. Without `with_background_flush`, a full queue is sent by the next `capture` or `evaluate_flags`. For a read that should not count, pass `send_feature_flag_events: false`:
@@ -211,6 +211,19 @@ let _ = client.capture(posthog.Event.new("user-1", "Checked Out").with_flags(fla
 ```blood
 flags.is_enabled("new-checkout", send_feature_flag_events: false)
 ```
+
+To bring flags into `run`, keep them in a struct or return them from a function, detach them from the client and attach them again where you read them. Neither sends a request, and the same client does not report a read from before `detach` a second time:
+
+```blood
+let client = posthog.Client.new()
+let kept = client.evaluate_flags(posthog.FlagContext.new("user-1")).detach()
+posthog.run(move client) { client =>
+    let flags = client.attach_flags(kept)
+    if flags.is_enabled("new-checkout") { new_checkout() }
+}
+```
+
+Attach them to a client of the same project. On another project's client the flags keep their values, but reads send no events.
 
 `is_enabled` is `false` for a flag without a value: a wrong key, a failed request, a used-up quota. For a flag that should stay on then, give the read a default. A flag that PostHog evaluated keeps its own answer, also when that is off:
 
@@ -403,7 +416,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 ```
 
-A span inside another one is its child, and one whose block fails has the status `error`. Its fields are attributes, except that `otel.kind` sets the kind: `server`, `client`, `producer`, `consumer` or `internal`. Keep the name constant and put what varies in a field, because PostHog groups spans by name. `posthog.Logs` is only needed for log records, which then have the ids of the span around them. `posthog.LogsFor` links the spans that begin inside it to a person and a session too.
+A span inside another one is its child, and one whose block fails has the status `error`. Its fields are attributes, except that `otel.kind` sets the kind: `server`, `client`, `producer`, `consumer` or `internal`, and `otel.trace_state` the [`tracestate` of the caller](#tracing-headers). Keep the name constant and put what varies in a field, because PostHog groups spans by name. `posthog.Logs` is only needed for log records, which then have the ids of the span around them. `posthog.LogsFor` links the spans that begin inside it to a person and a session too.
 
 A task that you fork does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`. The same function continues the trace of another service, with the `trace` that `posthog.TracingContext.read` finds in its request: see [Tracing headers](#tracing-headers).
 
@@ -439,7 +452,7 @@ Spans have a queue and requests of their own. `report.spans` and `client.span_co
 
 ### Tracing headers
 
-Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` carry the person and the browser session, which `posthog-js` sends to the hosts in its `tracing_headers`. The W3C `traceparent` carries the trace. The programs below also depend on Blood's `http` package.
+Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` carry the person and the browser session, which `posthog-js` sends to the hosts in its `tracing_headers`. The W3C `traceparent` carries the trace, and `tracestate` what other tracing systems say about it. The programs below also depend on Blood's `http` package.
 
 **Read them** from a request with the function that your server has for a header:
 
@@ -447,7 +460,7 @@ Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-
 fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
     let tracing = posthog.TracingContext.read() { name => request.header(name) }
     provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
-        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
+        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout", [.Str("otel.trace_state", tracing.trace_state)])
         defer span.end()
         std.Log.info("checkout started")
         let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
@@ -457,6 +470,7 @@ fn handle(client: posthog.Client, request: http.Request) needs { posthog.Service
 
 - `with_tracing` gives an event the person and the session, unless it has its own. An event without either is sent without a person profile.
 - The span continues the caller's trace, so the log records inside it are in the same trace as those of the caller. Without spans, pass the trace on yourself: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
+- The field `otel.trace_state` gives the span the caller's `tracestate`, and the spans inside it inherit it. `posthog.Traces` sends it with them, and not as an attribute. The log underneath sees the field.
 - An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
 - **Anyone can send these headers.** Never use them to decide who somebody is or what they may do. When you know the person, set the distinct id yourself.
 
@@ -479,16 +493,18 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 
 | Field | |
 | --- | --- |
-| `context` | the person, the session and the trace to pass on |
-| `tracing_headers` | the hosts that get the person and the session |
-| `trace_propagation_targets` | the hosts that get a `traceparent`. With a scheme, such as `https://api.example.com:8443`, that origin only |
+| `context` | the person, the session, the trace and its `tracestate` to pass on |
+| `tracing_headers` | the hosts that get the person and the session, without scheme, port and path |
+| `trace_propagation_targets` | the hosts that get a `traceparent` and a `tracestate`. With a scheme, such as `https://api.example.com:8443`, that origin only |
 
-- Both lists are empty by default, and match a host exactly, without its subdomains. Requests to other hosts stay as they are.
+- Both lists are empty by default. `example.com` is that exact host. `*.example.com` is every subdomain of it, at any depth, but not `example.com` itself; `https://*.example.com:8443` works too. Requests to other hosts stay as they are.
+- **With a wildcard, every subdomain gets the headers**, also one that somebody else hosts for you. List exact hosts unless all of them are yours. After `*.` there have to be two labels or more, so `*.com` and `*.internal` match nothing. `Reporter.warn` names such entries the first time that a client has any.
 - The `traceparent` is the open `std.Log` span, then the trace of `context`, then a new trace for each request. One that the request already has stays.
+- The `tracestate` of `context` goes along when the `traceparent` is in the same trace. A request with its own `traceparent` keeps its own `tracestate`, or none.
 - The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.
 - To follow redirects, provide `http.Client.Redirects` inside `posthog.TracingHeaders`, so that the host of each redirect is checked too.
 
-The headers do not need `traces` in the config. [Traces](#traces) sends the spans themselves. The SDK does not read or pass on `tracestate`.
+The headers do not need `traces` in the config. [Traces](#traces) sends the spans themselves. A `tracestate` that is not valid is left out, and the trace stays. One over 512 characters loses whole entries: first those over 128, then the last ones. When a request has several `tracestate` headers, only what your server's function returns is read, which is the first one for `http.Request.header`.
 
 ### Errors from your log
 

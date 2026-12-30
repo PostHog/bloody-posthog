@@ -139,7 +139,7 @@ Every layer that takes the client goes in a function that **takes** the client, 
 | `service_wiring` | add `needs { posthog.Services }`. `run` and `with_background_flush` also need `std.tasks.Tasks`, `Client.new` needs `std.sys.Env`, `supervise` needs `posthog.SupervisorServices` |
 | `service_wiring`: needs `posthog.Environment` | `supervise` needs the `posthog.native` package: provide `posthog.native.Live` instead of `posthog.Live` |
 | `linear_not_consumed` on `client` | pass it to `posthog.run`, or `defer client.shutdown()` |
-| `live_view` when moving a client into `run` with flags that borrow it | evaluate inside `run`. `with_background_flush` can use flags evaluated earlier |
+| `live_view` when moving a client into `run` with flags that borrow it | evaluate inside `run`, or bring them in with `flags.detach()` and `client.attach_flags(kept)`. `with_background_flush` can use flags evaluated earlier |
 | `trait_impl`: no `std.Show` for an error | `@derive(Show)` on the error type |
 | `type_mismatch` on `catch { e => .. }` | several error types need an arm each |
 | `ambiguous_provider` | provide your own `BeforeSend` or `Reporter` layer in a second `provide` inside `posthog.Live` |

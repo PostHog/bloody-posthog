@@ -48,7 +48,7 @@ function emit(text, where,    first, whole, lines, n, i, body) {
   if (text ~ /(^|[^A-Za-z_.])cart([^A-Za-z_]|$)/) print "    let cart = Cart {}" > file
   if (text !~ /e =>/ && text ~ /(^|[^A-Za-z_.$])e([^A-Za-z_]|$)/) print "    let e = PayError.Declined { code: 51 }" > file
   printf "%s", body > file
-  if (own && text !~ /shutdown/) print "    let _ = client.shutdown()" > file
+  if (own && text !~ /shutdown|move client/) print "    let _ = client.shutdown()" > file
   # A block may end in a value, which a function without a result cannot.
   print "    let _ = 0u8\n}" > file
   close(file)

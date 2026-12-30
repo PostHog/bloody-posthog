@@ -6,6 +6,7 @@ They link the events, logs and errors of several services to one person, session
 |---|---|---|
 | `X-POSTHOG-DISTINCT-ID`, `X-POSTHOG-SESSION-ID` | the person and the browser session | `posthog-js` with `tracing_headers`, `posthog.TracingHeaders` |
 | `traceparent` | the trace (W3C) | OpenTelemetry, `posthog-js` with `trace_propagation_targets`, `posthog.TracingHeaders` |
+| `tracestate` | what other tracing systems say about that trace (W3C) | OpenTelemetry, `posthog.TracingHeaders` |
 
 `http` below is Blood's own package. Add it to `deps` to use it: `blood pkg add http`.
 
@@ -15,7 +16,7 @@ They link the events, logs and errors of several services to one person, session
 fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
     let tracing = posthog.TracingContext.read() { name => request.header(name) }
     provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
-        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout")
+        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout", [.Str("otel.trace_state", tracing.trace_state)])
         defer span.end()
         std.Log.info("checkout started")
         let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
@@ -24,6 +25,8 @@ fn handle(client: posthog.Client, request: http.Request) needs { posthog.Service
 ```
 
 - `TracingContext.read` takes any function from a header's name to its `Option<str>`, so it works with every server. Names are compared without letter case by the server's function. A header that is missing, or a `traceparent` that is not valid, is left out. An id loses its control characters and surrounding spaces, and what is past 1000 characters. It never fails.
+- `tracing.trace_state` is the `tracestate`, only next to a valid `traceparent`. One that is not valid is left out and the trace stays. Over 512 characters it loses whole entries. Of several `tracestate` headers, `http.Request.header` returns the first.
+- The field `otel.trace_state` on the span that continues the trace sends it with that span and those inside it. It is not an attribute, but the log underneath sees it. A span without a caller ignores it.
 - There is no global request context. Pass `tracing` to what needs it.
 - `with_tracing` fills the person and the session where the event has none. An id of the event wins. With neither, the event has no person profile.
 - **Never use these ids for login or permissions: anyone can send them.** When the program knows the person, use that id: `posthog.Event.new(user_id, "Checked Out").with_tracing(tracing)`.
@@ -59,11 +62,14 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 
 - Only requests inside the block that use `http.Client` get headers. Provide it in a function that **takes** the client, like `posthog.Logs`.
 - Both lists are empty by default. Ask the user which hosts are theirs, and never list one of a third party.
-- A host matches exactly: `example.com` does not match `api.example.com`. In `tracing_headers`, leave out scheme, port and path. `trace_propagation_targets` also takes an origin, such as `https://api.example.com:8443`.
-- The `traceparent` is the open `std.Log` span, then `context.trace`, then a new trace for each request. One that the request has stays.
+- `example.com` is that exact host. `*.example.com` is every subdomain at any depth, not `example.com` itself. After `*.` there have to be two labels or more: `*.com` and `*.internal` match nothing, and `Reporter.warn` names them the first time that a client has any.
+- **Prefer exact hosts.** With a wildcard every subdomain gets the person and the session, also one that a third party hosts.
+- In `tracing_headers`, leave out scheme, port and path. `trace_propagation_targets` also takes an origin, such as `https://api.example.com:8443` or `https://*.example.com:8443`.
+- The `traceparent` is the open `std.Log` span, then `context.trace`, then a new trace for each request. One that the request has stays, with its own `tracestate` or none.
+- `context.trace_state` goes along as `tracestate` when the `traceparent` is in the trace of `context`.
 - Old `X-POSTHOG-*` headers on a request are replaced. When an id is not plain ASCII, none is sent.
 - With redirects, write `provide { posthog.TracingHeaders(..) } { provide { http.Client.Redirects(.{}) } { .. } }`. The other way around, a redirect takes the headers to its host.
-- In a browser, another origin has to allow the headers with CORS (`Access-Control-Allow-Headers`), or the request fails.
+- In a browser, another origin has to allow the headers with CORS (`Access-Control-Allow-Headers`, with `tracestate` when the context has one), or the request fails.
 - The SDK's own requests never get these headers, and a disabled client adds none.
 
-The headers work without `traces` in the config. To send the spans too, see [traces.md](traces.md). `tracestate` is not read or passed on.
+The headers work without `traces` in the config. To send the spans too, see [traces.md](traces.md).
