@@ -12,7 +12,7 @@ fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServ
         std.sys.Stdio.eprintln("usage: posthog-supervise PROGRAM [ARGS...]")
         return 2
     }
-    let name = std.path.file_name(command[0]) ?? command[0].clone()
+    let name = program_name(std.path.host_flavor(), command[0])
     try {
         posthog.supervise_program(command, defaults: posthog.Defaults.new().with("program", name))?
     } catch {
@@ -23,3 +23,6 @@ fn run(command: Vec<str>) -> u8 needs { posthog.Services, posthog.SupervisorServ
         },
     }
 }
+
+/// Only the file name is sent, because a path can contain the name of a person.
+fn program_name(flavor: std.path.PathFlavor, path: str) -> str { std.path.file_name_in(flavor, path) ?? path.clone() }

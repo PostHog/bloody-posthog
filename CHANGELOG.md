@@ -10,6 +10,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: the skill's `references/api.txt` lists the functions of the JavaScript loaders of `posthog.web`.
 - Docs: the skill has a table of the layers and where to provide each, a request with its trace, logs and exception steps in the example program, how to check that spans and exceptions arrived, and the compiler errors `provider_cycle` for `posthog.ExceptionSteps` and `type_mismatch` for a `posthog.LogContext` passed to `client.logger`.
 - Docs: `blood pkg info posthog` prints the folder of the installed package, where its skill is. The READMEs copy the skill from there.
+- Fixed: on Windows, `posthog-supervise` sends only the file name of the program as `program`. Before, it sent the whole path, which can contain the name of a person.
 
 ## 0.13.0 - 2026-12-30
 
