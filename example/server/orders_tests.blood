@@ -9,6 +9,7 @@ fn order(card: str) -> bar.Order { bar.Order { drink: "classic", spice: 2, note:
 layer Cook(is_open: bool): http.Client needs { http.Client } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         if !req.url.starts_with(KITCHEN) { return http.Client.open(req)? }
+        assert req.body is .Json(body) && !body.contains("4242")
         if !is_open { fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "refused" } } }
         // A path that the PostHog in memory answers with 200.
         http.Client.open(http.ClientRequest { url: "https://us.i.posthog.com/flags/?v=4", ..req.clone() })?

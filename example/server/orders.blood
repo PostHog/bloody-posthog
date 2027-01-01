@@ -107,13 +107,14 @@ fn refuse(client: posthog.Client, error: bar.OrderError) -> http.Response needs 
     }
 }
 
-/// The kitchen gets the person, the session and the trace in the headers of the request.
+/// The kitchen gets the person, the session and the trace in the headers of the request, and of the
+/// order only what it needs.
 fn send_to_kitchen(client: posthog.Client, tracing: posthog.TracingContext, order: bar.Order) needs { posthog.Services, std.Log } fails { bar.OrderError } {
     provide {
         posthog.TracingHeaders(client, context: tracing.clone(), tracing_headers: ["127.0.0.1"], trace_propagation_targets: [KITCHEN])
     } {
         std.Log.with_span("kitchen.order", [.Str("otel.kind", "client")]) {
-            let answer = http.Client.execute(http.ClientRequest.post("$KITCHEN/drinks").with_json(order)) catch {
+            let answer = http.Client.execute(http.ClientRequest.post("$KITCHEN/drinks").with_json(bar.Order { drink: order.drink.clone(), spice: order.spice })) catch {
                 http.ClientError.Request { kind, .. } => fail .KitchenClosed { reason: "$kind" },
                 http.ClientError.Response { kind, .. } => fail .KitchenClosed { reason: "$kind" },
             }

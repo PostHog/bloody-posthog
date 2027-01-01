@@ -55,6 +55,8 @@ layer Bar(client: posthog.Client, move run_id: str): http.App needs { posthog.Se
             101 => return file(req.param(0) ?? ""),
             _ => {},
         }
+        // A form on another site can post here, and cannot set a header.
+        if req.method() == .Post && req.header("X-Bar").is_none() { return http.Response.status(403) }
         let tracing = posthog.TracingContext.read() { name => req.header(name) }
         answer(client, run_id, tracing, req)
     }

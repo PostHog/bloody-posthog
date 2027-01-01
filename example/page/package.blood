@@ -6,5 +6,5 @@ Package {
         Dep { name: "posthog.web", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    ffi: Ffi { symbols: ["open_tab", "add_drink", "send_order", "taste", "shake", "print_receipt"] }
+    ffi: Ffi { symbols: ["open_tab", "add_drink", "price", "send_order", "taste", "shake", "print_receipt"] }
 }

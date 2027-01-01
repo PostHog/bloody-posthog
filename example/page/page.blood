@@ -28,6 +28,13 @@ pub fn add_drink(tab: u64, drink_id: [u8], spice: u32) -> u64 {
     }
 }
 
+/// The price in cents, from the code that the server charges with.
+@export("price")
+pub fn price(drink_id: [u8], spice: u32) -> u64 {
+    let drink = bar.find(std.text.from_utf8_lossy(drink_id)) ?? return 0
+    bar.price(drink, spice)
+}
+
 /// Sends the order to the server and returns the HTTP status, or 0 without an answer. The trace
 /// starts here, and goes on in the server and the kitchen.
 @export("send_order")
@@ -48,7 +55,8 @@ fn post(client: posthog.Client, page: posthog.web.Page, url: str, body: str) -> 
         provide { posthog.TracingHeaders(client, context: tracing.clone(), tracing_headers: ["127.0.0.1"], trace_propagation_targets: ["127.0.0.1"]) } {
             std.Log.with_span("order", [.Str("otel.kind", "client")]) {
                 std.Log.info("order sent")
-                let answer = http.Client.execute(http.ClientRequest.post(url).with_json_body(body)) catch {
+                let request = http.ClientRequest.post(url).with_json_body(body).with_header("X-Bar", "1") ?? return 0
+                let answer = http.Client.execute(request) catch {
                     http.ClientError.Request { kind, .. } => {
                         let reason = "$kind"
                         std.Log.error("the bar did not answer", [.Str("reason", reason)])

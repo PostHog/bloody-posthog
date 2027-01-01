@@ -34,7 +34,7 @@ posthog.on("eventCaptured", ({ event }) => event !== "$snapshot" && note("page j
 // loads later sets up: too late for the first menu.
 const ask = (path, options = {}) => fetch(path, {
   ...options,
-  headers: { "X-POSTHOG-DISTINCT-ID": posthog.get_distinct_id(), "X-POSTHOG-SESSION-ID": posthog.get_session_id() },
+  headers: { "X-Bar": "1", "X-POSTHOG-DISTINCT-ID": posthog.get_distinct_id(), "X-POSTHOG-SESSION-ID": posthog.get_session_id() },
 });
 
 const module = await WebAssembly.compileStreaming(fetch("/files/bar.wasm"));
@@ -47,12 +47,13 @@ async function openTab() {
 }
 await openTab();
 
-let drink;
-let cents = 0;
+let drink = "classic";
+// What the last order cost, for its receipt.
+let paid = 0;
 
 async function pick(id) {
   drink = id;
-  cents = Number(await app.call("add_drink", tab, drink, Number($("order").elements.spice.value)));
+  const cents = Number(await app.call("add_drink", tab, drink, Number($("order").elements.spice.value)));
   for (const button of $("menu").children) button.ariaPressed = String(button.value === id);
   say(`$${(cents / 100).toFixed(2)}, ready to order.`);
   note("page wasm", "event", "Drink Added", drink);
@@ -74,10 +75,11 @@ async function showMenu() {
 
 async function order(spice) {
   const { note: text, card } = Object.fromEntries(new FormData($("order")));
-  const body = { drink: drink ?? "classic", spice, note: text, card: card ?? "" };
+  const body = { drink, spice, note: text, card: card ?? "" };
   const status = await app.call("send_order", tab, location.origin, JSON.stringify(body));
   note("page wasm", "span", "order", `HTTP ${status || "none"}`);
   say({ 200: "Cheers! Your drink is served.", 402: "Your card was declined.", 502: "The kitchen did not answer.", 0: "The bar did not answer." }[status] ?? `HTTP ${status}`);
+  if (status === 200) paid = Number(await app.call("price", body.drink, spice));
   $("receipt").disabled = status !== 200;
 }
 
@@ -105,12 +107,14 @@ $("too-spicy").addEventListener("click", () => order(9));
 
 // In a Web Worker the module needs no JSPI, so this works in every browser.
 $("receipt").addEventListener("click", () => {
+  // The worker has no posthog-js to ask, so the page does.
+  if (posthog.has_opted_out_capturing()) return note("worker", "event", "Receipt Printed", "not sent: you opted out");
   const worker = new Worker("/files/worker.js", { type: "module" });
   worker.onmessage = ({ data }) => {
     note("worker", "event", "Receipt Printed", data.sent ? "sent" : "not sent");
     worker.terminate();
   };
-  worker.postMessage({ module, env, user: posthog.get_distinct_id(), runId: settings.run_id, cents });
+  worker.postMessage({ module, env, user: posthog.get_distinct_id(), runId: settings.run_id, cents: paid });
 });
 
 $("taste").addEventListener("click", async () => {
