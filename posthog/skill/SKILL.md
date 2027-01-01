@@ -5,7 +5,7 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.14.0` and Blood `0.0.30`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.14.0`. Blood `0.0.29` and later need SDK 0.15 or later: with an older SDK, use Blood `0.0.28`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
