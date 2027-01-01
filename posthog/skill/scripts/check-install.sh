@@ -86,7 +86,7 @@ function tag_of(found,    part) {
 }
 function dep(name, path, ffi, callback,    found, line) {
   found = block(package, "Dep", "name: \"" name "\"")
-  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.15.0\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") (callback != "" ? ", allow_callbacks: [\"" callback "\"]" : "") " }"
+  line = "Dep { name: \"" name "\", source: .Git { url: \"https://github.com/PostHog/bloody-posthog.git\", tag: \"v0.15.1\", path: \"" path "\" }, " caps_line(ALL) (ffi ? ", allow_ffi: true" : "") (callback != "" ? ", allow_callbacks: [\"" callback "\"]" : "") " }"
   if (found == "") { need("add to `deps` in package.blood", line); return }
   if (tag_of(found) != "" && installed != "" && tag_of(found) != installed) need("the `" name "` dependency needs the tag of `posthog`", "tag: \"" installed "\"")
   if (missing_caps(found, ALL)) need("the `" name "` dependency needs", caps_line(ALL))
@@ -118,10 +118,10 @@ BEGIN {
   if (mode == "has") { exit block(package, "Dep", "name: \"" name "\"") == "" }
   # What follows is true for one version only, and would be wrong advice for another.
   installed = tag_of(block(package, "Dep", "name: \"posthog\""))
-  if (installed != "" && installed != "v0.15.0") {
-    print "the `posthog` dependency is at " installed ", and this skill is for v0.15.0:"
+  if (installed != "" && installed != "v0.15.1") {
+    print "the `posthog` dependency is at " installed ", and this skill is for v0.15.1:"
     print "    to stay at " installed ", read https://github.com/PostHog/bloody-posthog/tree/" installed "/posthog/skill instead"
-    print "    to move to v0.15.0, follow references/upgrading.md of this skill before changing the tag"
+    print "    to move to v0.15.1, follow references/upgrading.md of this skill before changing the tag"
     exit 1
   }
   granted = load(grants_file)

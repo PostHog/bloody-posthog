@@ -5,7 +5,7 @@ description: Add PostHog to a Blood program with the `posthog` package (bloody-p
 
 # PostHog for Blood
 
-Written for SDK `v0.15.0`. Blood `0.0.29` and later need SDK 0.15 or later: with an older SDK, use Blood `0.0.28`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
+Written for SDK `v0.15.1`. Blood `0.0.29` and later need SDK 0.15 or later: with an older SDK, use Blood `0.0.28`. The SDK is a proof of concept, not production ready: say so before adding it to a production program.
 
 Do not carry over APIs from PostHog's other SDKs. There is no global client, `posthog.init`, `client.identify(..)` or `client.is_feature_enabled(..)`. If a method is not in this skill, look it up in [references/api.txt](references/api.txt), or with `blood map --sig --docs 'posthog.*'`, before using it.
 
@@ -54,7 +54,7 @@ In `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep {
         name: "posthog"
-        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "posthog" }
+        source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.1", path: "posthog" }
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
 ]
@@ -74,7 +74,7 @@ Then run [`scripts/check-install.sh`](scripts/check-install.sh) with the folder 
 - Native stack traces and crash reports need a second package, `posthog.native`, which also needs `allow_ffi`: [error-tracking.md](references/error-tracking.md#stack-traces-and-crashes-need-posthognative). Add it only when the user wants them.
 - WebAssembly needs a second package: [platforms.md](references/platforms.md).
 - Only a program that makes spans with Blood's `otel` package needs `posthog.otel`: [traces.md](references/traces.md#the-otel-package).
-- Without the script, `blood pkg add https://github.com/PostHog/bloody-posthog.git --tag v0.15.0 --path posthog --caps=.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio --dry-run` prints the grants and changes nothing.
+- Without the script, `blood pkg add https://github.com/PostHog/bloody-posthog.git --tag v0.15.1 --path posthog --caps=.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio --dry-run` prints the grants and changes nothing.
 
 ## Start here
 

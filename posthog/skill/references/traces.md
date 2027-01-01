@@ -123,7 +123,7 @@ Only for a program that already makes spans with it. Next to `posthog` in `deps`
 ```blood
 Dep {
     name: "posthog.otel"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "otel" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.1", path: "otel" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
 ```
