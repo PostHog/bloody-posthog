@@ -2,7 +2,7 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
-## Unreleased
+## 0.15.0 - 2027-01-01
 
 - Added: the `posthog.Request(client, tracing)` layer sends what a program does with `std.Log`. It sends its logs and spans, makes exceptions of `std.Log.error` with the steps before them, links all of it to the person and the session, and continues the trace of the caller. Tasks that the request forks are included. Around what is not a request, it is `posthog.Request(client, .{})`.
 - Removed: the `posthog.Traces`, `posthog.Logs`, `posthog.LogExceptions`, `posthog.ExceptionSteps` and `posthog.LogsFor` layers, and `posthog.LogContext`. `posthog.Request` does what they did, so there is one way to do it and no order to get wrong.

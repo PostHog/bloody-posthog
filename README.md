@@ -30,7 +30,7 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
     ]
@@ -50,7 +50,7 @@ The capabilities are what sending over HTTPS needs, and Blood asks you to approv
 Blood prints the grants too, without changing a file:
 
 ```sh
-blood pkg add https://github.com/PostHog/bloody-posthog.git --tag v0.14.0 --path posthog --caps=.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio --dry-run
+blood pkg add https://github.com/PostHog/bloody-posthog.git --tag v0.15.0 --path posthog --caps=.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio --dry-run
 ```
 
 `posthog/skill/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
@@ -444,7 +444,7 @@ A program that makes spans with Blood's `otel` package passes each one through t
 ```blood
 Dep {
     name: "posthog.otel"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "otel" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "otel" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
 ```
@@ -615,7 +615,7 @@ Reading the call stack and reporting a crash take calls into the operating syste
 ```blood
 Dep {
     name: "posthog.native"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "native" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "native" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
@@ -852,7 +852,7 @@ Events, feature flags and caught errors also work in Blood programs compiled to 
 ```blood
 Dep {
     name: "posthog.web"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
     allow_callbacks: ["posthog_web_host"]
