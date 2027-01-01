@@ -171,6 +171,8 @@ check("events are gzipped and keep their text", attempts[0]?.headers["content-en
 check("requests carry the token and SDK version", attempts[0]?.headers.authorization === "Bearer phc_test"
   && /^posthog-blood\/\d/.test(attempts[0].headers["posthog-sdk-info"]));
 check("a full queue is sent first", events(`/queue${CAPTURE}`).join(" ") === "One,Two Three Four");
+if (host !== "worker" && host !== "wasi") check("a kept client sends at its interval and at shutdown", events(`/kept${CAPTURE}`).join(" ") === "test test"
+  && sentTo("/kept/i/v1/logs?token=phc_test").length === 2 && sentTo("/kept/i/v1/traces").length === 2);
 check("a logged error is sent once", events(`/log${CAPTURE}`).join() === "$exception");
 const logged = sentTo("/logs/i/v1/logs?token=phc_test");
 check("a log record is sent once", logged.length === 1 && logged[0].body.resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue === "started");

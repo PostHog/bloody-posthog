@@ -11,6 +11,17 @@ pub fn run_case_wasi(index: u32, port: u32) -> bool {
     run_case(std.bytes.of_str(names[index.to_u64()]), std.bytes.of_str("http://127.0.0.1:$port"))
 }
 
+/// Captures with what the host passes as `env`. Returns whether the event was queued.
+@export("ph_from_env")
+pub fn from_env() -> bool {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(compression: .None)
+        let queued = client.capture(posthog.Event.new("one", "test")).is_queued()
+        let _ = client.shutdown()
+        queued && std.sys.Env.var("SECRET").is_none()
+    }
+}
+
 /// The freestanding target takes the case name and the server's URL as UTF-8.
 @export("run_case")
 pub fn run_case(name: [u8], host: [u8]) -> bool {

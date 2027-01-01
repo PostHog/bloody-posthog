@@ -38,7 +38,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
 | Crash reports | with `posthog.native` | with `posthog.native` | with `posthog.native` | escaping traps via host `captureCrash` |
-| Sending in the background | yes | yes | yes | with `app.background` on a JSPI instance |
+| Sending in the background | yes | yes | yes | for a client that `posthog.web.keep` keeps on a JSPI instance |
 | Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |
 | In tests, provide | `posthog.Test` or `posthog.native.Test` | `posthog.Test` or `posthog.native.Test` | `posthog.Test` | `posthog.Test` |
 
@@ -117,7 +117,8 @@ Most of the SDK is a layer that the program provides. Where a layer goes decides
 | `posthog.Test`, `posthog.native.Test` | answers the SDK in memory | in each test, instead of `Live` |
 | `posthog.Redact(["email"])` | removes values by name from events, logs, spans and exception steps | the same as your own `BeforeSend` |
 | your `posthog.BeforeSend` or `posthog.Reporter` | changes or drops what is sent, gets losses | in a second `provide` inside `Live` |
-| **`posthog.Request(client, tracing)`** | the one layer over `std.Log`: its records as logs, its spans with `traces` in the config, exceptions of `std.Log.error` and their steps, with the person and the trace of the request, also in forked tasks | once for each request, in a `provide` of its own. Around what is not a request: `posthog.Request(client, .{})`. The config leaves parts out: `logs: posthog.LogsConfig { layer_enabled: false }`, `log_exceptions: false`, no `traces` |
+| **`posthog.Request(client, tracing)`** | the layer that sends `std.Log`: its records as logs, its spans with `traces` in the config, exceptions of `std.Log.error` and their steps, with the person and the trace of the request, also in forked tasks | once for each request, in a `provide` of its own. Around what is not a request: `posthog.Request(client, .{})`. The config leaves parts out: `logs: posthog.LogsConfig { layer_enabled: false }`, `log_exceptions: false`, no `traces` |
+| `posthog.CrashSteps(client, crash)` | adds `std.Log` records to the crash report of a single-user program | once, in a `provide` of its own inside `Request` and `supervise_with_context` |
 | `posthog.LogSpan(span.context())` | carries a span into forked tasks: their records, spans, exceptions and tracing headers | around the forks |
 | `posthog.LogsStdio(client, .{})` | sends printed lines to Logs | around the code that prints |
 | `posthog.TracingHeaders(client, ..)` | adds tracing headers to the program's own HTTP requests | around those requests |
@@ -156,7 +157,7 @@ A request inside another one of the same client never sends a record or a span t
 | `project_token` | `POSTHOG_PROJECT_TOKEN` | the project's `phc_...` token |
 | `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | |
 | `flush_at` | 100 | queued events that trigger a send |
-| `flush_interval_ms` | 5000 | only inside `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 5000 | only inside `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_batch_size` | 100 | |
 | `max_queue_size` | 10000 | **new** events are dropped beyond it, so that one returned as `.Queued` never makes room for another. Logs drop the oldest, spans the new ones |
 | `request_capture_max_retries` | 3 | at most 10 |

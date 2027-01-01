@@ -6,6 +6,8 @@ native/stack_trace.blood:
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
   pub bundle Test  // Like `posthog.Test`, with the running program's real stack traces where supported.
+native/terminal.blood:
+  pub layer Terminal: posthog.Terminal needs { Pty }  // Gives a supervised program a terminal as its stderr on macOS and Linux when this process has one, and does nothing elsewhere.
 otel/record.blood:
   pub fn record(span: otel.SpanData) -> posthog.SpanRecord  // The record of a finished `otel` span, for `posthog.Client.capture_span`.
 posthog/before_send.blood:
@@ -19,9 +21,12 @@ posthog/client.blood:
   pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services }  // Queues `event` and says what became of it.
   pub fn Client.flush(c: Client) -> FlushReport needs { Services }  // Sends every event queued before the call, and returns once each is delivered or reported lost.
   pub fn Client.flush_background(c: Client) needs { Services }  // For a timer supplied by the host.
+  pub fn Client.flush_due(c: Client) needs { Services }  // Sends the queues whose time has come, for a host that called `start_host_flush`.
   pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, std.sys.Env }  // Takes the settings of `Config` by name.
+  pub fn Client.next_flush_ms(c: Client) -> Option<u64> needs { std.sys.Clock }  // In how many milliseconds the host has to call `flush_due`: 0 when a queue is full enough, and `None` when nothing is queued.
   pub fn Client.pending(c: Client) -> u64  // Events accepted and not yet delivered or lost.
   pub fn Client.shutdown(move c: Client) -> FlushReport needs { Services }  // Sends what is queued and releases the client.
+  pub fn Client.start_host_flush(c: Client, interval_ms: Option<u64> = .None)  // Leaves flushing to a host that has a timer and this program does not, such as JavaScript around WebAssembly.
   pub fn Client.with_background_flush<R>(c: Client, body: || -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` while another task flushes every `Config.flush_interval_ms` and whenever the queue reaches `Config.flush_at`, so `capture` never waits for the network.
   pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
   pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events, logs and spans: nothing was lost and nothing is left.
@@ -44,6 +49,7 @@ posthog/crash_context.blood:
   pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, std.sys.Clock }  // Adds a message with the current time.
   pub fn CrashContext.clear(c: CrashContext) needs { std.sys.Fs }  // Forgets the user and all steps, for example on logout.
   pub fn CrashContext.set_user(c: CrashContext, distinct_id: str) needs { std.sys.Fs }  // Starts a fresh context for this user, discarding earlier steps.
+  pub layer CrashSteps(client: Client, crash: CrashContext): std.Log needs { std.Log, Services, std.sys.Fs }  // Makes the `info`, `warn` and `error` records of `std.Log` steps of the crash report as well, for a single-user program with `runtime: .Some(.Client)`.
   pub fn supervise_with_context(move config: Config = Config {}, body: CrashContext -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Like `supervise`, but gives a single-user program a way to send a distinct id and steps with its crash report.
 posthog/defaults.blood:
   pub struct Defaults  // Properties and options for every event of a client.
@@ -211,8 +217,11 @@ posthog/stack_trace.blood:
   pub shareable service StackTrace default StackTrace.None  // Reads the call stack, for the stack traces of errors.
   pub layer StackTrace.None: StackTrace  // No stack traces: errors are reported with their type and message.
 posthog/supervisor.blood:
+  pub struct ChildTerminal  // The two ends of a terminal that `Terminal.open` made, as file descriptors.
   pub shareable service Environment  // Changes this process's environment variables, which takes a call into the operating system.
   pub bundle SupervisorServices  // What `supervise` needs besides `Services`.
+  pub shareable service Terminal default Terminal.None  // A terminal for the stderr of the supervised program, so that it still sees one when this process has one.
+  pub layer Terminal.None: Terminal  // No terminal: the program's stderr is a pipe.
   pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, a failure that `main` did not catch, or on Linux a kill because memory ran out.
   pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
 posthog/testing.blood:
@@ -254,18 +263,31 @@ posthog/tracing_headers.blood:
   pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, ActiveSpan, std.sys.Clock, std.sys.Random }  // Wraps the `http.Client` underneath and adds tracing headers to the requests that the program sends to its own services.
   pub struct TracingHeadersConfig  // Which requests the `TracingHeaders` layer adds headers to, and what they say.
 web/background.blood:
-  pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services }  // Transfers a client to the JavaScript host.
-  pub fn shutdown(handle: u64) -> bool needs { posthog.Services }  // Consume a handle from the host and report whether the last flush was complete.
-  pub fn tick(handle: u64) -> bool needs { posthog.Services }  // Flush a live handle from the host timer.
+  pub fn host(op: u32, handle: u64, value: u32) -> u32 needs { Browser }  // What `posthog-instance.js` calls to flush and release kept clients.
+  pub fn keep(move client: posthog.Client) -> u64 needs { posthog.Services, Browser }  // Keeps a client between calls.
+  pub fn shutdown(handle: u64) -> bool needs { posthog.Services }  // Consumes a handle, and reports whether everything was sent.
+  pub fn tick(handle: u64) -> bool needs { posthog.Services }  // Sends what a kept client has queued.
 web/client.blood:
   pub layer Client: http.Client needs { Browser }  // An `http.Client` over the browser's network.
 web/host.blood:
   pub shareable extern service Browser  // The functions `posthog.js` gives the WebAssembly module.
   pub layer Clock: std.sys.Clock needs { Browser }  // The time of the JavaScript host.
   pub layer Console: posthog.Reporter needs { Browser }  // Writes losses and warnings to the browser's console.
-  pub layer Env: std.sys.Env needs { Browser }  // Has only `POSTHOG_RUNTIME`, which says whether this is a browser.
+  pub layer Env: std.sys.Env needs { Browser }  // The variables that the JavaScript host passes as `env`, of which the loader gives only those that the SDK reads.
   pub bundle Live  // What a browser `main` or export provides instead of `posthog.Live`.
   pub layer Random: std.sys.Random needs { Browser }  // Random bytes from the JavaScript host.
+web/page.blood:
+  pub layer Consent: posthog.BeforeSend needs { Browser }  // Drops everything while `is_capturing` is `false`.
+  pub struct Page  // The person, session and groups that posthog-js had when JavaScript made this call.
+  pub fn Page.current() -> Page needs { Browser }  // Read it once in each export: the person changes when somebody signs in or out.
+  pub fn Page.distinct_id(p: Page) -> str  // The person, for `client.logger(distinct_id: page.distinct_id())`.
+  pub fn Page.event(p: Page, name: str) -> posthog.Event  // An event of this person, session and groups.
+  pub fn Page.flag(p: Page, key: str) -> Option<posthog.FlagValue> needs { Browser }  // The value that posthog-js has for a flag, without a request.
+  pub fn Page.flag_payload(p: Page, key: str) -> Option<std.json.Value> needs { Browser }  // The payload that posthog-js has for a flag.
+  pub fn Page.is_enabled(p: Page, key: str) -> bool needs { Browser }  // Whether posthog-js has the flag on, with any variant.
+  pub fn Page.link(p: Page, move event: posthog.Event) -> posthog.Event  // Gives an event the session and the groups, and the person if it has none.
+  pub fn Page.session_id(p: Page) -> str  // The session, which links to its replay.
+  pub fn is_capturing() -> bool needs { Browser }  // Whether the posthog-js of the page captures: `false` once the person opted out, also in its cookieless modes, and before posthog-js has loaded.
 
 The public fields, variants and operations of the types above:
 
@@ -321,6 +343,16 @@ pub enum Captured {
     Dropped,
     /// The event cannot be sent as it is, or the queue is full. `Reporter.lost` got it too.
     Refused { reason: LossReason },
+}
+
+/// The two ends of a terminal that `Terminal.open` made, as file descriptors.
+pub struct ChildTerminal {
+    /// Where the program opens it.
+    pub path: str,
+    pub reader: i32,
+    /// Keeps its settings until the program has it open, and on macOS what the program wrote last.
+    /// -1 once closed.
+    pub writer: i32,
 }
 
 /// Queues events, logs and spans, and sends them in batches. Share it by reference between tasks.
@@ -801,6 +833,22 @@ pub struct StdioLogs {
     pub stderr: Option<LogLevel> = .Some(.Info),
 }
 
+/// A terminal for the stderr of the supervised program, so that it still sees one when this
+/// process has one. Without it, that stderr is a pipe. `posthog.native.Live` has the layer for
+/// macOS and Linux.
+pub shareable service Terminal default Terminal.None {
+    /// Opens a terminal of the size of the one that is this process's stderr, or returns `None`
+    /// when that is not a terminal.
+    fn open() -> Option<ChildTerminal>;
+    /// Appends what the program wrote to `into` and returns how much, 0 when nothing has the
+    /// terminal open any more, or `None` when nothing came in time. Also passes on a new size, and to
+    /// this process's terminal the keyboard settings that the program changed, such as no echo.
+    fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
+    /// Gives this process's terminal back the keyboard settings it had before the program.
+    fn restore(reader: i32) {}
+    fn close(descriptor: i32);
+}
+
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.
 pub shareable service TestControl {
     fn put_flag(key: str, move value: std.json.Value);
@@ -977,25 +1025,48 @@ pub shareable extern service Browser {
     fn response_headers(mut into: [u8]) = "posthog_web_response_headers"
     fn response_body_len() -> u32 = "posthog_web_response_body_len"
     fn response_body(mut into: [u8]) = "posthog_web_response_body"
+    /// Asks the host for one of the `ASK_*`, and returns the length of the answer that `answer`
+    /// gives next, or -1 for none.
+    fn ask(kind: u32, key: [u8]) -> i32 = "posthog_web_ask"
+    fn answer(mut into: [u8]) = "posthog_web_answer"
+    /// Hands a kept client to the host. Returns 0 when it does not flush clients, 1 when it does,
+    /// and 2 when it cannot keep any.
+    fn keep(handle: u64) -> u32 = "posthog_web_keep"
+}
+
+/// The person, session and groups that posthog-js had when JavaScript made this call. Empty when
+/// the instance has no `posthogJs`, and when the visitor has not consented.
+///
+///     let page = posthog.web.Page.current()
+///     let _ = client.capture(page.event("Checked Out").with("amount", 12u64))
+pub struct Page {
 }
 
 The JavaScript loaders of posthog.web, which are in the folder of the installed package
 (blood pkg info posthog.web). Each function that has a documentation comment:
 web/posthog-async.js:
-  export function posthogAsync(memory)  // Create one for each instance of the module. @param {() => WebAssembly.Memory} memory returns the module's exported memory
+  export function posthogAsync(memory, host = {})  // Create one for each instance of the module. @param {() => WebAssembly.Memory} memory returns the module's exported memory @param {{ env?: Record<string, string> }} host `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
       imports:  // The imports the module needs, to spread into its `env`.
       wrap(exported)  // Makes an exported function return a promise. The functions of one instance run one at a time, because paused calls would share the module's one stack.
 web/posthog-crash.js:
   export async function superviseWasm(app, run, capture)  // Run one call and send escaping Wasm traps to a separate host-side capture function. Pass the instance's exports, a function that invokes the export and a capture(event, properties). The original trap is rethrown. Discard the failed instance.
+  export function crashReporter({ projectToken, host, distinctId } = {}, env = {})  // Returns a `capture(event, properties)` for `superviseWasm` that sends the report to PostHog itself, once and for at most five seconds, for which `superviseWasm` waits before it throws the trap. It does not use the module, which a trap leaves broken. `distinctId` is the person, or a function that returns it. Without one the report has no person. `projectToken` and `host` default to `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` of `env`. @param {{ projectToken?: string, host?: string, distinctId?: string | (() => string) }} options @param {Record<string, string>} env
 web/posthog-instance.js:
-  export async function posthogInstance(module, { captureCrash } = {})  // Instantiate a compiled WebAssembly.Module, and return `{ call, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. With `captureCrash(event, properties)`, a trap that escapes an export is reported through it as a fatal `$exception`, and thrown again.
+  export async function posthogInstance(module, options)  // Instantiate a compiled WebAssembly.Module, and return `{ call, flush, shutdown, background }`. Calls on this instance take turns, including allocation and cleanup: even the allocator must not enter a suspended Blood stack. A client that an export passes to `posthog.web.keep` is flushed in the background, at its own `flush_interval_ms`, when a queue is full and when the page is hidden. Without queued events there is no timer, and one does not keep Node running. `env` has the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)` by a client of your own. The call waits for the report before it throws, with `crashReports` for at most five seconds. `posthogJs` is the posthog-js of the page, or a function that returns it, for one that loads later. `posthog.web.Page` then has its person, session, groups and flags, and nothing is captured while posthog-js has not loaded or the person opted out. A report of `crashReports` has its session, and its person when `distinctId` gives none.
     async function call(name, ...args)  // Call the export `name` and return a promise of its result. Pass strings and Uint8Arrays for [u8] parameters, scalars for the rest.
-    function background(handle, intervalMs = 5000)  // Flush a client returned by posthog.web.keep every `intervalMs`, and return `{ shutdown }`, which drains and releases it.
+    async function flush()  // Send what the kept clients have queued now, and return a promise of whether all of it arrived, for example for `ctx.waitUntil` of Cloudflare Workers. With an exported `posthog_web_tick`, it says only whether the queues are empty.
+    async function shutdown(handle)  // Send the rest of a kept client and release it, or of all of them without `handle`. Returns a promise of whether everything arrived.
+    function background(handle, intervalMs)  // Flush a client that posthog.web.keep returned every `intervalMs`, instead of at its own intervals, and return `{ shutdown }`. Not needed to flush in the background.
+      get trapped() { return trapped; },  // Whether an export trapped, after which every call fails.
+  export function posthogPool(module, { size = 8, ...options } = {})  // Runs calls at the same time, each on one of up to `size` instances of a compiled WebAssembly.Module, and returns `{ call }`. Further calls wait for the first free instance, in order. Instances are made when they are needed and used again, except after a trap. Takes the options of `posthogInstance`. For exports that do their work in one call and shut their client down. Handles do not work, because the next call may run on another instance: `posthog.web.keep` returns zero here.
+    async function call(name, ...args)  // Call the export `name` on a free instance and return a promise of its result, like `call` of `posthogInstance`.
 web/posthog-wasi.js:
-  export async function posthogWasi(module)  // Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI, and returns `{ wrap }`. @param {WebAssembly.Module} module the compiled module, not a WASI command with `_start`
+  export async function posthogWasi(module, { env } = {})  // Loads a Blood `wasm32-wasip1` cdylib in Node with JSPI, and returns `{ wrap }`. @param {WebAssembly.Module} module the compiled module, not a WASI command with `_start` @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
       wrap: (name)  // Wraps a named export as a promise. Calls on this instance run one at a time.
 web/posthog.js:
+  export function envValue(env, name)  // A variable of `env` that the SDK may read, or undefined when it is missing or blank.
+  export function checkImports(module, imports)  // Throws an error that says what to do when `module` needs an import that these loader files lack.
   export function access(memory)  // Reads the module's memory, which may grow between calls and then detaches older views.
   export function readRequest(memory, [method, methodLen, url, urlLen, headers, headersLen, body, bodyLen, timeoutMs])  // The request the module describes.
-  export function sharedImports(memory, response)  // The imports that do not wait. `response` holds the latest response's encoded headers and body.
-  export function posthogImports(memory)  // The imports a module built with `posthog.web` needs, to spread into its `env`. @param {() => WebAssembly.Memory} memory returns the module's exported memory
+  export function sharedImports(memory, response, host = {})  // The imports that do not wait. `response` holds the latest response's encoded headers and body, and `host` what the module may ask for: `{ env, keep, page }`.
+  export function posthogImports(memory, { env } = {})  // The imports a module built with `posthog.web` needs, to spread into its `env`. @param {() => WebAssembly.Memory} memory returns the module's exported memory @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`

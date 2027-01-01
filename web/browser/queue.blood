@@ -1,17 +1,28 @@
 namespace webcases
 
-@export("posthog_web_tick")
-pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
-
-@export("posthog_web_shutdown")
-pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
-
+/// The interval is that of events, logs and spans.
 @export("ph_connect")
-pub fn connect() -> u64 {
+pub fn connect(host: [u8], flush_at: u32, interval_ms: u32) -> u64 {
+    let every = interval_ms.to_u64()
     provide { posthog.web.Live } {
-        posthog.web.keep(posthog.Client.new(project_token: "phc_test", host: "https://example.test", traces: .Some(posthog.TracesConfig { service_name: "web" })))
+        posthog.web.keep(posthog.Client.new(
+            project_token: "phc_test",
+            host: std.text.from_utf8_lossy(host),
+            compression: .None,
+            flush_at: flush_at.to_u64(),
+            flush_interval_ms: every,
+            logs: posthog.LogsConfig { service_name: "web", flush_interval_ms: every },
+            traces: .Some(posthog.TracesConfig { flush_interval_ms: every }),
+        ))
     }
 }
+
+/// `scripts/test-web-instance.mjs` gives them the names that a program with its own layers uses.
+@export("ph_tick")
+pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
+
+@export("ph_shutdown")
+pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
 
 @export("ph_capture")
 pub fn capture(handle: u64) -> bool {
@@ -23,3 +34,7 @@ pub fn capture(handle: u64) -> bool {
         }) ?? false
     }
 }
+
+/// Has the parameters of `posthog_web_host`, for a test in which that one traps.
+@export("ph_trap")
+pub fn trap(_op: u32, _handle: u64, _value: u32) -> u32 { assert false; 0 }

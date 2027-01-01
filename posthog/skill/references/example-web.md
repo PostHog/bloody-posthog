@@ -20,6 +20,7 @@ Package {
             source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
+            allow_callbacks: ["posthog_web_host"]
         }
     ]
     ffi: Ffi { symbols: ["checkout"] }
@@ -74,7 +75,8 @@ pub fn checkout(token: [u8], host: [u8], user: [u8], amount: u32) -> bool {
 ## load.js
 
 ```js
-// Copy posthog-instance.js, posthog-crash.js, posthog-async.js and posthog.js from web/ at the package version.
+// Copy posthog-instance.js, posthog-crash.js, posthog-async.js and posthog.js from the folder that
+// `blood pkg info posthog.web` prints.
 import { posthogInstance } from "./posthog-instance.js";
 
 /** Pass the compiled WebAssembly.Module. Load once per page or once per server request. */

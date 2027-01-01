@@ -11,6 +11,8 @@ check_versions() {
   version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' "$at/posthog/package.blood")
   grep -qF "LIB_VERSION: str = \"$version\"" "$at/posthog/config.blood" ||
     { echo "LIB_VERSION is not $version, the version in posthog/package.blood" >&2; return 1; }
+  grep -qF "LIB_VERSION = \"$version\"" "$at/web/posthog-crash.js" ||
+    { echo "LIB_VERSION in web/posthog-crash.js is not $version, the version in posthog/package.blood" >&2; return 1; }
   for member in native web otel; do
     grep -qF "version: \"$version\"" "$at/$member/package.blood" ||
       { echo "$member/package.blood is not at $version, the version in posthog/package.blood" >&2; return 1; }
@@ -172,12 +174,23 @@ grep -qF '`host` must start with https://' "$work/log"
 mkdir "$work/web"
 sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/README.md" |
   awk '/^Dep \{$/ { on = 1; dep = "" } on { dep = dep $0 "\n" } /^}$/ { if (on && dep ~ /posthog\.web/) printf "%s", dep; on = 0 }' > "$work/dep"
-sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    ffi: Ffi { symbols: ["checkout", "checkout_by_id", "connect_client", "track", "posthog_web_tick", "posthog_web_shutdown"] }\n&/' package.blood |
+sed -e "/^    deps: \[/r $work/dep" -e '/^    entry:/d' -e 's/^    grants:/    ffi: Ffi { symbols: ["checkout", "checkout_by_id", "connect_client", "track", "pay_now"] }\n&/' package.blood |
   awk '{ gsub(/\\n/, "\n"); print }' > "$work/web/package.blood"
 { echo "namespace app"; awk '/^@export/ { on = 1 } /^```$/ { on = 0 } on' "$root/README.md"; } > "$work/web/main.blood"
 cd "$work/web"
 blood pkg lock
 blood check
+# The READMEs copy the loader files from the folder that this prints.
+loaders=$(blood pkg info posthog.web | tr -d '\r' | sed -n 's/^ *cached: //p')
+for file in "$root"/web/*.js; do
+  cmp "$file" "$loaders/$(basename "$file")"
+done
+mkdir "$work/no-callback"
+grep -v 'allow_callbacks' package.blood > "$work/no-callback/package.blood"
+if "$skill/scripts/check-install.sh" "$work/no-callback" > "$work/missing"; then
+  echo "check-install.sh accepted posthog.web without its callback" >&2; exit 1
+fi
+grep -qF 'allow_callbacks: ["posthog_web_host"]' "$work/missing"
 
 for name in native web; do
   cp -R "$root/example/skill-$name" "$work/skill-$name"

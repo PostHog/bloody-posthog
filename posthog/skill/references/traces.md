@@ -45,7 +45,7 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 ## One request
 
-On a server, provide `posthog.Request` once for each request, around its first span. It is the one layer of the SDK over `std.Log`:
+On a server, provide `posthog.Request` once for each request, around its first span. It is the layer that sends what the program does with `std.Log`:
 
 ```blood
 fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
@@ -149,7 +149,7 @@ fn charge_with_otel(client: posthog.Client) needs { posthog.Services } fails { s
 |---|---|---|
 | `service_name`, `service_version`, `environment` | those of `LogsConfig` | set the name in one of the two, or as `OTEL_SERVICE_NAME`: PostHog groups by it |
 | `resource_attributes` | none | those of `LogsConfig` are added |
-| `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 5000 | only inside `run` and `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_export_batch_size` | 512 | the most spans in a request, and how many trigger a send |
 | `max_queue_size` | 2048 | **new** spans are dropped beyond it, because the spans before them may be their parents |
 | `max_live_spans` | 10000 | open at the same time. More are not sent |

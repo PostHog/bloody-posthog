@@ -117,7 +117,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 | `layer_enabled` | `true` | `false`: the `posthog.Request` layer sends no `std.Log` records. A logger and `capture_log` still send |
 | `layer_min_level` | `.Info` | of the `posthog.Request` layer only: a logger and `capture_log` send every level |
 | `flush_at` | 100 | |
-| `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_batch_size` | 100 | |
 | `max_queue_size` | 10000 | the **oldest** records are dropped beyond it, unlike events and spans: each record stands alone, and the newest say what is happening now |
 | `rate_limit`, `rate_window_ms` | 10000 in 10000 ms | more are dropped until the window ends. `0` is no limit |

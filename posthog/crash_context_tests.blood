@@ -30,6 +30,47 @@ test "crash steps keep the newest 32 KiB and skip single oversized and blank mes
     }
 }
 
+priv fn log_crash_steps(client: Client, crash: CrashContext) needs { std.Log, Services, std.sys.Fs } {
+    provide { CrashSteps(client, crash) } {
+        std.Log.debug("ignored")
+        std.Log.info("opened cart", [.Uint("items", 3)])
+        std.Log.log(.Error, "app.payments", "card refused")
+        std.Log.info(" ")
+    }
+}
+
+test "log records become crash steps of a single-user client, and never of a server" {
+    for runtime in [Runtime.Client, .Server] {
+        provide { Test, std.Log.Null, std.sys.MemFs } {
+            let parent = std.sys.Fs.open("context", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move parent)
+            let child = std.sys.Fs.open("context", .ReadWrite)?
+            let crash = CrashContext { file: .Some(move child), state: std.sync.Mutex.new(CrashState {}) }
+            defer close_context(move crash)
+            let client = Client.new(Config { runtime: .Some(runtime), ..config() })
+            defer client.shutdown()
+            crash.set_user("user-1")
+            log_crash_steps(client, crash)
+            let snapshot = read_context(parent)
+            assert snapshot.distinct_id == "user-1"
+            if runtime == .Server {
+                assert snapshot.steps.is_none()
+                assert Test.warnings().len() == 1
+                continue
+            }
+            let .Some(.List { items }) = snapshot.steps else {
+                assert false
+                return
+            }
+            assert items.len() == 2
+            assert items[0].get("$$message")? == text_value("opened cart") && items[0].get("items")? == json("3")
+            assert items[1].get("$$level")? == text_value("error") && items[1].get("$$type")? == text_value("app.payments")
+            crash.clear()
+            assert read_context(parent).steps.is_none()
+        }
+    }
+}
+
 test "incomplete and oversized crash snapshots are dropped" {
     provide { std.sys.MemFs } {
         let file = std.sys.Fs.open("context", .ReadWriteCreateNew)?

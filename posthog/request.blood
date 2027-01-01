@@ -1,4 +1,4 @@
-/// The one layer of the SDK over `std.Log`.
+/// The layer that sends what a program logs with `std.Log`.
 namespace posthog
 
 /// The task that provided a request, and its first open span, which the tasks that it forks belong to.
@@ -26,8 +26,8 @@ priv struct RequestRoot { owner: u64, span: Option<std.log.SpanContext> = .None 
 /// a span itself, it is in the first open span of the task that provided the layer. `LogSpan`
 /// around the fork names another one.
 ///
-/// Every record and span still reaches the log underneath, as the program wrote it. It is the only
-/// layer of the SDK over `std.Log`. A program that wants only some of this says so in the config:
+/// Every record and span still reaches the log underneath, as the program wrote it. No other
+/// layer of the SDK sends it. A program that wants only some of this says so in the config:
 /// no `Config.traces` for no spans, `LogsConfig.layer_enabled: false` for no log records, and
 /// `Config.log_exceptions: false` for no exceptions and steps. Provide it inside your `BeforeSend`
 /// layer, which then sees all of it, and give it a `provide` of its own. Nothing here waits for the

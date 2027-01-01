@@ -18,7 +18,7 @@ grep -q '^## Unreleased$' CHANGELOG.md ||
 
 # What the build reads, and what users and coding agents copy the tag from.
 files="
-posthog/package.blood native/package.blood web/package.blood otel/package.blood posthog/config.blood
+posthog/package.blood native/package.blood web/package.blood otel/package.blood posthog/config.blood web/posthog-crash.js
 README.md posthog/README.md native/README.md web/README.md otel/README.md
 posthog/skill/SKILL.md posthog/skill/references/error-tracking.md posthog/skill/references/platforms.md posthog/skill/references/traces.md
 example/skill-native/package.blood example/skill-web/package.blood

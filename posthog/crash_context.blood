@@ -30,7 +30,7 @@ priv fn run_with_context(move config: Config, enabled: bool) -> Option<u8> needs
     defer remove_context(move file, path)
     std.sys.Fs.write_all(file, marker) ?? return run_supervised(move config)
     let .Some((ended, held)) = watch_copy(marker) else { return .None }
-    defer close_signals(move held)
+    defer let_go(move held)
     report_exit(move config, ended.exit, ended.stderr, ended.greeting, ended.oom_killed, read_context(file))
     .Some(exit_status(ended.exit))
 }
@@ -104,13 +104,18 @@ pub fn CrashContext.clear(c: CrashContext) needs { std.sys.Fs } { c.set_user("")
 /// Adds a message with the current time. Keeps the latest 32 KiB of steps; skips blank or
 /// oversized messages. Never include secrets.
 pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(file) = c.file else { return }
+    if c.file.is_none() { return }
     if message.len() > MAX_STEPS_BYTES || blank(message) { return }
     let text = std.bytes.Bytes.new()
     push_entries(mut text, [
         Entry { key: "$$message", value: text_value(message) },
         Entry { key: "$$timestamp", value: text_value(wire_time(std.sys.Clock.wall())) },
     ])
+    push_crash_step(c, move text)
+}
+
+priv fn push_crash_step(c: CrashContext, move text: std.bytes.Bytes) needs { std.sys.Fs } {
+    let .Some(file) = c.file else { return }
     if text.len() > MAX_STEPS_BYTES { return }
     c.state.with { mut s =>
         s.steps.size += text.len()
@@ -120,6 +125,42 @@ pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, 
         }
         save_context(file, s)
     }
+}
+
+/// Makes the `info`, `warn` and `error` records of `std.Log` steps of the crash report as well, for a
+/// single-user program with `runtime: .Some(.Client)`. On a server client it adds none, and warns
+/// once, because the records of all requests would mix. Everything still reaches the log
+/// underneath, so provide it inside `Request` to have both:
+///
+///     fn run_app(client: posthog.Client, crash: posthog.CrashContext) needs { posthog.Services, std.Log, std.sys.Fs } {
+///         provide { posthog.Request(client, .{}) } {
+///             provide { posthog.CrashSteps(client, crash) } { serve() }
+///         }
+///     }
+///
+/// Log text and fields are then sent with a crash, so keep secrets out of them, or remove them in a
+/// `BeforeSend` layer around `supervise_with_context`.
+///
+/// Each record of `info` and above writes the kept steps, up to 32 KiB, to the crash context file
+/// before `std.Log` returns, so keep the records of a hot path at `debug`.
+pub layer CrashSteps(client: Client, crash: CrashContext): std.Log needs { std.Log, Services, std.sys.Fs } {
+    let warned: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        (client.enabled && level >= .Info) || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
+        // What the HTTP client and `Reporter` log is not the program's: see `call_out`.
+        if !client.enabled || level < .Info || is_outside(client) { return }
+        if client.on_server {
+            if !warned.swap(true, .Relaxed) { report_warning(client, "crash steps are not recorded: `CrashSteps` needs a client with `runtime: .Some(.Client)`") }
+            return
+        }
+        if crash.file.is_none() { return }
+        if log_step(level, target, msg, fields) is .Some(text) { push_crash_step(crash, move text) }
+    }
+    ..
 }
 
 /// Drop the previous snapshot first. A crash during a write leaves incomplete JSON, never
