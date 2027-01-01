@@ -4,6 +4,16 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Changed: **breaking** for programs with `posthog.web`. Its dependency needs `allow_callbacks: ["posthog_web_host"]`, also in programs that keep no client. `blood pkg lock` and `check-install.sh` print the line.
+- Changed: `posthogInstance` flushes a client of `posthog.web.keep` by itself: at its `flush_interval_ms` of events, logs and spans, at once when a queue is full, and when the page is hidden. `capture` no longer waits for the network then. The exports `posthog_web_tick` and `posthog_web_shutdown` are needed only for a `Reporter` of your own. `app.background(handle, ms)` still sets another interval, which has no default any more.
+- Added: `app.flush()` and `app.shutdown()` of `posthogInstance`, for example for `ctx.waitUntil` on Cloudflare Workers.
+- Added: `posthogPool(module, { size })` runs concurrent calls on instances of their own, and replaces an instance after a trap.
+- Added: `posthogInstance(module, { posthogJs })` and `posthog.web.Page`, which has the person, session, groups and flags of the posthog-js on the page. posthog-js reports the flags that are read this way. While the person has opted out, or posthog-js has not loaded, nothing is captured: `posthog.web.Live` has a `BeforeSend` layer for this, `posthog.web.Consent`, that does nothing without `posthogJs`.
+- Added: `client.start_host_flush()`, `client.next_flush_ms()` and `client.flush_due()`, for other hosts that run the timer.
+- Added: `posthogInstance(module, { env })` gives a WebAssembly module the variables that native programs read from the environment, such as `POSTHOG_PROJECT_TOKEN`. `posthogWasi`, `posthogAsync` and `posthogImports` take it too. Only the variables that the SDK reads reach the module.
+- Added: `posthogInstance(module, { crashReports })` has the loader report escaping traps itself, for the person and session of `posthogJs` when it has one. `captureCrash`, for a client of your own, stays.
+- Changed: loader files that are older than the module fail with an error that says so and names the missing imports. Copy them from the folder that `blood pkg info posthog.web` prints.
+- Fixed: functions in WebAssembly trap reports have their own name: `app.pay` instead of `app_app.pay` or, for generic functions, a name that changed with every build. Existing issues for traps can therefore get a new fingerprint. Functions of the SDK no longer count as in-app.
 - Added: `flags.detach()` gives a copy of evaluated flags that does not borrow the client, and `client.attach_flags(kept)` makes it readable again without a request. With them, flags evaluated before `posthog.run` can be read inside it, kept in a struct or returned from a function.
 - Added: the W3C `tracestate`. `posthog.TracingContext.read` keeps it as `trace_state`, and `posthog.TracingHeaders` passes it on with the `traceparent` of the same trace. To send it with your spans, give the span that continues the trace the field `.Str("otel.trace_state", tracing.trace_state)`; the spans inside it inherit it. `TestSpan.trace_state` has it in tests.
 - Added: `*.example.com` in `tracing_headers` and `trace_propagation_targets` is every subdomain of `example.com`, and `https://*.example.com:8443` those with that scheme and port. Hosts without `*.` still match exactly. Every subdomain then gets the headers, so use it only when all of them are yours.
@@ -24,6 +34,8 @@ To upgrade:
 - If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
 - Add `posthog.Reporter` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
 - Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
+- With `posthog.web`, add `allow_callbacks: ["posthog_web_host"]` next to `allow_ffi: true` in its dependency, and copy the loader files again.
+- If a function of yours calls `posthog.web.keep` and declares `needs { posthog.Services }`, add `posthog.web.Browser` to it.
 - If the program provides the services of `supervise` one by one, instead of `posthog.native.Live`, add `posthog.native.Terminal`, or `posthog.Terminal.None` to keep the program's stderr a pipe.
 
 ## 0.14.0 - 2026-12-30

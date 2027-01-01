@@ -771,10 +771,11 @@ Dep {
     source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "web" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
+    allow_callbacks: ["posthog_web_host"]
 }
 ```
 
-The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript. Provide `posthog.web.Live` instead of `posthog.Live`. Both targets need Clang and `wasm-ld` from LLVM 18 or later.
+The `grants` stay as they are. `allow_ffi` is for the calls into JavaScript, and `allow_callbacks` for the function through which JavaScript flushes a client that you [keep between calls](#flushing-between-calls). Provide `posthog.web.Live` instead of `posthog.Live`. Both targets need Clang and `wasm-ld` from LLVM 18 or later.
 
 ### Freestanding WebAssembly
 
@@ -799,7 +800,13 @@ Build it as a library:
 blood build app --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
 ```
 
-Copy the loader from [`web`](web) next to the result, at the same version as the package.
+Copy the loader files next to the result. The installed package has those of its version, so copy them again after an upgrade:
+
+```sh
+cp "$(blood pkg info posthog.web | sed -n 's/^ *cached: //p')"/*.js . && chmod u+w posthog*.js
+```
+
+Loader files that are too old for the module fail with an error that names what they lack.
 
 | File | Runs in | Needs |
 | --- | --- | --- |
@@ -815,7 +822,24 @@ const app = await posthogInstance(module);
 await app.call("checkout", token, user);
 ```
 
-Calls on one instance take turns, even while an export waits for the network. For concurrent requests, call `await posthogInstance(module)` inside each request handler. The instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
+There is no environment, but the loader can stand in for it. Pass the variables as `env`, and leave `project_token` and `host` out of `Client.new`:
+
+```js
+const app = await posthogInstance(module, { env: { POSTHOG_PROJECT_TOKEN: "phc_...", POSTHOG_HOST: "https://eu.i.posthog.com" } });
+```
+
+The module gets only what the SDK reads: `POSTHOG_PROJECT_TOKEN`, `POSTHOG_HOST`, `POSTHOG_DEBUG`, `POSTHOG_RELEASE_ID`, `POSTHOG_RUNTIME` and `OTEL_SERVICE_NAME`. On a server you can therefore pass `process.env`. `posthogWasi`, `posthogAsync` and `posthogImports` take `env` too.
+
+Calls on one instance take turns, even while an export waits for the network. For concurrent requests, use a pool, which runs each call on a free instance of its own:
+
+```js
+import { posthogPool } from "./posthog-instance.js";
+
+const pool = posthogPool(module, { size: 8 });
+await pool.call("checkout", token, user);
+```
+
+It makes up to `size` instances (default 8) when they are needed, and further calls wait their turn. After a trap it replaces the instance. The other options are those of `posthogInstance`. An export that a pool runs shuts its client down before it returns, as `checkout` does: a client [kept between calls](#flushing-between-calls) belongs to one instance, so `posthog.web.keep` returns zero in a pool. On Cloudflare Workers, call `await posthogInstance(module)` inside each request handler instead, because one request may not wait for another. Instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
 With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
 
@@ -826,7 +850,7 @@ app = (await WebAssembly.instantiate(module, { env: posthogImports(() => app.mem
 
 ### Flushing between calls
 
-For a long-lived page with JSPI, keep the Blood client between calls. Name all four exports in `ffi.symbols`. The last two let the host flush and release the client:
+For a long-lived page or server with JSPI, keep the Blood client between calls. Pass it to `posthog.web.keep` in one export and borrow it in the others, all named in `ffi.symbols`:
 
 ```blood
 @export("connect_client")
@@ -844,27 +868,59 @@ pub fn track(handle: u64, user: [u8]) -> bool {
         }) ?? false
     }
 }
-
-@export("posthog_web_tick")
-pub fn tick(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.tick(handle) } }
-
-@export("posthog_web_shutdown")
-pub fn shutdown(handle: u64) -> bool { provide { posthog.web.Live } { posthog.web.shutdown(handle) } }
 ```
 
 ```js
 const handle = await app.call("connect_client", token);
-const timer = app.background(handle, 5000);
-try {
-    await app.call("track", handle, user);
-    // Keep using this client while the page is active.
-} finally {
-    const complete = await timer.shutdown();
-    if (!complete) console.warn("Not all events, logs and spans were sent");
+await app.call("track", handle, user);
+// Before the program ends, or when it no longer needs the client:
+const complete = await app.shutdown();
+if (!complete) console.warn("Not all events, logs and spans were sent");
+```
+
+The instance flushes a kept client by itself, as `run` does in native programs: every `flush_interval_ms`, and at once when a queue reaches `flush_at`. `capture` does not wait for the network. When a page is hidden, the instance flushes too, since a page may be closed without another event. That is best effort: a browser may still end the page first, and a request over 60 kB does not outlive it.
+
+- `await app.flush()` sends now, and says whether everything arrived.
+- `await app.shutdown(handle)` sends the rest and releases one client. Without a handle it does so for all of them.
+- A timer runs only while something is queued, and does not keep Node running. Call `shutdown` before the process ends.
+- On Cloudflare Workers, timers end with the request, and one request may not wait for another. Use an instance for each request, and send after the response with `ctx.waitUntil(app.shutdown())`.
+- A handle belongs to one instance. Never accept one from a user. `keep` returns zero if it could not reserve a slot.
+- `app.background(handle, 5000)` sets one interval for events, logs and spans, in milliseconds, instead of those of the client.
+
+Losses and warnings go to the console. To flush with a `posthog.Reporter` of your own, export `posthog.web.tick` and `posthog.web.shutdown` under the names `posthog_web_tick` and `posthog_web_shutdown`, inside your layers. The instance then calls these, `app.flush()` says only whether the queues are empty, and events, logs and spans are sent together when the first of them is due.
+
+### Together with posthog-js
+
+On a page that has [posthog-js](https://posthog.com/docs/libraries/js), pass it to the instance, or a function that returns it if it loads later:
+
+```js
+import posthog from "posthog-js";
+
+const app = await posthogInstance(module, { posthogJs: posthog });
+```
+
+`posthog.web.Page` then has its person, session, groups and flags:
+
+```blood
+@export("pay_now")
+pub fn pay_now(token: [u8], amount: u32) -> bool {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(project_token: std.text.from_utf8_lossy(token), disable_geoip: false)
+        defer client.shutdown()
+        let page = posthog.web.Page.current()
+        let _ = client.capture(page.event("Paid").with("amount", amount))
+        page.is_enabled("new-checkout")
+    }
 }
 ```
 
-The timer flushes events, logs and spans on the same instance, respecting retry delays. It uses its own interval in milliseconds (default 5000) instead of the SDK's flush intervals. A capture that reaches `flush_at` can still wait for the network. A handle belongs to one instance; never accept one from a user. `keep` returns zero if it could not reserve a slot, which `background` rejects. Await `shutdown` before the page closes: it stops the timer, drains the queues and releases the client. A browser can suspend timers or close the page before a send finishes.
+- `page.event(name)` is an event of the page's person, session and groups. `page.link(event)` adds them to an event you have, such as `posthog.Event.exception(e)`. For logs, use `client.logger(distinct_id: page.distinct_id(), session_id: page.session_id())`.
+- A visitor whom posthog-js gives no person profile gets none from these events either.
+- `page.flag(key)`, `page.is_enabled(key)` and `page.flag_payload(key)` read the flags that posthog-js has, without a request. posthog-js reports the read, so it counts once for the page. They have no value until posthog-js has loaded its flags.
+- **Nothing is captured after the person opted out, or before posthog-js has loaded.** Consent has to be there when `app.call` is made and when the export runs. `crashReports` sends no trap without it either. A `BeforeSend` layer of your own takes the place of the one that sees to this, so check `posthog.web.is_capturing()` in it.
+- Everything belongs to the person at the time of `app.call`, also when somebody else signs in before its turn. Call `Page.current()` in each export instead of keeping it.
+- In posthog-js's cookieless modes nothing is captured for a visitor without consent, because this SDK cannot capture without ids as posthog-js does.
+- This needs JSPI and posthog-js on the same page. A Web Worker cannot reach the page's posthog-js.
 
 ### WASI Preview 1 on Node
 
@@ -889,7 +945,7 @@ Build a `cdylib`, not a command with `_start`:
 blood build app --release --emit cdylib --target wasm32-wasip1 -o app.wasm
 ```
 
-Copy `posthog-wasi.js`, `posthog-async.js` and `posthog.js` from [`web`](web) at the package's version. In `run.mjs`, wrap each export by name and await it. Calls on one instance run one at a time.
+Copy the loader files as above: this target uses `posthog-wasi.js`, `posthog-async.js` and `posthog.js`. In `run.mjs`, wrap each export by name and await it. Calls on one instance run one at a time.
 
 ```js
 import { readFile } from "node:fs/promises";
@@ -903,7 +959,7 @@ await checkout(42);
 
 ### Differences from native programs
 
-- Use [a host timer](#flushing-between-calls) for periodic sends. `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
+- Periodic sends need [a kept client](#flushing-between-calls). `with_background_flush` sends when the queue is full and when its block ends, not every `flush_interval_ms`. Call `flush` before the page or program can close: events still in the queue are lost.
 - Redirects are followed only within the same origin, except that a browser hides them from a page, where they fail, and follows them anywhere for a worker.
 - In a browser, set `disable_geoip: false` to look up the location, since requests come from the user's own address.
 - PostHog treats headless Chrome as a bot and gives it no feature flags, which matters for browser tests.
@@ -911,7 +967,19 @@ await checkout(42);
 
 ### WebAssembly crash reports
 
-Pass `captureCrash` to report a fatal `$exception` through a separate host client such as an initialized `posthog-js` client:
+With `crashReports`, the loader sends a fatal `$exception` when a trap escapes an export:
+
+```js
+const app = await posthogInstance(module, {
+    crashReports: { projectToken: "phc_...", host: "https://eu.i.posthog.com", distinctId: user },
+});
+```
+
+`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. It is read when a call is made. Without it the report has the person of [`posthogJs`](#together-with-posthog-js), whose session it has in any case, and no person without `posthogJs`. The host needs `https://`, except on the same machine. The report is sent once and does not use the module, whose queued events a trap loses. `app.call` waits for it before it throws the trap, for at most five seconds, so that the report is not lost when the program ends because of the trap.
+
+Build with `--symbols` for the functions of the trap. A release build without it has no names, and the report then has only the kind of trap. It makes the module about a tenth larger.
+
+To report through a client of your own, such as an initialized `posthog-js`, pass `captureCrash` instead. It gets every trap, also with `posthogJs`: that client decides about consent.
 
 ```js
 const app = await posthogInstance(module, {

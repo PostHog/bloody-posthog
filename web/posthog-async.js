@@ -6,14 +6,18 @@ import { FAILED, FAILED_TIMEOUT, FAILED_URL, inBrowser, readRequest, sharedImpor
 /**
  * Create one for each instance of the module.
  * @param {() => WebAssembly.Memory} memory returns the module's exported memory
+ * @param {{ env?: Record<string, string> }} host `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
  */
-export function posthogAsync(memory) {
+export function posthogAsync(memory, host = {}) {
   if (typeof WebAssembly.Suspending !== "function") {
     throw new Error("this runtime has no JSPI (WebAssembly.Suspending), which posthog-async.js needs");
   }
 
   const response = { headers: new Uint8Array(), body: new Uint8Array() };
   let last = Promise.resolve();
+
+  // A page that is being closed only finishes requests with `keepalive`, whose bodies may have 64 KiB.
+  const outlivesPage = (body) => globalThis.document?.visibilityState === "hidden" && (body?.length ?? 0) <= 60_000;
 
   async function request(...args) {
     const { method, url, headers, body, timeoutMs } = readRequest(memory, args);
@@ -28,6 +32,7 @@ export function posthogAsync(memory) {
         // The SDK follows redirects itself, and only within the same origin. A browser hides where
         // they lead, so there they fail.
         redirect: "manual",
+        ...(outlivesPage(body) && { keepalive: true }),
         signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       });
       if (answer.type === "opaqueredirect") return FAILED;
@@ -43,7 +48,7 @@ export function posthogAsync(memory) {
   return {
     /** The imports the module needs, to spread into its `env`. */
     imports: {
-      ...sharedImports(memory, response),
+      ...sharedImports(memory, response, host),
       posthog_web_sleep_ms: new WebAssembly.Suspending((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
       posthog_web_request: new WebAssembly.Suspending(request),
     },

@@ -10,6 +10,25 @@ export const FAILED_URL = -3;
 export const inBrowser = typeof XMLHttpRequest !== "undefined"
   || Boolean(globalThis.navigator?.userAgent?.startsWith("Mozilla/"));
 
+// What the SDK reads from `env`. Nothing else in it reaches the module, so `process.env` is safe to pass.
+const ENV_NAMES = [
+  "POSTHOG_PROJECT_TOKEN", "POSTHOG_HOST", "POSTHOG_DEBUG", "POSTHOG_RELEASE_ID", "POSTHOG_RUNTIME", "OTEL_SERVICE_NAME",
+];
+
+/** A variable of `env` that the SDK may read, or undefined when it is missing or blank. */
+export function envValue(env, name) {
+  return (ENV_NAMES.includes(name) && String(env?.[name] ?? "").trim()) || undefined;
+}
+
+/** Throws an error that says what to do when `module` needs an import that these loader files lack. */
+export function checkImports(module, imports) {
+  const missing = WebAssembly.Module.imports(module)
+    .filter((entry) => entry.module === "env" && entry.name.startsWith("posthog_web_") && !(entry.name in imports));
+  if (!missing.length) return;
+  throw new Error(`the PostHog loader files are of another version than the module's posthog.web package, and lack ${
+    missing.map((entry) => entry.name).join(", ")}: copy them again from the folder that \`blood pkg info posthog.web\` prints`);
+}
+
 /** Reads the module's memory, which may grow between calls and then detaches older views. */
 export function access(memory) {
   const view = (pointer, length) => new Uint8Array(memory().buffer, pointer >>> 0, length >>> 0);
@@ -29,10 +48,37 @@ export function readRequest(memory, [method, methodLen, url, urlLen, headers, he
   };
 }
 
-/** The imports that do not wait. `response` holds the latest response's encoded headers and body. */
-export function sharedImports(memory, response) {
+// What the module asks the host for, by the numbers in host.blood.
+const ASK_ENV = 1;
+const ASK_PAGE = 2;
+const ASK_CAPTURING = 3;
+const ASK_FLAG = 4;
+const ASK_FLAG_PAYLOAD = 5;
+
+/**
+ * The imports that do not wait. `response` holds the latest response's encoded headers and body,
+ * and `host` what the module may ask for: `{ env, keep, page }`.
+ */
+export function sharedImports(memory, response, host = {}) {
   const { view, text } = access(memory);
+  let answer = new Uint8Array();
+  const answers = {
+    [ASK_ENV]: (name) => envValue(host.env, name),
+    [ASK_PAGE]: () => host.page?.context(),
+    [ASK_CAPTURING]: () => host.page?.capturing(),
+    [ASK_FLAG]: (key) => host.page?.flag(key),
+    [ASK_FLAG_PAYLOAD]: (key) => host.page?.payload(key),
+  };
   return {
+    // The length of the answer in bytes, or -1 for none.
+    posthog_web_ask(kind, pointer, length) {
+      const found = answers[kind]?.(text(pointer, length));
+      if (typeof found !== "string") return -1;
+      answer = new TextEncoder().encode(found);
+      return answer.length;
+    },
+    posthog_web_keep: (handle) => host.keep?.(handle) ?? 0,
+    posthog_web_answer: (pointer, length) => view(pointer, length).set(answer),
     posthog_web_monotonic_ns: () => BigInt(Math.round(performance.now() * 1e6)),
     posthog_web_wall_ms: () => BigInt(Date.now()),
     posthog_web_zone_offset_s: (wallMs) => -new Date(Number(wallMs)).getTimezoneOffset() * 60,
@@ -54,8 +100,9 @@ export function sharedImports(memory, response) {
 /**
  * The imports a module built with `posthog.web` needs, to spread into its `env`.
  * @param {() => WebAssembly.Memory} memory returns the module's exported memory
+ * @param {{ env?: Record<string, string> }} options `env` has the `POSTHOG_*` variables, and `OTEL_SERVICE_NAME`
  */
-export function posthogImports(memory) {
+export function posthogImports(memory, { env } = {}) {
   if (typeof WorkerGlobalScope === "undefined" || typeof XMLHttpRequest === "undefined") {
     throw new Error("posthog.js has to run in a browser's Web Worker; use posthog-async.js elsewhere");
   }
@@ -64,7 +111,7 @@ export function posthogImports(memory) {
   const response = { headers: new Uint8Array(), body: new Uint8Array() };
 
   return {
-    ...sharedImports(memory, response),
+    ...sharedImports(memory, response, { env }),
     posthog_web_sleep_ms: (ms) => void Atomics.wait(pause, 0, 0, ms),
     posthog_web_request(...args) {
       const { method, url, headers, body, timeoutMs } = readRequest(memory, args);

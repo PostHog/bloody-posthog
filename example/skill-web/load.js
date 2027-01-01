@@ -1,4 +1,5 @@
-// Copy posthog-instance.js, posthog-crash.js, posthog-async.js and posthog.js from web/ at the package version.
+// Copy posthog-instance.js, posthog-crash.js, posthog-async.js and posthog.js from the folder that
+// `blood pkg info posthog.web` prints.
 import { posthogInstance } from "./posthog-instance.js";
 
 /** Pass the compiled WebAssembly.Module. Load once per page or once per server request. */

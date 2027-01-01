@@ -38,7 +38,7 @@ Check the version first: the `tag` of the `posthog` dependency in `package.blood
 | Caught errors | yes | yes | yes | yes |
 | Their stack traces | with `posthog.native` | with `posthog.native` and `--symbols` | no | no |
 | Crash reports | with `posthog.native` | with `posthog.native` | with `posthog.native` | escaping traps via host `captureCrash` |
-| Sending in the background | yes | yes | yes | with `app.background` on a JSPI instance |
+| Sending in the background | yes | yes | yes | for a client that `posthog.web.keep` keeps on a JSPI instance |
 | Provide | `posthog.Live`, or `posthog.native.Live` | the same | the same | `posthog.web.Live` |
 | In tests, provide | `posthog.Test` or `posthog.native.Test` | `posthog.Test` or `posthog.native.Test` | `posthog.Test` | `posthog.Test` |
 
@@ -159,7 +159,7 @@ Every layer that takes the client goes in a function that **takes** the client, 
 | `project_token` | `POSTHOG_PROJECT_TOKEN` | the project's `phc_...` token |
 | `host` | `POSTHOG_HOST`, or `https://us.i.posthog.com` | |
 | `flush_at` | 100 | queued events that trigger a send |
-| `flush_interval_ms` | 5000 | only inside `with_background_flush`, and not on WebAssembly |
+| `flush_interval_ms` | 5000 | only inside `with_background_flush`. On WebAssembly, only for a kept client |
 | `max_batch_size` | 100 | |
 | `max_queue_size` | 10000 | **new** events are dropped beyond it, so that one returned as `.Queued` never makes room for another. Logs drop the oldest, spans the new ones |
 | `request_capture_max_retries` | 3 | at most 10 |

@@ -16,6 +16,9 @@ priv struct State {
     full_warned: bool = false,
     /// Background flushes running.
     background: u64 = 0,
+    /// Whether a host flushes, which counts as one of them, and at which interval if not the client's.
+    is_host_flushing: bool = false,
+    host_interval_ms: Option<u64> = .None,
     /// Those that were told to stop and have not yet.
     stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
@@ -48,6 +51,8 @@ priv struct Holder {
     sender: u64 = 0,
     /// Goes up with every request and wait of a send, so that others see whether it is stuck.
     progress: u64 = 0,
+    /// When `flush_due` sends what is queued, on the monotonic clock. 0 while nothing waits for it.
+    host_flush_at_ns: u64 = 0,
 }
 
 priv fn Lane.new() -> Lane {
@@ -270,15 +275,16 @@ pub fn Client.capture(c: Client, move event: Event) -> Captured needs { Services
 priv fn is_full(c: Client, s: State) -> bool { s.queue.len() + s.in_flight >= c.config.max_queue_size }
 
 /// Whether the queue is full enough to send, and not waiting for an outage to pass.
-priv fn is_due(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } {
-    // Read before taking the lock, which a clock that logs would take again.
-    let now = std.sys.Clock.now()
+priv fn is_due(c: Client, pipe: Pipe) -> bool needs { std.sys.Clock } { has_enough(c, pipe) && is_outage_over(c, pipe) }
+
+/// Whether the queue holds as much as triggers a flush.
+priv fn has_enough(c: Client, pipe: Pipe) -> bool {
     match pipe {
-        .Events => c.state.with { mut s => s.queue.len() >= c.config.flush_at && now >= s.retry_at_ns },
-        .Logs => c.logs.with { mut s => s.queue.len() >= c.config.logs.flush_at && now >= s.retry_at_ns },
+        .Events => c.state.with { mut s => s.queue.len() >= c.config.flush_at },
+        .Logs => c.logs.with { mut s => s.queue.len() >= c.config.logs.flush_at },
         .Traces => {
             let .Some(config) = tracing(c) else { return false }
-            c.traces.with { mut s => s.queue.len() >= config.max_export_batch_size && now >= s.retry_at_ns }
+            c.traces.with { mut s => s.queue.len() >= config.max_export_batch_size }
         },
     }
 }
@@ -440,6 +446,81 @@ pub fn Client.flush_background(c: Client) needs { Services } {
     flush_automatically(c, .Events)
     flush_automatically(c, .Logs)
     flush_automatically(c, .Traces)
+}
+
+/// Leaves flushing to a host that has a timer and this program does not, such as JavaScript around
+/// WebAssembly. From then on nothing that captures waits for the network, and nothing is sent
+/// until the host calls `flush_due`, `flush` or `shutdown`. `posthog.web.keep` does all of this.
+///
+/// After each use of the client, the host asks `next_flush_ms` when to call `flush_due`. With
+/// `interval_ms`, events, logs and spans have that interval instead of their `flush_interval_ms`.
+/// Call it again to change the interval.
+pub fn Client.start_host_flush(c: Client, interval_ms: Option<u64> = .None) {
+    c.state.with { mut s =>
+        if !s.is_host_flushing { s.background += 1 }
+        s.is_host_flushing = true
+        s.host_interval_ms = interval_ms
+    }
+    for pipe in [Pipe.Events, .Logs, .Traces] { lane(c, pipe).turn.with { mut t => t.host_flush_at_ns = 0 } }
+}
+
+/// In how many milliseconds the host has to call `flush_due`: 0 when a queue is full enough, and
+/// `None` when nothing is queued. What is queued waits for its `flush_interval_ms`, counted from
+/// the first call that finds it, or for an outage to pass.
+pub fn Client.next_flush_ms(c: Client) -> Option<u64> needs { std.sys.Clock } {
+    let next: Option<u64> = .None
+    for pipe in [Pipe.Events, .Logs, .Traces] {
+        let .Some(at) = host_flush_at(c, pipe) else { continue }
+        next = .Some(std.num.min(next.unwrap_or(at), at))
+    }
+    let .Some(at) = next else { return .None }
+    // Rounded up, or a timer would fire just before the time and find nothing to do.
+    let left_ns = std.u64.saturating_sub(at, std.sys.Clock.now())
+    .Some(left_ns / 1_000_000 + (if left_ns % 1_000_000 > 0 { 1 } else { 0 }))
+}
+
+/// Sends the queues whose time has come, for a host that called `start_host_flush`.
+pub fn Client.flush_due(c: Client) needs { Services } {
+    for pipe in [Pipe.Events, .Logs, .Traces] {
+        let .Some(at) = host_flush_at(c, pipe) else { continue }
+        if at > std.sys.Clock.now() { continue }
+        lane(c, pipe).turn.with { mut t => t.host_flush_at_ns = 0 }
+        flush_automatically(c, pipe)
+    }
+}
+
+/// When the queue of `pipe` has to be sent, or `None` for an empty one.
+priv fn host_flush_at(c: Client, pipe: Pipe) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let (queued, retry_at_ns) = match pipe {
+        .Events => c.state.with { mut s => (s.queue.len(), s.retry_at_ns) },
+        .Logs => c.logs.with { mut s => (s.queue.len(), s.retry_at_ns) },
+        .Traces => c.traces.with { mut s => (s.queue.len(), s.retry_at_ns) },
+    }
+    if queued == 0 {
+        lane(c, pipe).turn.with { mut t => t.host_flush_at_ns = 0 }
+        return .None
+    }
+    if has_enough(c, pipe) { return .Some(std.num.max(now, retry_at_ns)) }
+    let interval_ns = match c.state.with({ mut s => s.host_interval_ms }) {
+        .Some(ms) => std.u64.saturating_mul(std.num.max(ms, 1), 1_000_000),
+        .None => flush_interval_ns(c, pipe),
+    }
+    let due_ns = std.u64.saturating_add(now, interval_ns)
+    let at = lane(c, pipe).turn.with { mut t =>
+        if t.host_flush_at_ns == 0 { t.host_flush_at_ns = due_ns }
+        t.host_flush_at_ns
+    }
+    .Some(std.num.max(at, retry_at_ns))
+}
+
+priv fn flush_interval_ns(c: Client, pipe: Pipe) -> u64 {
+    let interval_ms = match pipe {
+        .Events => c.config.flush_interval_ms,
+        .Logs => c.config.logs.flush_interval_ms,
+        .Traces => if tracing(c) is .Some(config) { config.flush_interval_ms } else { TracesConfig {}.flush_interval_ms },
+    }
+    std.u64.saturating_mul(std.num.max(interval_ms, 1), 1_000_000)
 }
 
 priv fn flush_automatically(c: Client, pipe: Pipe) needs { Services } {
@@ -670,18 +751,11 @@ priv fn flush_last(c: Client, pipe: Pipe, timeout_ms: u64) needs { Services } {
 
 priv fn flush_loop(c: Client, pipe: Pipe, stop_at_ns: std.sync.Atomic<u64>, stopped: std.sync.Semaphore) needs { Services } {
     if !has_threads() { return }
-    let interval_ms = match pipe {
-        .Events => c.config.flush_interval_ms,
-        .Logs => c.config.logs.flush_interval_ms,
-        .Traces => {
-            let .Some(config) = tracing(c) else {
-                stopped.release(1)
-                return
-            }
-            config.flush_interval_ms
-        },
+    if pipe == .Traces && tracing(c).is_none() {
+        stopped.release(1)
+        return
     }
-    let interval_ns = std.u64.saturating_mul(std.num.max(interval_ms, 1), 1_000_000)
+    let interval_ns = flush_interval_ns(c, pipe)
     while true {
         let woken = lane(c, pipe).wake.recv_timeout(interval_ns).is_ok()
         let stop_at = stop_at_ns.load(.Acquire)

@@ -1,0 +1,19 @@
+namespace webcases
+
+/// Captures as the person of the page, and returns whether posthog-js has `flag` on.
+@export("ph_page")
+pub fn page(host: [u8], flag: [u8]) -> bool {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(project_token: "phc_test", host: std.text.from_utf8_lossy(host), compression: .None, logs: posthog.LogsConfig { service_name: "web" })
+        let page = posthog.web.Page.current()
+        let key = std.text.from_utf8_lossy(flag)
+        let payload = if page.flag_payload(key) is .Some(value) { std.json.encode(value) } else { "none" }
+        let _ = client.capture(page.event("Page").with("payload", payload))
+        let _ = client.capture(page.link(posthog.Event.new("own", "Own")).with_group("company", "own"))
+        let _ = client.capture(page.link(posthog.Event.new(page.distinct_id(), "Same")))
+        client.logger(distinct_id: page.distinct_id(), session_id: page.session_id()).info("started")
+        let _ = client.shutdown()
+        posthog.web.Browser.warn("page of ${page.distinct_id()}")
+        page.is_enabled(key)
+    }
+}
