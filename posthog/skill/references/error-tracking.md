@@ -92,7 +92,7 @@ For a **single-user process** on macOS or Linux only, `posthog.supervise_with_co
 
 - `crash.set_user("user-1")` starts over with that distinct id and no steps. `crash.clear()` on logout forgets both; so does a blank id or one over 1024 UTF-8 bytes.
 - `crash.add_step("Opened cart")` records a timestamped message, with or without a user. Blank or oversized messages are ignored. The newest 32 KiB go into `$exception_steps`.
-- `posthog.CrashSteps(client, crash)` makes `std.Log` records of `info` and above steps too, with their fields. Its client needs `runtime: .Some(.Client)`; on a server client it records nothing and warns once. Provide it inside `LogExceptions`, not in the same `provide`:
+- `posthog.CrashSteps(client, crash)` makes `std.Log` records of `info` and above steps too, with their fields. Its client needs `runtime: .Some(.Client)`; on a server client it records nothing and warns once. Each record writes the kept steps to the file, so keep those of a hot path at `debug`. Provide it inside `LogExceptions`, not in the same `provide`:
 
 ```blood
 fn run_app(client: posthog.Client, crash: posthog.CrashContext) needs { posthog.Services, std.Log, std.sys.Fs } {

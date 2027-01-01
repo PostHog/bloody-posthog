@@ -28,7 +28,7 @@ enum { NO_CONTROLLING_TERMINAL = 0x100 };
 #define GET_SIZE 0x5413UL
 #define SET_SIZE 0x5414UL
 #endif
-enum { READ_WRITE = 2, SET_DESCRIPTOR_FLAGS = 2, CLOSE_ON_EXEC = 1, READABLE = 1, HUNG_UP = 0x10, POST_PROCESS = 1 };
+enum { READ_WRITE = 2, SET_DESCRIPTOR_FLAGS = 2, CLOSE_ON_EXEC = 1, READABLE = 1, POST_PROCESS = 1 };
 
 // A struct termios starts with these four, and has at most 72 bytes.
 enum { INPUT, OUTPUT, CONTROL, LOCAL };

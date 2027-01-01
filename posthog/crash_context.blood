@@ -140,6 +140,9 @@ priv fn push_crash_step(c: CrashContext, move text: std.bytes.Bytes) needs { std
 ///
 /// Log text and fields are then sent with a crash, so keep secrets out of them, or remove them in a
 /// `BeforeSend` layer around `supervise_with_context`.
+///
+/// Each record of `info` and above writes the kept steps, up to 32 KiB, to the crash context file
+/// before `std.Log` returns, so keep the records of a hot path at `debug`.
 pub layer CrashSteps(client: Client, crash: CrashContext): std.Log needs { std.Log, Services, std.sys.Fs } {
     let warned: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 

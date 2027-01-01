@@ -618,7 +618,7 @@ pub fn main() -> u8 {
 
 - There is one context for the whole process. **Never set it from a request on a server.** Nothing is inferred from events or logs. Leave out `set_user` to send just the steps.
 - `set_user` starts over without earlier steps. Call `crash.clear()` on logout to forget both the user and the steps. A blank id or one over 1024 UTF-8 bytes also clears both.
-- To make the program's `std.Log` records steps too, provide `posthog.CrashSteps(client, crash)` around its work, inside `posthog.LogExceptions(client)` if you use that. It takes `info`, `warn` and `error`, with their fields, and needs a client with `runtime: .Some(.Client)`: on a server client it records nothing and warns once. The user still comes from `set_user` alone.
+- To make the program's `std.Log` records steps too, provide `posthog.CrashSteps(client, crash)` around its work, inside `posthog.LogExceptions(client)` if you use that. It takes `info`, `warn` and `error`, with their fields, and needs a client with `runtime: .Some(.Client)`: on a server client it records nothing and warns once. The user still comes from `set_user` alone. Each such record writes the kept steps to the file before the log call returns, so keep the records of a hot path at `debug`.
 - Only the latest 32 KiB of steps are kept. Each update writes to a private temporary file, unlinked before the first update, not to stderr. If the file is unavailable the report goes without context. Use an opaque id and keep secrets out of messages.
 
 #### Without changing the program
