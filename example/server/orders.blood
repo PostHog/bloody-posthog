@@ -29,14 +29,16 @@ pub fn sign_in(client: posthog.Client, form: SignIn) -> http.Response needs { po
     http.Response.no_content()
 }
 
+/// The same for the menu and the order, or a flag for some guests could differ between the two.
+fn about_guest(user: str) -> posthog.FlagContext {
+    posthog.FlagContext.new(user)
+        .with_person_property("guest", true)
+        .with_group(bar.GROUP, bar.NAME)
+        .with_group_property(bar.GROUP, "seats", 24u64)
+}
+
 pub fn read_menu(client: posthog.Client, user: str) -> MenuPage needs { posthog.Services } {
-    let flags = client.evaluate_flags(
-        posthog.FlagContext.new(user)
-            .with_flag_keys([bar.LAYOUT_FLAG, bar.CHECKOUT_FLAG])
-            .with_person_property("guest", true)
-            .with_group(bar.GROUP, bar.NAME)
-            .with_group_property(bar.GROUP, "seats", 24u64)
-    )
+    let flags = client.evaluate_flags(about_guest(user).with_flag_keys([bar.LAYOUT_FLAG, bar.CHECKOUT_FLAG]))
     let layout = match flags.get_flag(bar.LAYOUT_FLAG) {
         .Some(.Variant { key }) => key,
         .Some(.Bool { .. }) | .None => "control",
@@ -64,7 +66,7 @@ fn columns_of(payload: std.json.Value) -> u64 {
 /// Charges the card, has the kitchen make the drink, and captures what came of it.
 pub fn place(client: posthog.Client, tracing: posthog.TracingContext, order: bar.Order) -> http.Response needs { posthog.Services, std.Log } {
     std.Log.info("order received", [.Str("drink", order.drink), .Uint("spice", order.spice.to_u64())])
-    let flags = client.evaluate_flags(posthog.FlagContext.new(tracing.distinct_id).with_flag_keys([bar.CHECKOUT_FLAG]))
+    let flags = client.evaluate_flags(about_guest(tracing.distinct_id).with_flag_keys([bar.CHECKOUT_FLAG]))
     let one_tap = flags.is_enabled(bar.CHECKOUT_FLAG)
     try {
         let drink = bar.find(order.drink)?

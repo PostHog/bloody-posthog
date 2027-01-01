@@ -90,7 +90,7 @@ async function order(spice) {
 $("sign-in").addEventListener("submit", async (event) => {
   event.preventDefault();
   const { name, email } = Object.fromEntries(new FormData(event.target));
-  const user = `guest-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${settings.run_id}`;
+  const user = `guest-${encodeURIComponent(name.toLowerCase())}-${settings.run_id}`;
   // Another guest at the same table is another person, with a session of their own.
   if (posthog.get_property("$user_state") === "identified" && posthog.get_distinct_id() !== user) {
     posthog.reset();
@@ -155,7 +155,10 @@ let seen = 0;
 async function poll() {
   const activity = await fetch(`/activity?${seen}`).then((answer) => answer.json()).catch(() => undefined);
   // The server starts to count again after a crash.
-  if (!activity) seen = 0;
+  if (activity && activity.last_id < seen) {
+    seen = 0;
+    return poll();
+  }
   $("queued").textContent = activity ? `${activity.queued} waiting in the server to be sent` : "The server is down";
   for (const entry of activity?.entries ?? []) {
     seen = entry.id;

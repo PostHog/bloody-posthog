@@ -8,6 +8,8 @@ pub shareable service Journal {
     fn note(kind: str, name: str, detail: str);
     /// The entries after `id`, oldest first.
     fn since(id: u64) -> Vec<Entry>;
+    /// The id of the newest entry. It starts at 0 again with the program.
+    fn last_id() -> u64;
     fn cut_line(cut: bool);
     fn is_cut() -> bool;
 }
@@ -30,6 +32,7 @@ pub layer Journal.Memory: Journal {
         }
     }
     fn since(id: u64) -> Vec<Entry> { notes.with { mut n => n.entries.filter { e => e.id > id } } }
+    fn last_id() -> u64 { notes.with { mut n => n.last_id } }
     fn cut_line(cut: bool) { notes.with { mut n => n.is_cut = cut } }
     fn is_cut() -> bool { notes.with { mut n => n.is_cut } }
 }

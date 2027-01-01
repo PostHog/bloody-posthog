@@ -77,6 +77,7 @@ fn answer(client: posthog.Client, run_id: str, tracing: posthog.TracingContext, 
                 }),
                 "/activity" => http.Response.json(200, Activity {
                     entries: Journal.since(std.num.parse_u64(std.text.from_utf8_lossy(req.query())) ?? 0),
+                    last_id: Journal.last_id(),
                     queued: client.pending() + client.log_counts().queued + client.span_counts().queued,
                 }),
                 "/menu" => http.Response.json(200, read_menu(client, tracing.distinct_id)),
@@ -94,7 +95,7 @@ fn answer(client: posthog.Client, run_id: str, tracing: posthog.TracingContext, 
 
 /// `queued` is what waits to be sent: events, log records and spans.
 @derive(std.Json)
-struct Activity { entries: Vec<Entry>, queued: u64 }
+struct Activity { entries: Vec<Entry>, last_id: u64, queued: u64 }
 
 @derive(std.Json)
 struct Settings { token: str, host: str, run_id: str }
