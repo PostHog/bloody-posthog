@@ -1,0 +1,51 @@
+/// What every program of the Bloody Mary Bar shares: the menu, the prices and the errors.
+namespace bar
+
+@derive(std.Json, Eq, Show)
+pub struct Drink { pub id: str, pub name: str, pub cents: u64 }
+
+@derive(std.Json, Eq, Show)
+pub struct Order {
+    pub drink: str,
+    pub spice: u32 = 0,
+    pub note: str = "",
+    /// Never leaves the program: see `SECRETS`.
+    pub card: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Receipt { pub drink: str, pub cents: u64, pub one_tap: bool }
+
+@derive(Eq, Show)
+pub enum OrderError {
+    NotOnTheMenu { drink: str },
+    CardDeclined { code: u32 },
+    KitchenClosed { reason: str },
+}
+
+/// The spice jars on the shelf. The kitchen looks one up without a check, so that more than the
+/// last one is a crash to report.
+pub const SPICES: [str; 5] = ["none", "mild", "medium", "hot", "horseradish"]
+
+pub fn menu() -> Vec<Drink> {
+    [
+        Drink { id: "classic", name: "Classic Bloody Mary", cents: 900 },
+        Drink { id: "red-snapper", name: "Red Snapper", cents: 1100 },
+        Drink { id: "virgin", name: "Virgin Mary", cents: 600 },
+    ]
+}
+
+pub fn find(id: str) -> Drink fails { OrderError } {
+    for drink in menu() {
+        if drink.id == id { return drink.clone() }
+    }
+    fail .NotOnTheMenu { drink: id.clone() }
+}
+
+/// Each step of spice is half a dollar.
+pub fn price(drink: Drink, spice: u32) -> u64 { drink.cents + spice.to_u64() * 50 }
+
+/// A card that ends in 0 is declined.
+pub fn charge(card: str) fails { OrderError } {
+    if card.ends_with("0") { fail .CardDeclined { code: 51 } }
+}

@@ -18,6 +18,7 @@ Before that, an agent can read [`SKILL.md`](posthog/skill/SKILL.md) here and fol
 - [`references/api.txt`](posthog/skill/references/api.txt), with every public signature and the functions of the JavaScript loaders;
 - [`references/upgrading.md`](posthog/skill/references/upgrading.md) and the `migrations` folder, with the rule files that `blood rewrite` runs to move a program to a newer version;
 - [a whole program](posthog/skill/references/example-native.md) that CI builds and tests.
+- [the Bloody Mary Bar](example), a demo with everything in the SDK: two servers, a command line and a web page.
 
 ## Install
 
@@ -127,6 +128,29 @@ client.with_background_flush() {
 ```
 
 It ends with a last flush, unless an outage stopped one just before, and cancels it after `shutdown_timeout_ms`. Events that were not sent stay queued for `shutdown`.
+
+### Stopping a server
+
+Ctrl-C, `docker stop` and Kubernetes end a program with a signal. Unless the program handles it, it ends at once and loses what is queued. Open the signals **before** `run`:
+
+```blood
+pub fn main() fails { std.sys.IoError } {
+    provide { posthog.Live } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        posthog.run(posthog.Client.new()) { client =>
+            let _ = client.capture(posthog.Event.new("user-1", "Server Started"))
+            let _ = std.sys.Signals.wait(signals, .None)?
+        }
+    }
+}
+```
+
+- `run` starts a task that sends in the background. On Linux, a thread that is older than `Signals.open` does not know of it, and the signal still ends the program. On macOS the order does not matter, so **this shows only on Linux**.
+- The same goes for `with_background_flush` and for other tasks that your program starts.
+- With [`supervise`](#stack-traces-and-crashes), open them inside its block.
+- A server of Blood's `http` package takes them as `http.serve_on_signals(listener, signals, ..)`.
+- The program has to be given the time: `shutdown` takes up to `shutdown_timeout_ms`, 30 seconds by default, and `docker stop` kills after 10.
 
 ### Events
 
@@ -925,7 +949,7 @@ await pool.call("checkout", token, user);
 
 It makes up to `size` instances (default 8) when they are needed, and further calls wait their turn. After a trap it replaces the instance. The other options are those of `posthogInstance`. An export that a pool runs shuts its client down before it returns, as `checkout` does: a client [kept between calls](#flushing-between-calls) belongs to one instance, so `posthog.web.keep` returns zero in a pool. On Cloudflare Workers, call `await posthogInstance(module)` inside each request handler instead, because one request may not wait for another. Instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
-With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
+With `posthog.js`, call the exports directly, from a worker. [`worker.js`](example/page/worker.js) of the [demo](example) does that.
 
 ```js
 let app;

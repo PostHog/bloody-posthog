@@ -1,0 +1,15 @@
+:root { color-scheme: light dark; --red: #b3261e; --line: color-mix(in srgb, currentColor 20%, transparent); font: 16px/1.5 system-ui, sans-serif; }
+body { max-width: 72rem; margin: 0 auto; padding: 1.5rem; }
+h1 { margin: 0; color: var(--red); }
+main { display: grid; gap: 2rem; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+form, .trouble { display: grid; gap: .5rem; }
+label { display: flex; gap: .5rem; align-items: center; }
+label input:not([type=checkbox]), select { flex: 1; min-width: 0; font: inherit; }
+button { padding: .5rem .75rem; font: inherit; cursor: pointer; border: 1px solid var(--line); border-radius: .5rem; }
+form button { color: white; background: var(--red); }
+#menu { display: grid; gap: .5rem; grid-template-columns: repeat(var(--columns, 1), 1fr); margin-bottom: 1rem; }
+#menu.blue button { border-color: royalblue; }
+#menu button[aria-pressed=true] { outline: 3px solid var(--red); }
+#activity { max-height: 28rem; overflow: auto; padding: 0; list-style: none; font: .85rem/1.5 ui-monospace, monospace; }
+#activity li { display: grid; grid-template-columns: 5.5rem 4.5rem 1fr; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#blocked, #activity .lost, #activity .warning, #activity .crash { color: var(--red); }

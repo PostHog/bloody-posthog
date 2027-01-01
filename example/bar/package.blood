@@ -1,0 +1,4 @@
+Package {
+    name: "bar"
+    deps: [Dep { name: "posthog", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

@@ -1,0 +1,104 @@
+/// The WebAssembly module of the page. `app.js` calls these exports, and `posthog-js` on the same
+/// page says who the person is.
+namespace barpage
+
+/// Keeps one client for as long as the page is open. The loader passes the token and the host.
+@export("open_tab")
+pub fn open_tab(run_id: [u8]) -> u64 {
+    provide { posthog.web.Live } {
+        // Requests come from the person's own address, so their location counts.
+        posthog.web.keep(posthog.Client.new(posthog.Config { disable_geoip: false, ..bar.config("bar-page", std.text.from_utf8_lossy(run_id)) }))
+    }
+}
+
+/// Returns the price in cents, or 0 for a drink that is not on the menu.
+@export("add_drink")
+pub fn add_drink(tab: u64, drink_id: [u8], spice: u32) -> u64 {
+    provide { posthog.web.Live } {
+        let drink = bar.find(std.text.from_utf8_lossy(drink_id)) ?? return 0
+        let cents = bar.price(drink, spice)
+        let page = posthog.web.Page.current()
+        let _ = std.hot.try_with_box<posthog.Client, ()>(tab, { client =>
+            // posthog-js has the flags already, and reports the read.
+            let blue = page.flag(bar.LAYOUT_FLAG) == .Some(posthog.FlagValue.Variant { key: "blue" })
+            let _ = client.capture(page.event("Drink Added").with("drink", drink.id).with("cents", cents).with("blue_menu", blue).with("layout", page.flag_payload(bar.LAYOUT_FLAG)))
+            let _ = client.logger(distinct_id: page.distinct_id(), session_id: page.session_id()).info("drink added", [.Str("drink", drink.id)])
+        })
+        cents
+    }
+}
+
+/// The price in cents, from the code that the server charges with.
+@export("price")
+pub fn price(drink_id: [u8], spice: u32) -> u64 {
+    let drink = bar.find(std.text.from_utf8_lossy(drink_id)) ?? return 0
+    bar.price(drink, spice)
+}
+
+/// Sends the order to the server and returns the HTTP status, or 0 without an answer. The trace
+/// starts here, and goes on in the server and the kitchen.
+@export("send_order")
+pub fn send_order(tab: u64, origin: [u8], order: [u8]) -> u32 {
+    provide { posthog.web.Live, std.Log.Null } {
+        provide { posthog.Redact(bar.secrets()) } {
+            let page = posthog.web.Page.current()
+            let url = "${std.text.from_utf8_lossy(origin)}/orders"
+            let body = std.text.from_utf8_lossy(order)
+            std.hot.try_with_box<posthog.Client, u32>(tab, { client => post(client, page, url, body) }) ?? 0
+        }
+    }
+}
+
+fn post(client: posthog.Client, page: posthog.web.Page, url: str, body: str) -> u32 needs { posthog.Services, std.Log } {
+    let tracing = posthog.TracingContext { distinct_id: page.distinct_id(), session_id: page.session_id() }
+    provide { posthog.Request(client, tracing.clone()) } {
+        provide { posthog.TracingHeaders(client, context: tracing.clone(), tracing_headers: ["127.0.0.1"], trace_propagation_targets: ["127.0.0.1"]) } {
+            std.Log.with_span("order", [.Str("otel.kind", "client")]) {
+                std.Log.info("order sent")
+                let request = http.ClientRequest.post(url).with_json_body(body).with_header("X-Bar", "1") ?? return 0
+                let answer = http.Client.execute(request) catch {
+                    http.ClientError.Request { kind, .. } => {
+                        let reason = "$kind"
+                        std.Log.error("the bar did not answer", [.Str("reason", reason)])
+                        return 0
+                    },
+                    http.ClientError.Response { status, .. } => return status.to_u32(),
+                }
+                answer.status.to_u32()
+            }
+        }
+    }
+}
+
+@derive(Copy, Show)
+enum TasteError { TooSalty { grams: u32 } }
+
+/// An error that the module catches.
+@export("taste")
+pub fn taste(tab: u64) -> bool {
+    provide { posthog.web.Live } {
+        let page = posthog.web.Page.current()
+        std.hot.try_with_box<posthog.Client, bool>(tab, { client =>
+            client.capture(page.link(posthog.Event.exception(TasteError.TooSalty { grams: 9 }))).is_queued()
+        }) ?? false
+    }
+}
+
+/// Traps, for the crash report of the loader.
+@export("shake")
+pub fn shake(times: u32) -> u32 {
+    let ice: Vec<u32> = [1, 2, 3]
+    ice[times.to_u64()]
+}
+
+/// Called from `worker.js`, which has no JSPI and no posthog-js: the client sends what it has before
+/// the export returns.
+@export("print_receipt")
+pub fn print_receipt(user: [u8], run_id: [u8], cents: u64) -> bool {
+    provide { posthog.web.Live } {
+        let client = posthog.Client.new(posthog.Config { disable_geoip: false, ..bar.config("bar-receipt", std.text.from_utf8_lossy(run_id)) })
+        let event = posthog.Event.new(std.text.from_utf8_lossy(user), "Receipt Printed").with("cents", cents)
+        let _ = client.capture(event)
+        client.shutdown().is_complete()
+    }
+}

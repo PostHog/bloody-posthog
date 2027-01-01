@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bloody Mary Bar</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍅</text></svg>">
+  <link rel="stylesheet" href="/files/style.css">
+</head>
+<body>
+  <header>
+    <h1>Bloody Mary Bar</h1>
+    <p>A demo of <a href="https://github.com/PostHog/bloody-posthog">PostHog for Blood</a>. Each click says what it sent.</p>
+    <p id="blocked" role="alert" hidden>This browser blocks PostHog, so nothing arrives from the page. Turn off Shields or the ad blocker for it, and reload.</p>
+  </header>
+  <main>
+    <section aria-labelledby="order-title">
+      <!-- `post`, so that a click before app.js has loaded puts nothing into the URL. -->
+      <form id="sign-in" method="post">
+        <label>Your name <input name="name" value="Mary" required></label>
+        <label>Email <input name="email" type="email" value="mary@bar.test" required></label>
+        <button>Sign in</button>
+        <output id="who">Not signed in</output>
+      </form>
+
+      <h2 id="order-title">Menu</h2>
+      <p id="flags"></p>
+      <div id="menu"></div>
+
+      <form id="order" method="post">
+        <label>Spice <input name="spice" type="range" min="0" max="4" value="2"></label>
+        <label>Note <input name="note" value="extra celery, ask mary@bar.test"></label>
+        <label>Card <select name="card">
+          <option value="4242424242424242">accepted</option>
+          <option value="4000000000000000">declined</option>
+        </select></label>
+        <button>Order</button>
+      </form>
+      <p id="status" role="status">Pick a drink.</p>
+      <button id="receipt" disabled>Print receipt (Web Worker)</button>
+    </section>
+
+    <section aria-labelledby="trouble-title">
+      <h2 id="trouble-title">Cause trouble</h2>
+      <div class="trouble">
+        <button id="taste">Too salty: an error the page catches</button>
+        <button id="shake">Shake too hard: a trap in WebAssembly</button>
+        <button id="too-spicy">Order spice 9: a crash in the kitchen</button>
+        <button id="spill">Spill the drink: a trap in the server</button>
+        <button id="segfault">Drop the tray: a segfault in the server</button>
+        <button id="oom">Fill the bar: out of memory in the server (Linux)</button>
+      </div>
+      <label><input id="cut" type="checkbox"> Cut the server's line to PostHog</label>
+      <label><input id="opt-out" type="checkbox"> Opt out of what this page sends (the server still sends its own)</label>
+
+      <h2>What just happened</h2>
+      <p id="queued"></p>
+      <ol id="activity"></ol>
+    </section>
+  </main>
+  <script type="module" src="/files/app.js"></script>
+</body>
+</html>

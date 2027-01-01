@@ -1,0 +1,27 @@
+namespace kitchen
+
+fn id_of(spans: Vec<posthog.TestSpan>, name: str) -> str {
+    for span in spans { if span.name == name { return span.span_id.clone() } }
+    ""
+}
+
+test "a drink is one trace, and the cooks work inside prepare" {
+    provide { posthog.Test, std.Log.Null } {
+        let client = posthog.Client.new(posthog.Config { project_token: "phc_test", ..bar.config("bar-kitchen", "test") })
+        assert make(client, posthog.TracingContext {}, bar.Order { drink: "classic", spice: 2 }).status == 204
+        assert client.shutdown().is_complete()
+        let spans = posthog.Test.spans()
+        for span in spans {
+            match span.name {
+                "shake" | "garnish" => assert span.parent_span_id == id_of(spans, "prepare"),
+                "pour.glass" => assert span.parent_span_id == id_of(spans, "pour") && span.links.len() == 1,
+                "prepare" | "pour" => assert span.parent_span_id == id_of(spans, "POST /drinks"),
+                _ => {},
+            }
+        }
+        assert spans.len() == 7 && id_of(spans, "ticket.print") != ""
+        let errors = posthog.Test.events_named("$$exception")
+        assert errors.len() == 1 && errors[0].property("$$trace_id") == .Some(.Str { value: spans[spans.len() - 1].trace_id.clone() })
+        assert posthog.Test.logs().len() == 3
+    }
+}

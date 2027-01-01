@@ -1,0 +1,136 @@
+/// The web page and the API of the Bloody Mary Bar.
+namespace barserver
+
+pub const KITCHEN: str = "http://127.0.0.1:8081"
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { posthog.native.Live, std.Log.Null, Journal.Memory } {
+        provide {
+            Witness,
+            // For the kitchen, which has no TLS. A program without such a service leaves this out.
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            CutLine,
+        } {
+            provide { posthog.Redact(bar.secrets()) } {
+                let run_id = std.sys.Env.var("BAR_RUN_ID") ?? "local"
+                posthog.supervise(bar.config("bar-server", run_id)) {
+                    // Before `run` starts its task: on Linux a signal ends a program with a thread from before.
+                    let signals = std.sys.Signals.open([.Int, .Term])?
+                    defer signals.close() ?? ()
+                    posthog.run(posthog.Client.new(bar.config("bar-server", run_id))) { client => open_bar(client, run_id, signals)? }
+                    0
+                }
+            }
+        }
+    }
+}
+
+fn open_bar(client: posthog.Client, run_id: str, signals: std.sys.SignalWatcher) needs { posthog.Services, std.Log, std.sys.Host, Journal } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Bar(client, run_id.clone()) } {
+        // In a container the page is opened from outside of it.
+        let address = if std.sys.Env.var("BAR_ANY_ADDRESS").is_some() { http.ANY_ADDR } else { http.LOOPBACK }
+        let listener = http.listen_on(address, 8080)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Stdio.eprintln("the bar is open on http://127.0.0.1:8080")
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}
+
+const ROUTES: [(http.Method, str); 7] = [
+    (.Get, "/settings"), (.Get, "/activity"), (.Get, "/menu"), (.Post, "/sign-in"),
+    (.Post, "/orders"), (.Post, "/line"), (.Post, "/spill"),
+]
+
+layer Bar(client: posthog.Client, move run_id: str): http.App needs { posthog.Services, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, Journal } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() { b.add(ROUTES[i].0, ROUTES[i].1, i.to_u32())? }
+        b.add(.Get, "/", 100)?
+        b.add(.Get, "/files/{name}", 101)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            100 => return file("index.html"),
+            101 => return file(req.param(0) ?? ""),
+            _ => {},
+        }
+        // A form on another site can post here, and cannot set a header.
+        if req.method() == .Post && req.header("X-Bar").is_none() { return http.Response.status(403) }
+        let tracing = posthog.TracingContext.read() { name => req.header(name) }
+        answer(client, run_id, tracing, req)
+    }
+}
+
+/// One request of the API: its span, its log records and its errors have the person, the browser
+/// session and the trace of the page.
+fn answer(client: posthog.Client, run_id: str, tracing: posthog.TracingContext, req: http.Request) -> http.Response
+    needs { posthog.Services, std.Log, std.sys.Env, std.sys.Fs, std.sys.Process, Journal } {
+    let (_, path) = ROUTES[req.route_id.to_u64()]
+    provide { posthog.Request(client, tracing.clone()) } {
+        std.Log.with_span("${if req.method() == .Get { "GET" } else { "POST" }} $path", [.Str("otel.kind", "server")]) {
+            match path {
+                "/settings" => http.Response.json(200, Settings {
+                    token: std.sys.Env.var("POSTHOG_PROJECT_TOKEN") ?? "",
+                    host: std.sys.Env.var("POSTHOG_HOST") ?? posthog.DEFAULT_HOST,
+                    run_id: run_id.clone(),
+                }),
+                "/activity" => http.Response.json(200, Activity {
+                    entries: Journal.since(std.num.parse_u64(std.text.from_utf8_lossy(req.query())) ?? 0),
+                    last_id: Journal.last_id(),
+                    queued: client.pending() + client.log_counts().queued + client.span_counts().queued,
+                }),
+                "/menu" => http.Response.json(200, read_menu(client, tracing.distinct_id)),
+                "/sign-in" => sign_in(client, req.json<SignIn>() catch { http.Answered { answer } => return answer }),
+                "/orders" => place(client, tracing, req.json<bar.Order>() catch { http.Answered { answer } => return answer }),
+                "/line" => {
+                    Journal.cut_line(std.text.from_utf8_lossy(req.body_bytes()) == "cut")
+                    http.Response.no_content()
+                },
+                _ => spill(std.text.from_utf8_lossy(req.body_bytes())),
+            }
+        }
+    }
+}
+
+/// `queued` is what waits to be sent: events, log records and spans.
+@derive(std.Json)
+struct Activity { entries: Vec<Entry>, last_id: u64, queued: u64 }
+
+@derive(std.Json)
+struct Settings { token: str, host: str, run_id: str }
+
+/// A file of `example/page`, by a name without folders.
+fn file(name: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") || name.starts_with(".") { return http.Response.status(404) }
+    let folder = std.sys.Env.var("BAR_PAGE") ?? "example/page/dist"
+    let bytes = std.sys.Fs.read(std.path.join(folder, name)) ?? return http.Response.status(404)
+    let kind = match std.path.extension(name) ?? "" {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript",
+        "css" => "text/css",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+    http.Response.bytes(200, bytes).with_content_type(kind)
+}
+
+/// Without a limit, filling the memory would take the whole computer along.
+fn has_memory_limit() -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? "max").trim() != "max" }
+
+/// Linux kills the program before the loop ends.
+fn fill_up() {
+    let glasses: Vec<Vec<u8>> = []
+    while true { glasses.push(Vec.filled<u8>(1 << 20, (glasses.len() % 200 + 1).to_u8())) }
+}
+
+/// Ends the program, for a crash report. `supervise` reports it, and `scripts/bar.sh` opens the bar again.
+fn spill(how: str) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    match how {
+        "segfault" => std.sys.Process.kill(std.sys.Process.pid().to_u64(), 11) ?? (),
+        "oom" => if has_memory_limit() { fill_up() } else { return http.Response.text(409, "This needs Linux, in a container with a memory limit.") },
+        _ => {},
+    }
+    let glasses: Vec<str> = []
+    http.Response.text(200, glasses[0].clone())
+}

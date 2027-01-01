@@ -2,6 +2,11 @@
 
 Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/bloody-posthog/releases) of the same notes. While the version starts with `0`, a minor version can contain breaking changes.
 
+## Unreleased
+
+- Fixed: on Linux, a crash that `posthog-supervise` reports always has the addresses that PostHog needs to show files and lines. Before, some reports had only the names of the functions, because the SDK could read where the program was loaded before Linux had written it down.
+- Docs: a server on Linux has to open its signals before `posthog.run`, or `docker stop` loses what is queued.
+
 ## 0.15.0 - 2027-01-01
 
 - Added: the `posthog.Request(client, tracing)` layer sends what a program does with `std.Log`. It sends its logs and spans, makes exceptions of `std.Log.error` with the steps before them, links all of it to the person and the session, and continues the trace of the caller. Tasks that the request forks are included. Around what is not a request, it is `posthog.Request(client, .{})`.

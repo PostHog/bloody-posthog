@@ -16,7 +16,8 @@ blood check && blood lint && blood test
 scripts/test-package.sh # installs the SDK from a Git tag, as a user does
 scripts/test-docs.sh # compiles the code in the README and in the skill
 scripts/api.sh --check # fails when the public API, or what the JavaScript loaders document, is not in posthog/skill/references/api.txt
-scripts/examples.sh --check # fails when the examples in the skill are not those of example/skill-*
+scripts/examples.sh --check # fails when the examples in the skill are not those of skill-examples
+scripts/example-coverage.sh # fails when the demo in example leaves out something public
 scripts/test-migration.sh # rewrites a program written for 0.6.3, which it installs from GitHub
 ```
 

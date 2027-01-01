@@ -1,0 +1,79 @@
+/// What the page shows as "What just happened", and the switch that cuts the line to PostHog.
+namespace barserver
+
+@derive(std.Json, Eq, Show)
+pub struct Entry { pub id: u64, pub kind: str, pub name: str, pub detail: str }
+
+pub shareable service Journal {
+    fn note(kind: str, name: str, detail: str);
+    /// The entries after `id`, oldest first.
+    fn since(id: u64) -> Vec<Entry>;
+    /// The id of the newest entry. It starts at 0 again with the program.
+    fn last_id() -> u64;
+    fn cut_line(cut: bool);
+    fn is_cut() -> bool;
+}
+
+fn level_name(level: posthog.LogLevel) -> str { if level >= .Error { "error" } else if level == .Warn { "warning" } else { "info" } }
+
+const MAX_ENTRIES: u64 = 200
+
+struct Notes { entries: Vec<Entry> = [], last_id: u64 = 0, is_cut: bool = false }
+
+pub layer Journal.Memory: Journal {
+    let notes: std.sync.Mutex<Notes> = std.sync.Mutex.new(Notes {})
+    defer forget(move notes)
+
+    fn note(kind: str, name: str, detail: str) {
+        notes.with { mut n =>
+            n.last_id += 1
+            n.entries.push(Entry { id: n.last_id, kind: kind.clone(), name: name.clone(), detail: detail.clone() })
+            if n.entries.len() > MAX_ENTRIES { n.entries = n.entries.slice(1, n.entries.len()) }
+        }
+    }
+    fn since(id: u64) -> Vec<Entry> { notes.with { mut n => n.entries.filter { e => e.id > id } } }
+    fn last_id() -> u64 { notes.with { mut n => n.last_id } }
+    fn cut_line(cut: bool) { notes.with { mut n => n.is_cut = cut } }
+    fn is_cut() -> bool { notes.with { mut n => n.is_cut } }
+}
+
+fn forget(move notes: std.sync.Mutex<Notes>) { let _ = std.sync.Mutex.into_inner(move notes) }
+
+/// Sees everything before it is queued: hides email addresses in texts, leaves out the page's
+/// polling, and writes the rest down. `posthog.Redact` is provided around it, so it never sees a card.
+pub layer Witness: posthog.BeforeSend, posthog.Reporter needs { Journal, std.sys.Stdio } {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
+        if event.property("note") is .Some(.Str { value }) { event = event.with("note", bar.scrub(value)) }
+        Journal.note("event", event.name(), event.distinct_id())
+        .Some(event)
+    }
+    fn before_send_log(move log: posthog.LogRecord) -> Option<posthog.LogRecord> {
+        let body = bar.scrub(log.body())
+        log = log.with_body(body)
+        Journal.note("log", log.body(), level_name(log.level()))
+        .Some(log)
+    }
+    fn before_send_span(move span: posthog.SpanRecord) -> Option<posthog.SpanRecord> {
+        if span.name() == "GET /activity" { return .None }
+        Journal.note("span", span.name(), "${span.status()}, ${span.duration_ns() / 1_000_000} ms")
+        .Some(span)
+    }
+
+    fn lost(loss: posthog.Loss) { for e in loss.events { Journal.note("lost", e.event, e.reason.hint() ?? e.reason.code()) } }
+    fn lost_logs(loss: posthog.LogLoss) { Journal.note("lost", "log records", loss.summary()) }
+    fn lost_spans(loss: posthog.SpanLoss) { Journal.note("lost", "spans", loss.summary()) }
+    fn warn(message: str) {
+        Journal.note("warning", message, "")
+        std.sys.Stdio.eprintln("posthog: $message")
+    }
+    fn debug(message: str) { std.sys.Stdio.eprintln("posthog: debug: $message") }
+}
+
+/// While the line is cut, requests to anything but the kitchen go to a port where nobody listens.
+pub layer CutLine: http.Client needs { http.Client, Journal } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !Journal.is_cut() || req.url.starts_with(KITCHEN) { return http.Client.open(req)? }
+        http.Client.open(http.ClientRequest { url: "http://127.0.0.1:9/", ..req.clone() })?
+    }
+    ..
+}
