@@ -10,6 +10,7 @@ test "a span of the otel package arrives whole" {
         span.set_float("ratio", std.f64.NAN)
         let samples: Vec<f64> = [0.5, std.f64.INFINITY]
         span.set_attribute("samples", .FloatArray(samples))
+        span.set_attribute("mixed", .AnyArray([.Str("a"), .Int(-1), .Float(std.f64.NAN), .AnyArray([.Bool(true), .StrArray(["b"]), .BoolArray([false]), .IntArray([2]), .Bytes([7])])]))
         span.set_status(.Error("insufficient funds"))
         span.add_event("exception", 1_500, [otel.Attribute.str("exception.type", "CardDeclined")])
         let ids = span.context.span
@@ -22,7 +23,7 @@ test "a span of the otel package arrives whole" {
         assert s.name == "charge" && s.kind == "client" && s.status == "error" && s.status_message == "insufficient funds"
         assert s.trace_id == caller.trace_id.to_hex() && s.span_id == ids.span_id.to_hex() && s.parent_span_id == caller.span_id.to_hex()
         assert s.start.ns == 1_000 && s.end.ns == 2_000
-        assert std.json.encode(s.attributes) == r#"{"retries":2,"provider":"stripe","ratio":"NaN","samples":"[0.5,\"Infinity\"]"}"#
+        assert std.json.encode(s.attributes) == r#"{"retries":2,"provider":"stripe","ratio":"NaN","samples":"[0.5,\"Infinity\"]","mixed":"[\"a\",-1,\"NaN\",[true,[\"b\"],[false],[2],[7]]]"}"#
         assert s.events.len() == 1 && s.events[0].timestamp.ns == 1_500 && std.json.encode(s.events[0].attributes) == r#"{"exception.type":"CardDeclined"}"#
         assert s.links.len() == 1 && s.links[0].span_id == caller.span_id.to_hex()
     }

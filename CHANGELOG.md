@@ -40,11 +40,13 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: on Linux, `supervise` and `posthog-supervise` report an `OutOfMemory` when the kernel kills the whole control group, as Kubernetes asks for by default, if they run as root with `CAP_SYS_RESOURCE`. They then lower their own `oom_score_adj` to -1000, but not that of the program. See "Out of memory" in the README.
 - Fixed: on Linux 5.2 and later, a process that runs out of memory in a control group below the program's no longer counts as a kill of the program.
 - Changed: `posthog.SupervisorServices` includes the new `posthog.Terminal`.
-- Changed: the SDK is built and tested with Blood 0.0.28. It still works with 0.0.27.
+- Changed: the SDK is built and tested with Blood 0.0.30. It still works with 0.0.27 and 0.0.28, except for `posthog.otel`, which needs 0.0.29 or later. SDK 0.13.0 and 0.14.0 do not build with Blood 0.0.29 or later.
+- Added: `posthog.otel.record` keeps the mixed and nested lists that attributes of the `otel` package can have since Blood 0.0.29.
 - Docs: why a full queue drops new events and spans, but the oldest log records.
 
 To upgrade:
 
+- Move to this version before you move to Blood 0.0.29 or later, and run `to-0.15.0.rules` before that too.
 - If the program passes spans of the `otel` package to `client.capture_span`, add the `posthog.otel` package at the tag of `posthog`, and write `client.capture_span(posthog.otel.record(done))`.
 - Remove `Grant { via: ["posthog", "otel"], .. }`. Blood ignores it.
 - If the program provides the services one by one, add `posthog.ActiveSpan.None`.

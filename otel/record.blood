@@ -40,18 +40,23 @@ priv fn at(ns: u64) -> std.time.Timestamp { std.time.Timestamp { ns: std.num.min
 
 priv fn attributes_of(attributes: Vec<otel.Attribute>) -> posthog.LogAttributes {
     let out = posthog.LogAttributes.new()
-    for a in attributes {
-        out = match a.value {
-            .Bool(value) => out.with(a.key, value),
-            .Int(value) => out.with(a.key, value),
-            .Float(value) => out.with_float(a.key, value),
-            .Str(value) => out.with(a.key, value),
-            .BoolArray(values) => out.with(a.key, values),
-            .IntArray(values) => out.with(a.key, values),
-            .FloatArray(values) => out.with(a.key, [posthog.log_float(x) for x in values]),
-            .StrArray(values) => out.with(a.key, values),
-            .Bytes(values) => out.with(a.key, values),
-        }
-    }
+    for a in attributes { out = out.with(a.key, value_of(a.value)) }
     out
 }
+
+priv fn value_of(value: otel.AttrValue) -> std.json.Value {
+    match value {
+        .Bool(x) => .Bool { value: x },
+        .Int(x) => std.json.Value.from_i64(x),
+        .Float(x) => posthog.log_float(x),
+        .Str(x) => .Str { value: x.clone() },
+        .BoolArray(xs) => list_of([std.json.Value.Bool { value: x } for x in xs]),
+        .IntArray(xs) => list_of([std.json.Value.from_i64(x) for x in xs]),
+        .FloatArray(xs) => list_of([posthog.log_float(x) for x in xs]),
+        .StrArray(xs) => list_of([std.json.Value.Str { value: x.clone() } for x in xs]),
+        .AnyArray(xs) => list_of([value_of(x) for x in xs]),
+        .Bytes(xs) => list_of([std.json.Value.from_u64(x.to_u64()) for x in xs]),
+    }
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
