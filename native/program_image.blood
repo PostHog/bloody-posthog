@@ -68,6 +68,8 @@ priv fn read_auxiliary(aux: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sy
     for _ in 0..MAX_READS {
         vector.clear()
         let _ = std.sys.Fs.read_at(aux, 0, 4096, mut vector) ?? return .None
+        // Even one that is not written yet has AT_NULL. Nothing at all is a program that has ended.
+        if vector.is_empty() { return .None }
         if program_headers(vector).is_some() { return .Some(vector) }
     }
     .None

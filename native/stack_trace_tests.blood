@@ -104,6 +104,16 @@ layer SlowKernel(entries: Vec<u64>): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// A program that has ended has no vector, and a second read does not change that.
+layer Gone: std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        assert reads.fetch_add(1, .Relaxed) == 0
+        0
+    }
+    ..
+}
+
 test "the auxiliary vector is read until the kernel has written it" {
     provide { std.sys.MemFs } {
         std.sys.write_text("auxv", "")?
@@ -114,6 +124,7 @@ test "the auxiliary vector is read until the kernel has written it" {
             assert program_headers(vector) == .Some((0xaaaa0040, 9))
         }
         provide { SlowKernel([AT_PHDR, 0xaaaa0040]) } { assert read_auxiliary(fd).is_none() }
+        provide { Gone } { assert read_auxiliary(fd).is_none() }
     }
 }
 
