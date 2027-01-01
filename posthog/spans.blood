@@ -1,7 +1,7 @@
 /// The open `std.Log` spans of a client, which its log records, exceptions and requests belong to.
 namespace posthog
 
-/// Those of the `Traces`, `Logs` and `LogExceptions` layers, by `std.tasks.job_id`, the innermost last.
+/// Those of the `Request` layers, by `std.tasks.job_id`, the innermost last.
 priv struct OpenSpans { by_job: Map<u64, Vec<OpenSpan>> = Map.new() }
 
 @derive(Copy)

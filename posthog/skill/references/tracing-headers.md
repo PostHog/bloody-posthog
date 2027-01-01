@@ -26,7 +26,7 @@ fn handle(client: posthog.Client, request: http.Request) needs { posthog.Service
 
 - `TracingContext.read` takes any function from a header's name to its `Option<str>`, so it works with every server. Names are compared without letter case by the server's function. A header that is missing, or a `traceparent` that is not valid, is left out. An id loses its control characters and surrounding spaces, and what is past 1000 characters. It never fails.
 - `tracing.trace_state` is the `tracestate`, only next to a valid `traceparent`. One that is not valid is left out and the trace stays. Over 512 characters it loses whole entries. Of several `tracestate` headers, `http.Request.header` returns the first.
-- `posthog.Request` sends the `tracestate` with the spans of the request. With the separate layers, the field `otel.trace_state` on the span that continues the trace does it for that span and those inside it: `.Str("otel.trace_state", tracing.trace_state)`. It is not an attribute, but the log underneath sees it. A span without a caller ignores it.
+- `posthog.Request` sends the `tracestate` with the spans of the request. For another trace that a span continues inside it, the field `otel.trace_state` does it for that span and those inside it: `.Str("otel.trace_state", tracing.trace_state)`. It is not an attribute, but the log underneath sees it. A span without a caller ignores it.
 - There is no global request context. Pass `tracing` to what needs it.
 - `with_tracing` fills the person and the session where the event has none. An id of the event wins. With neither, the event has no person profile.
 - **Never use these ids for login or permissions: anyone can send them.** When the program knows the person, use that id: `posthog.Event.new(user_id, "Checked Out").with_tracing(tracing)`.
@@ -37,9 +37,9 @@ For the trace of each product:
 | | How |
 |---|---|
 | Everything of a request | `posthog.Request(client, tracing)`: [traces.md](traces.md#one-request) |
-| `std.Log` records without it | open a span with the trace as its parent, inside `posthog.Logs`: `std.Log.span_at(.Info, "", tracing.trace, "checkout")` |
+| `std.Log` records of another trace | open a span with that trace as its parent, inside `posthog.Request`: `std.Log.span_at(.Info, "", other.trace, "checkout")` |
 | A logger | `client.logger(distinct_id: tracing.distinct_id, session_id: tracing.session_id, trace: tracing.trace)` |
-| Exceptions in such a span | nothing to do, also with `capture_exception`. The layer can be `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` |
+| Exceptions in such a span | nothing to do, also with `capture_exception`, inside `posthog.Request` |
 | Exceptions outside a span | `posthog.Event.exception(e).with_tracing(tracing)` |
 
 Other events do not get the trace. Forked tasks have it inside `posthog.Request`, or inside `posthog.LogSpan(span.context())`: for `std.Log`, `capture_exception` and `posthog.TracingHeaders`.
@@ -61,7 +61,7 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 }
 ```
 
-- Only requests inside the block that use `http.Client` get headers. Provide it in a function that **takes** the client, like `posthog.Logs`.
+- Only requests inside the block that use `http.Client` get headers. Provide it in a function that **takes** the client, like `posthog.Request`.
 - Both lists are empty by default. Ask the user which hosts are theirs, and never list one of a third party.
 - `example.com` is that exact host. `*.example.com` is every subdomain at any depth, not `example.com` itself. After `*.` there have to be two labels or more: `*.com` and `*.internal` match nothing, and `Reporter.warn` names them the first time that a client has any.
 - **Prefer exact hosts.** With a wildcard every subdomain gets the person and the session, also one that a third party hosts.

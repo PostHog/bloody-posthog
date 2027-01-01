@@ -79,7 +79,7 @@ test "an exception has the trace of its request, or its own" {
 
 priv fn fail_in_spans(client: Client, tracing: TracingContext) needs { std.Log, Services } {
     let .Some(local) = new_span(.None) else { return }
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         let request = std.Log.span_at(.Info, "", tracing.trace, "request")
         let _ = client.capture_exception("a")
         let _ = client.capture(Event.exception("b").with_tracing(tracing))
@@ -107,8 +107,8 @@ test "an exception inside a span has the span's ids" {
 }
 
 priv fn log_in_both(client: Client) needs { std.Log, Services } {
-    provide { Logs(client) } {
-        provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
+        provide { Request(client, .{}) } {
             std.Log.with_span("request") { std.Log.error("inside") }
             std.Log.error("after")
         }
@@ -176,7 +176,7 @@ test "without a trace each request starts one" {
 }
 
 priv fn call_in_span(client: Client) needs { std.Log, Services } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         provide { TracingHeaders(client, context: inbound("00"), trace_propagation_targets: ["a.test"]) } {
             let request = std.Log.span_at(.Info, "", inbound("00").trace, "request")
             std.Log.info("calling")
@@ -200,7 +200,7 @@ test "a request inside a span carries the span, as its log records do" {
 }
 
 priv fn call_in_child(client: Client, parent: std.log.SpanContext) needs { std.Log, Services } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         provide { TracingHeaders(client, context: TracingContext { trace: .Some(parent) }, trace_propagation_targets: ["a.test"]) } {
             let child = std.Log.span_at(.Info, "", .Some(parent), "child")
             get("https://a.test/")
@@ -420,7 +420,7 @@ priv fn provide_without_state(client: Client) needs { Services } {
 
 priv fn call_in_two_traces(client: Client) needs { std.Log, Services } {
     let tracing = with_state("vendor=abc")
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         provide { TracingHeaders(client, context: with_state("vendor=abc"), trace_propagation_targets: ["a.test"]) } {
             let same = std.Log.span_at(.Info, "", tracing.trace, "same")
             get("https://a.test/")

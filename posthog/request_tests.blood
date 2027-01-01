@@ -81,7 +81,7 @@ test "a request continues the trace of its caller, not that of a span around it"
 }
 
 priv fn inside_a_loop(c: Client, caller: std.log.SpanContext) needs { Services, std.Log, std.tasks.Tasks } {
-    provide { Traces(c), Logs(c) } {
+    provide { Request(c, .{}) } {
         std.Log.with_span("loop") {
             early(c, caller)
             std.Log.info("after")
@@ -101,29 +101,17 @@ priv fn early(c: Client, caller: std.log.SpanContext) needs { Services, std.Log,
     }
 }
 
-/// `Request` inside the layers that it takes the place of, and around them.
+/// A request inside the one of the whole program.
 priv fn among_others(c: Client) needs { Services, std.Log } {
-    provide { Traces(c), Logs(c) } {
-        provide { LogExceptions(c) } {
-            provide { Request(c, distinct_id: "user-1", session_id: "s-1", trace: std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), trace_state: "vendor=abc") } {
-                std.Log.with_span("outside") { std.Log.info("one"); std.Log.error("two") }
-                more_layers(c)
-            }
+    provide { Request(c, .{}) } {
+        provide { Request(c, distinct_id: "user-1", session_id: "s-1", trace: std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), trace_state: "vendor=abc") } {
+            std.Log.with_span("outside") { std.Log.info("one"); std.Log.error("two") }
+            std.Log.with_span("inside") { std.Log.info("three"); std.Log.error("four") }
         }
     }
 }
 
-priv fn more_layers(c: Client) needs { Services, std.Log } {
-    provide { Traces(c), Logs(c) } {
-        provide { ExceptionSteps(c) } {
-            provide { LogExceptions(c) } {
-                std.Log.with_span("inside") { std.Log.info("three"); std.Log.error("four") }
-            }
-        }
-    }
-}
-
-test "nothing arrives twice, whatever other layers of the client are there" {
+test "nothing arrives twice from a request inside the one of the whole program" {
     provide { Test, OwnLog } {
         let c = traced_client()
         among_others(c)
@@ -134,7 +122,6 @@ test "nothing arrives twice, whatever other layers of the client are there" {
             assert s.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && s.attribute(SESSION_ID) == .Some(text_value("s-1"))
             assert s.trace_state == "vendor=abc" && s.trace_id == a_caller()?.trace_id.to_hex()
         }
-        // The request sends all of it, so all of it has the person, also from the layers inside.
         for l in Test.logs() { assert l.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && l.attribute(SESSION_ID) == .Some(text_value("s-1")) }
         let errors = Test.events_named("$$exception")
         assert errors.len() == 2
@@ -179,6 +166,38 @@ test "a request of a disabled client sends nothing, and its log still gets every
     }
 }
 
+priv fn some_of_it(c: Client) -> bool needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "user-1") } {
+        std.Log.with_span("job") {
+            std.Log.info("a step")
+            std.Log.error("failed")
+            let _ = c.capture_log(LogRecord.new("own"))
+            let _ = c.capture_exception("caught", "user-1")
+        }
+        std.Log.enabled(.Error, "")
+    }
+}
+
+test "the config says which parts of a request are sent" {
+    for (logs, errors, traces) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false), (false, false, false)] {
+        provide { Test, std.Log.Null } {
+            let c = Client.new(
+                project_token: "phc_test", log_exceptions: errors, logs: LogsConfig { service_name: "shop", layer_enabled: logs },
+                traces: if traces { .Some(TracesConfig {}) } else { .None },
+            )
+            // With nothing to do, the layer does not ask for records that the log underneath refuses.
+            assert some_of_it(c) == (logs || errors || traces)
+            assert c.shutdown().is_complete()
+            assert [l.body.clone() for l in Test.logs()] == (if logs { ["a step", "failed", "own"] } else { ["own"] })
+            assert Test.spans().len() == (if traces { 1 } else { 0 })
+            let found = Test.events_named("$$exception")
+            assert found.len() == (if errors { 2 } else { 1 })
+            // What the program captures itself is always sent, with steps only when the layer keeps them.
+            assert found[found.len() - 1].property("$$exception_steps").is_some() == errors
+        }
+    }
+}
+
 priv fn call_from_task(c: Client, caller: std.log.SpanContext) needs { Services, std.Log, std.tasks.Tasks } {
     provide { Request(c, trace: .Some(caller)) } { std.Log.with_span("GET /") { orders_task(c) } }
 }
@@ -211,7 +230,7 @@ test "a request that a task sends has the span of the request, and the task can 
 }
 
 priv fn task_in_span(c: Client) needs { Services, std.Log, std.tasks.Tasks } {
-    provide { Traces(c) } {
+    provide { Request(c, .{}) } {
         let span = std.Log.span("request")
         provide { LogSpan(span.context()) } {
             scope {
@@ -267,23 +286,6 @@ test "Redact removes what it names from everything that is sent" {
         assert steps.contains("\"ok\":\"step\"")
         assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.links.len() == 1 && span.attribute("ok").is_some()
         for part in ["${e.properties}", "${error.properties}", "${Test.spans()}", "${Test.logs()}", "${Test.events()}"] { assert !part.contains("a@example.com") && !part.contains("secret") }
-    }
-}
-
-priv fn error_twice(c: Client) needs { Services, std.Log } {
-    provide { ExceptionSteps(c) } {
-        std.Log.info("a step")
-        provide { LogExceptions(c) } { std.Log.error("once") }
-    }
-}
-
-test "LogExceptions inside ExceptionSteps leaves the error to it" {
-    provide { Test, std.Log.Null } {
-        let c = traced_client()
-        error_twice(c)
-        let _ = c.shutdown()
-        let errors = Test.events_named("$$exception")
-        assert errors.len() == 1 && errors[0].property("$$exception_steps").is_some()
     }
 }
 
@@ -359,7 +361,7 @@ test "a BeforeSend layer can remove the tracestate" {
 }
 
 priv fn call_itself(c: Client) needs { Services, std.Log } {
-    provide { Traces(c) } {
+    provide { Request(c, .{}) } {
         let sending = std.Log.span("send")
         // As the `traceparent` header brings it to the same program.
         let caller: Option<std.log.SpanContext> = if sending.context() is .Some(ctx) { std.log.SpanContext.parse_traceparent(ctx.to_traceparent()) } else { .None }
@@ -382,7 +384,7 @@ test "a request of the program to itself does not change the span that sent it" 
 }
 
 priv fn too_many(c: Client, is_kept: bool) needs { Services, std.Log } {
-    provide { Traces(c) } {
+    provide { Request(c, .{}) } {
         provide { Request(c, distinct_id: "user-1") } {
             let one = std.Log.span("one")
             // `SpanLog` makes the id of the length.
@@ -522,7 +524,7 @@ test "a task of the outer request is not in the span of the inner one" {
 }
 
 priv fn requests_without_caller(c: Client) needs { Services, std.Log } {
-    provide { Traces(c) } {
+    provide { Request(c, .{}) } {
         std.Log.with_span("job") { span_of_inner(c, TracingContext { distinct_id: "a" }) }
         span_of_inner(c, TracingContext { distinct_id: "b" })
         span_of_inner(c, TracingContext { distinct_id: "c" })

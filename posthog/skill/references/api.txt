@@ -26,9 +26,9 @@ posthog/client.blood:
   pub struct FlushReport  // What a `flush` or a `shutdown` did with the queue.
   pub fn FlushReport.is_complete(r: FlushReport) -> bool  // Whether everything went out, events, logs and spans: nothing was lost and nothing is left.
   pub bundle Live  // Everything a `main` needs to use a `Client`.
-  pub struct LogsReport  // What a `flush` or a `shutdown` did with the log records of `Client.capture_log`, `Client.logger` and the `Logs` layer.
+  pub struct LogsReport  // What a `flush` or a `shutdown` did with the log records of `Client.capture_log`, `Client.logger` and the `Request` layer.
   pub bundle Services  // What a function that captures or flushes needs.
-  pub struct SpansReport  // What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of `Client.capture_span`.
+  pub struct SpansReport  // What a `flush` or a `shutdown` did with the spans of the `Request` layer and of `Client.capture_span`.
   pub fn run<R>(move client: Client, body: Client -> R from { body } fails E) -> R needs { Services, std.tasks.Tasks } fails E  // Runs `body` with `client`, flushing in the background, and shuts the client down when `body` ends, also by failing.
 posthog/config.blood:
   pub enum Compression  // How the body of a capture request is compressed.
@@ -110,9 +110,6 @@ posthog/flag_request.blood:
   pub enum FlagsError  // Why `Client.evaluate_flags` has no flags, or not all of them.
   pub fn FlagsError.code(e: FlagsError) -> str  // The error as `$feature_flag_error` names it on a `$feature_flag_called` event.
   pub fn FlagsError.hint(e: FlagsError) -> Option<str>  // What to change, for the errors that have one fix.
-posthog/log.blood:
-  pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, Services }  // Captures `std.Log.error` and keeps the newest 32 KiB of `info` and `warn` steps for the exceptions of one request and its forked tasks.
-  pub layer LogExceptions(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it.
 posthog/logs.blood:
   pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs { Services }  // Queues a log record for PostHog's Logs, with the time of this call, and says what became of it.
   pub fn Client.log_counts(c: Client) -> LogsReport  // The log records of the client since it was made: `sent`, `queued` now, and `lost`, which counts every record that `Reporter.lost_logs` got, also those over the queue or the rate limit.
@@ -124,7 +121,6 @@ posthog/logs.blood:
   pub fn LogAttributes.with_float(move a: LogAttributes, key: str, value: f64) -> LogAttributes  // Sets an attribute to a number, also one that is not finite.
   pub enum LogCaptured  // What `Client.capture_log` or a `Logger` did with a record.
   pub fn LogCaptured.is_queued(c: LogCaptured) -> bool  // Whether the record was queued.
-  pub struct LogContext  // Whom the records inside a `LogsFor` layer are about.
   pub enum LogLevel  // How serious a log record is.
   pub struct LogRecord  // One log record, for `Client.capture_log`.
   pub fn LogRecord.attribute(r: LogRecord, key: str) -> Option<std.json.Value>  // An attribute's value.
@@ -153,8 +149,6 @@ posthog/logs.blood:
   pub fn Logger.trace(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Trace`.
   pub fn Logger.warn(l: Logger, body: str, attributes: [std.log.Field] = []) -> LogCaptured needs { Services }  // Captures a record of level `Warn`.
   pub struct LoggerContext  // What the records of a `Logger` have in common.
-  pub layer Logs(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath: every record still reaches it, and those of `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
-  pub layer LogsFor(move context: LogContext): std.Log needs { std.Log }  // Wraps the `std.Log` underneath and links every record to the person and the session of `context`, unless the record names its own.
   pub fn log_float(value: f64) -> std.json.Value  // A number for a nested log attribute, with NaN and infinities as `NaN`, `Infinity` or `-Infinity`.
 posthog/logs_stdio.blood:
   pub layer LogsStdio(client: Client, streams: StdioLogs): std.sys.Stdio needs { std.sys.Stdio, Services }  // Wraps the `std.sys.Stdio` underneath: everything is still printed, and each line also goes to PostHog's Logs, with the stream (`stdout` or `stderr`) as the attribute `log.iostream`.
@@ -180,7 +174,7 @@ posthog/reporter.blood:
   pub struct SpanLoss  // Spans that were lost together, without their content.
   pub fn SpanLoss.summary(loss: SpanLoss) -> str  // One line that says how many spans were lost and why, and what to change when the reason has one fix.
 posthog/request.blood:
-  pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services }  // Everything for one request, in one layer: it sends the `std.Log` records to Logs, the `std.Log` spans to distributed tracing when `Config.traces` is set, and makes an exception of each `std.Log.error`, with the `info` and `warn` records before it as steps.
+  pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services }  // What the SDK makes of `std.Log`, for one request: it sends the records to Logs, the spans to distributed tracing when `Config.traces` is set, and makes an exception of each `std.Log.error`, with the `info` and `warn` records before it as steps.
 posthog/span_record.blood:
   pub enum SpanKind  // What a span stands for, from the point of view of this program.
   pub struct SpanRecord  // One span that has ended, with times of your own, for `Client.capture_span`.
@@ -254,7 +248,6 @@ posthog/traces.blood:
   pub fn Client.span_counts(c: Client) -> SpansReport  // The spans of the client since it was made: `sent`, `queued` now, and `lost`, which counts every span that `Reporter.lost_spans` got.
   pub enum SpanCaptured  // What `Client.capture_span` did with a span.
   pub fn SpanCaptured.is_queued(c: SpanCaptured) -> bool  // Whether the span was queued.
-  pub layer Traces(client: Client): std.Log needs { std.Log, Services }  // Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes: those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`.
 posthog/tracing_headers.blood:
   pub fn Event.with_tracing(move e: Event, context: TracingContext) -> Event  // Links the event to the person and the session of a request, where it has none of its own.
   pub struct TracingContext  // Whom and which trace a request belongs to.
@@ -378,8 +371,12 @@ pub struct Config {
     /// Log records: what they say about the program, and how they are sent.
     pub logs: LogsConfig = LogsConfig {},
     /// Distributed tracing, which is off without it. `.Some(posthog.TracesConfig {})` turns it on
-    /// for the `Traces` layer and `Client.capture_span`.
+    /// for the `Request` layer and `Client.capture_span`.
     pub traces: Option<TracesConfig> = .None,
+    /// Whether the `Request` layer makes an exception of each `std.Log.error`, and keeps the
+    /// `info` and `warn` records as the steps of exceptions. `Client.capture_exception` works
+    /// without it.
+    pub log_exceptions: bool = true,
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
@@ -518,14 +515,6 @@ pub enum LogCaptured {
     RateLimited,
 }
 
-/// Whom the records inside a `LogsFor` layer are about.
-pub struct LogContext {
-    /// The person.
-    pub distinct_id: str = "",
-    /// The browser session, for the link to its replay.
-    pub session_id: str = "",
-}
-
 /// How serious a log record is.
 @derive(Copy, Eq, Ord, Show)
 pub enum LogLevel { Trace, Debug, Info, Warn, Error, Fatal }
@@ -575,7 +564,10 @@ pub struct LogsConfig {
     /// What else describes the program, such as its region. `service_name`, `service_version`,
     /// `environment` and the SDK's own attributes win over the same keys here.
     pub resource_attributes: LogAttributes = LogAttributes.new(),
-    /// The least severe `std.Log` record that the `Logs` layer sends. `Client.capture_log` and
+    /// Whether the `Request` layer sends the records of `std.Log`. `Client.capture_log` and
+    /// `Client.logger` send without it.
+    pub layer_enabled: bool = true,
+    /// The least severe `std.Log` record that the `Request` layer sends. `Client.capture_log` and
     /// `Client.logger` send every level.
     pub layer_min_level: LogLevel = .Info,
     /// Queued records that trigger a flush.
@@ -594,7 +586,7 @@ pub struct LogsConfig {
 }
 
 /// What a `flush` or a `shutdown` did with the log records of `Client.capture_log`,
-/// `Client.logger` and the `Logs` layer.
+/// `Client.logger` and the `Request` layer.
 @derive(Copy, Eq, Show)
 pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
@@ -768,7 +760,7 @@ pub struct SpanLoss {
 }
 
 /// One span that has ended, with times of your own, for `Client.capture_span`. Around work that the
-/// program does now, `std.Log.with_span` inside the `Request` or `Traces` layer is simpler.
+/// program does now, `std.Log.with_span` inside the `Request` layer is simpler.
 ///
 ///     let _ = client.capture_span(
 ///         posthog.SpanRecord.new("import", began, ended).with_kind(.Consumer).with("rows", 3u64)
@@ -779,7 +771,7 @@ pub struct SpanLoss {
 pub struct SpanRecord {
 }
 
-/// What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of
+/// What a `flush` or a `shutdown` did with the spans of the `Request` layer and of
 /// `Client.capture_span`.
 @derive(Copy, Eq, Show)
 pub struct SpansReport {
@@ -925,7 +917,7 @@ pub struct TracesConfig {
     /// The most spans in one request, and the queued spans that trigger a flush. At most
     /// `max_queue_size`.
     pub max_export_batch_size: u64 = 512,
-    /// Spans of the `Traces` layer that are open at the same time. More are not sent.
+    /// Spans of the `Request` layer that are open at the same time. More are not sent.
     pub max_live_spans: u64 = 10_000,
     /// The age from which an open span makes room for a new one, once `max_live_spans` are open.
     pub max_span_age_ms: u64 = 3_600_000,

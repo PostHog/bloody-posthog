@@ -264,14 +264,6 @@ pub fn Client.capture_log(c: Client, move log: LogRecord) -> LogCaptured needs {
 /// record that `capture_log` queued is in one of the three.
 pub fn Client.log_counts(c: Client) -> LogsReport { logs_report(c) }
 
-/// Whom the records inside a `LogsFor` layer are about.
-pub struct LogContext {
-    /// The person.
-    pub distinct_id: str = "",
-    /// The browser session, for the link to its replay.
-    pub session_id: str = "",
-}
-
 /// What the records of a `Logger` have in common.
 pub struct LoggerContext {
     /// The person.
@@ -322,38 +314,6 @@ priv fn log_with(l: Logger, level: LogLevel, body: str, attributes: [std.log.Fie
     l.client.capture_log(move record)
 }
 
-/// Wraps the `std.Log` underneath: every record still reaches it, and those of
-/// `LogsConfig.layer_min_level` and above also go to PostHog's Logs, with their fields as attributes.
-/// Logging never waits for the network, so send with `run` or `with_background_flush`.
-///
-/// A record inside a `std.Log` span has the span's trace. `Traces` sends the spans themselves. Those
-/// below `Info` count only when `LogsConfig.layer_min_level` or the log underneath wants them. A
-/// forked task inherits a span with `provide { posthog.LogSpan(span.context()) }` around the fork.
-///
-/// `LogExceptions` is the other layer, which turns errors into exceptions. A program can provide
-/// both.
-///
-///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
-///         provide { posthog.Logs(client) } { serve() }
-///     }
-pub layer Logs(client: Client): std.Log needs { std.Log, Services } {
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        // `std.Log` asks the same for a span, which records of a higher level inside it need.
-        (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
-    }
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let sends = wants_record(client, level)
-        let turn = if sends { takes_record(client, LOGS_RANK) } else { false }
-        let below = pass_below(client, level, target, ctx, msg, fields, if sends { LOGS_RANK } else { 0 }, 0)
-        if !turn || below.is_logged { return }
-        queue_record(client, level, target, if ctx is .Some { ctx } else { current_span(client) }, msg, fields, TracingContext {})
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        open_span(client, level, target, parent, name, fields)
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { close_span(client, move open, status, fields) }
-}
-
 /// Queues a record of `std.Log`, about the person and the session of `context` unless it names its own.
 priv fn queue_record(c: Client, level: std.log.Level, target: str, span: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], context: TracingContext) needs { Services } {
     let record = LogRecord.new(msg).with_level(log_level(level)).with_fields(fields)
@@ -364,12 +324,12 @@ priv fn queue_record(c: Client, level: std.log.Level, target: str, span: Option<
     if submit_log(c, move record) == .Queued { let _ = wake_background(c, .Logs) }
 }
 
-/// Whether the layers send a record of `level`. Not one of the HTTP client or `Reporter`: see `call_out`.
+/// Whether the client has `Request` send a record of `level`.
 priv fn wants_record(c: Client, level: std.log.Level) -> bool {
-    c.enabled && log_level(level) >= c.config.logs.layer_min_level && !is_outside(c)
+    c.enabled && c.config.logs.layer_enabled && log_level(level) >= c.config.logs.layer_min_level
 }
 
-/// Carries a span into the tasks forked inside this layer. Provide it inside `Logs`, around
+/// Carries a span into the tasks forked inside this layer. Provide it inside `Request`, around
 /// the work that shares the span. An explicit context or a span opened inside wins. Exceptions and
 /// `TracingHeaders` in those tasks have the span too.
 ///
@@ -397,31 +357,5 @@ pub layer LogSpan(move context: Option<std.log.SpanContext>): std.Log, ActiveSpa
     }
 }
 
-/// Wraps the `std.Log` underneath and links every record to the person and the session of
-/// `context`, unless the record names its own. Provide it inside `Logs`, for example around one
-/// request. It also covers the tasks which that request forks:
-///
-///     provide { posthog.LogsFor(distinct_id: user_id.clone()) } { handle(request) }
-///
-/// The spans that begin inside it are linked too, for `Traces`. The ids are the fields
-/// `posthogDistinctId` and `sessionId`, so every log underneath gets them.
-pub layer LogsFor(move context: LogContext): std.Log needs { std.Log } {
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let all = fields.to_vec()
-        if !blank(context.distinct_id) && !has_field(fields, DISTINCT_ID) { all.push(.Str(DISTINCT_ID, context.distinct_id)) }
-        if !blank(context.session_id) && !has_field(fields, SESSION_ID) { all.push(.Str(SESSION_ID, context.session_id)) }
-        std.Log.emit(level, target, ctx, msg, all)
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let all = fields.to_vec()
-        if !blank(context.distinct_id) && !has_field(fields, DISTINCT_ID) { all.push(.Str(DISTINCT_ID, context.distinct_id)) }
-        if !blank(context.session_id) && !has_field(fields, SESSION_ID) { all.push(.Str(SESSION_ID, context.session_id)) }
-        std.Log.begin_span(level, target, parent, name, all)
-    }
-    ..
-}
-
 priv const DISTINCT_ID: str = "posthogDistinctId"
 priv const SESSION_ID: str = "sessionId"
-
-priv fn has_field(fields: [std.log.Field], key: str) -> bool { fields.any({ f => f.key() == key }) }

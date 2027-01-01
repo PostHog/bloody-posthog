@@ -62,7 +62,7 @@ priv fn header_id(value: Option<str>) -> str {
 
 /// Links the event to the person and the session of a request, where it has none of its own. An
 /// exception also gets the trace, as `$trace_id` and `$span_id`. Inside a `std.Log` span of the
-/// `Traces`, `Logs` or `LogExceptions` layer it gets that span instead of the one a request came from, but a
+/// `Request` layer it gets that span instead of the one a request came from, but a
 /// span of this program that you pass wins. A `$groupidentify` stays as it is, because it is not
 /// about a person.
 ///
@@ -120,7 +120,7 @@ pub struct TracingHeadersConfig {
 ///         http.Client.execute(http.ClientRequest.get("https://orders.internal/v1/orders"))?
 ///     }
 ///
-/// The `traceparent` is the open `std.Log` span of the `Traces`, `Logs` or `LogExceptions` layer, then
+/// The `traceparent` is the open `std.Log` span of the `Request` layer, then
 /// `TracingContext.trace`, then a new trace for each request. One that the request has already
 /// stays. The person and the session replace those that the request has. A request in the trace of
 /// the context also gets `TracingContext.trace_state`, unless it has a `traceparent` already.

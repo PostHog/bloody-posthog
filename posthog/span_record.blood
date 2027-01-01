@@ -23,7 +23,7 @@ priv struct SpanEvent { name: str, time_ns: u64, attributes: Vec<Entry>, dropped
 priv struct SpanLink { ctx: std.log.SpanContext, trace_state: str = "", attributes: Vec<Entry>, dropped: u32 = 0 }
 
 /// One span that has ended, with times of your own, for `Client.capture_span`. Around work that the
-/// program does now, `std.Log.with_span` inside the `Request` or `Traces` layer is simpler.
+/// program does now, `std.Log.with_span` inside the `Request` layer is simpler.
 ///
 ///     let _ = client.capture_span(
 ///         posthog.SpanRecord.new("import", began, ended).with_kind(.Consumer).with("rows", 3u64)

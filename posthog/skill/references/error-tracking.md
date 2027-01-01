@@ -8,7 +8,7 @@ Blood has no exceptions, and nothing is captured automatically. There are three 
 | Its stack trace | the `posthog.native` package | macOS and Linux |
 | A trap, segfault or uncaught failure | `supervise`, with the `posthog.native` package | macOS, Linux and Windows |
 | A kill because memory ran out | the same | Linux |
-| `std.Log.error` | the `posthog.Request` layer around a request, or `posthog.LogExceptions` | everywhere |
+| `std.Log.error` | the `posthog.Request` layer around a request | everywhere |
 
 ## Stack traces and crashes need `posthog.native`
 
@@ -42,7 +42,7 @@ fn buy(client: posthog.Client, cart: Cart) needs { posthog.Services } {
 - With several error types, write an arm for each: `PayError.Declined { code } => ..`. A last `e` that covers more than one type cannot be printed.
 - With `posthog.native.Live`, **the stack trace is that of the `capture_exception` call**, because a Blood failure does not record where it began. Capture close to the source, not in one handler at the top, or every error has the same stack.
 - It returns a `posthog.Captured`, like `capture`.
-- Inside a `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer it has the span's `$trace_id` and `$span_id`. For the trace of a request: [tracing-headers.md](tracing-headers.md).
+- Inside a `std.Log` span of the `posthog.Request` layer it has the span's `$trace_id` and `$span_id`. For the trace of a request: [tracing-headers.md](tracing-headers.md).
 - Capture an error once. Do not capture it and raise it again to a caller that captures it too.
 - Without a distinct id the event has no person.
 - Capturing does not handle the error: still return, fail or recover.
@@ -106,9 +106,7 @@ It reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. Run the executable directly
 
 ## Exceptions from `std.Log`
 
-**On a server, use `posthog.Request` for each request:** [traces.md](traces.md#one-request). Its exceptions have the steps, the person and the trace. The two layers here are for exceptions alone.
-
-`posthog.LogExceptions(client)` captures errors but collects no steps on a server (the default). For steps, use `posthog.ExceptionSteps(client)` **instead, once per request**, not around the server loop:
+`posthog.Request` makes an exception of each `std.Log.error`, with the steps, the person and the trace of the request: [traces.md](traces.md#one-request). **On a server, provide it once per request**, not around the server loop. Without a person to name, it is `posthog.Request(client, .{})`:
 
 ```blood
 pub fn main() {
@@ -118,7 +116,7 @@ pub fn main() {
 }
 
 fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.ExceptionSteps(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
@@ -127,15 +125,16 @@ fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
 
 `std.Log.Null` prints nothing. Use the program's own log layer in its place to keep its output.
 
-- **Give `ExceptionSteps` a `provide` of its own.** In the same `provide` as `posthog.Logs` or `posthog.Traces`, Blood refuses it with `provider_cycle`, and the fix that the message names is not the one. Nest it inside them, or use `posthog.Request` instead of all three.
-- Both layers capture `std.Log.error` as an exception. `debug` and `trace` are not sent. This is not PostHog's Logs product, for which there is `posthog.Logs`: [logs.md](logs.md).
-- Provide either layer in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
-- These exceptions have **no person**. For one, use `posthog.Request` or `capture_exception`.
+- **Give it a `provide` of its own.** In the same `provide` as another layer that it needs, Blood refuses it with `provider_cycle`, and the fix that the message names is not the one.
+- The same layer sends the records to PostHog's Logs product: [logs.md](logs.md). For exceptions alone, set `logs: posthog.LogsConfig { layer_enabled: false }` in the config. `log_exceptions: false` leaves the exceptions and the steps out instead.
+- `debug` and `trace` are not sent.
+- Provide the layer in a function that **takes** the client, not in the one that creates it. Blood refuses the latter (`layer_captures_borrow`).
+- With `.{}` these exceptions have **no person**. For one, name it: `posthog.Request(client, distinct_id: user_id.clone())`, or use `capture_exception`.
 - Do not both log an error with `std.Log.error` and `capture_exception` it: that is two exceptions.
 - Keep the message constant and put what varies in fields, or every message becomes an issue of its own.
-- `ExceptionSteps` shares the newest 32 KiB of `info` and `warn` records with the request's forked tasks. Logged errors, `capture_exception` and `capture(Event.exception(..))` get the steps so far unless the event supplies its own. Each request starts empty.
-- In a single-user app (`runtime: .Some(.Client)`), use `LogExceptions`: steps last for the lifetime of the client.
-- **Log text and fields are sent to PostHog.** Remove fields by name with `posthog.Redact(["order"])`, also from the steps. For the text, write a `BeforeSend` layer: `event.without("$$exception_steps")`. Provide either outside `ExceptionSteps`.
+- The layer shares the newest 32 KiB of `info` and `warn` records with the request's forked tasks. Logged errors, `capture_exception` and `capture(Event.exception(..))` get the steps so far unless the event supplies its own. Each request starts empty.
+- In a single-user app (`runtime: .Some(.Client)`), steps last for the lifetime of the client, and one layer around the program is enough. On a server, one layer around all requests would mix their steps.
+- **Log text and fields are sent to PostHog.** Remove fields by name with `posthog.Redact(["order"])`, also from the steps. For the text, write a `BeforeSend` layer: `event.without("$$exception_steps")`. Provide either outside `posthog.Request`.
 
 ## Readable stack traces
 

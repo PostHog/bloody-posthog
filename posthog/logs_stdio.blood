@@ -37,8 +37,8 @@ priv struct Printed {
 /// It sees what is printed through `std.sys.Stdio` inside it. It does not see child processes, C
 /// code, `dbg`, or the message of a trap, which write to the process's streams themselves. For
 /// those, collect the streams outside the program. The lines of the SDK's own `Reporter` are not
-/// sent, nor those that a log such as `log.Stderr` prints for a record that `Logs` or `Request`
-/// sends already. A log that prints from another task has to be outside this layer.
+/// sent, nor those that a log such as `log.Stderr` prints for a record that `Request` sends
+/// already. A log that prints from another task has to be outside this layer.
 pub layer LogsStdio(client: Client, streams: StdioLogs): std.sys.Stdio needs { std.sys.Stdio, Services } {
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
         std.sys.Stdio.write_out(bytes)?
@@ -67,7 +67,7 @@ priv fn log_printed(c: Client, stream: Stream, level: Option<LogLevel>, bytes: [
     let .Some(as_level) = level else { return }
     if !c.enabled || bytes.is_empty() { return }
     // Printed by the HTTP client or `Reporter`: see `call_out`. Or by the program's own log, for a
-    // record that `Logs` or `Request` sends.
+    // record that `Request` sends.
     if is_outside(c) || is_echo(c) { return }
     let whole = lines_end(bytes)
     // This call takes the start of its first line along, so that no other task prints into it.

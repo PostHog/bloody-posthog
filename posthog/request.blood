@@ -1,15 +1,15 @@
-/// One layer for what the SDK does around a request.
+/// The one layer of the SDK over `std.Log`.
 namespace posthog
 
-/// The first open span of a request, which the tasks that it forks belong to.
+/// The task that provided a request, and its first open span, which the tasks that it forks belong to.
 @derive(Copy)
-priv struct RequestRoot { span: Option<std.log.SpanContext> = .None }
+priv struct RequestRoot { owner: u64, span: Option<std.log.SpanContext> = .None }
 
-/// Everything for one request, in one layer: it sends the `std.Log` records to Logs, the
-/// `std.Log` spans to distributed tracing when `Config.traces` is set, and makes an exception of
-/// each `std.Log.error`, with the `info` and `warn` records before it as steps. All of them have
-/// the person and the session of `context`, and continue its trace. Provide it once for each
-/// request, around its first span, in a function that takes the client:
+/// What the SDK makes of `std.Log`, for one request: it sends the records to Logs, the spans to
+/// distributed tracing when `Config.traces` is set, and makes an exception of each
+/// `std.Log.error`, with the `info` and `warn` records before it as steps. All of them have the
+/// person and the session of `context`, and continue its trace. Provide it once for each request,
+/// around its first span, in a function that takes the client:
 ///
 ///     fn handle(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
 ///         provide { posthog.Request(client, tracing) } {
@@ -19,49 +19,55 @@ priv struct RequestRoot { span: Option<std.log.SpanContext> = .None }
 ///
 /// Without a `trace` it is part of the span that is open around it, if there is one, and else a
 /// trace of its own. Without a request to read, name what you know: `posthog.Request(client, distinct_id: "user-1")`.
+/// Around what is not about a person, such as the start of the program or a job, it is
+/// `posthog.Request(client, .{})`. The requests inside that one send their own records and spans.
 ///
 /// Tasks that the request forks share its steps, its person and its trace. Until such a task opens
 /// a span itself, it is in the first open span of the task that provided the layer. `LogSpan`
 /// around the fork names another one.
 ///
-/// Every record and span still reaches the log underneath, as the program wrote it. Use it instead
-/// of `Traces`, `Logs`, `ExceptionSteps`, `LogExceptions` and `LogsFor`, which are for a program
-/// that wants only some of this. Provide it inside your `BeforeSend` layer, which then sees all of
-/// it, and give it a `provide` of its own. Nothing here waits for the network, so send with `run`
-/// or `with_background_flush`.
+/// Every record and span still reaches the log underneath, as the program wrote it. It is the only
+/// layer of the SDK over `std.Log`. A program that wants only some of this says so in the config:
+/// no `Config.traces` for no spans, `LogsConfig.layer_enabled: false` for no log records, and
+/// `Config.log_exceptions: false` for no exceptions and steps. Provide it inside your `BeforeSend`
+/// layer, which then sees all of it, and give it a `provide` of its own. Nothing here waits for the
+/// network, so send with `run` or `with_background_flush`.
 ///
-/// An event or exception that the program captures itself still names its person.
+/// On a single-user `Runtime.Client` the steps are those of the client, not of one request. An
+/// event or exception that the program captures itself still names its person.
 pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend, ActiveSpan needs { std.Log, Services } {
     let steps: std.sync.Mutex<Steps> = std.sync.Mutex.new<Steps>(Steps {})
-    let root: std.sync.Mutex<RequestRoot> = std.sync.Mutex.new<RequestRoot>(RequestRoot {})
-    let owner: u64 = enter_request(client, context)
+    // In the mutex, because a layer with a plain value of its own cannot be around `with_background_flush`.
+    let root: std.sync.Mutex<RequestRoot> = enter_request(client, context)
     defer leave_request(client, context)
 
     fn active() -> Option<std.log.SpanContext> { span_of_request(root, context) }
     fn state_of(span: std.log.SpanContext) -> str { state_for(span, context) }
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        (client.enabled && (level >= .Info || log_level(level) >= client.config.logs.layer_min_level)) || std.Log.enabled(level, target)
-    }
+    fn enabled(level: std.log.Level, target: str) -> bool { uses_level(client, level) || std.Log.enabled(level, target) }
     @inline(never)
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let sends = wants_record(client, level)
-        let logs = if sends { takes_record(client, REQUEST_RANK) } else { false }
-        let errors = takes_error(client, REQUEST_RANK)
-        let _ = pass_below(client, level, target, ctx, msg, fields, if sends { REQUEST_RANK } else { 0 }, REQUEST_RANK)
-        let span = if ctx is .Some { ctx } else { active_span(client.spans, span_of_request(root, context)) }
-        if errors { record_exception(client, steps, context, level, target, span, msg, fields) }
-        if logs { queue_record(client, level, target, span, msg, fields, context) }
+        let wants = Passing { job: std.tasks.job_id(), logs: wants_record(client, level), errors: wants_error(client, level) }
+        let is_passed_on = std.Log.enabled(level, target)
+        let own = enter_record(client, wants, is_passed_on)
+        if is_passed_on {
+            std.Log.emit(level, target, ctx, msg, fields)
+            if wants.logs || wants.errors { leave_record(client, wants.job) }
+        }
+        if !own.logs && !own.errors { return }
+        let span = if ctx is .Some { ctx } else { span_in_request(client, root, context) }
+        if own.errors { record_exception(client, steps, context, level, target, span, msg, fields) }
+        if own.logs { queue_record(client, level, target, span, msg, fields, context) }
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let outer = if parent is .Some { parent } else { active_span(client.spans, span_of_request(root, context)) }
+        let outer = if parent is .Some { parent } else { span_in_request(client, root, context) }
         let is_forwarded = begin_opening(client)
-        // Without tracing a span still gives its records and exceptions the same ids, as in `Logs`.
-        let open = if tracing(client) is .Some { record_span(client, level, target, outer, name, fields, context, true) }
+        // Without tracing a span still gives its records and exceptions the same ids.
+        let open = if tracing(client) is .Some { record_span(client, level, target, outer, name, fields, context) }
             else { open_span(client, level, target, outer, name, fields) }
         end_opening(client)
         let begun = open?
         // That of a request inside this one is not where the tasks of this one belong.
-        if !is_forwarded && std.tasks.job_id() == owner { root.with { mut r => if r.span is .None { r.span = .Some(begun.ctx) } } }
+        if !is_forwarded { root.with { mut r => if r.span is .None && r.owner == std.tasks.job_id() { r.span = .Some(begun.ctx) } } }
         .Some(move begun)
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
@@ -75,11 +81,18 @@ pub layer Request(client: Client, context: TracingContext): std.Log, BeforeSend,
     fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { BeforeSend.before_send_span(move span) }
 }
 
+/// Whether the layer makes anything of a record or a span of `level`. `std.Log` asks the same for a
+/// span, which records of a higher level inside it need.
+priv fn uses_level(c: Client, level: std.log.Level) -> bool {
+    if !c.enabled || !(c.config.logs.layer_enabled || c.config.log_exceptions || c.config.traces is .Some) { return false }
+    level >= .Info || log_level(level) >= c.config.logs.layer_min_level
+}
+
 /// Makes the trace of the caller that of this task, which may have a span of the program open
-/// already. Returns the task.
-priv fn enter_request(c: Client, context: TracingContext) -> u64 {
+/// already.
+priv fn enter_request(c: Client, context: TracingContext) -> std.sync.Mutex<RequestRoot> {
     if context.trace is .Some(ctx) { push_span(c.spans, OpenSpan { ctx, is_below: false }) }
-    std.tasks.job_id()
+    std.sync.Mutex.new<RequestRoot>(RequestRoot { owner: std.tasks.job_id() })
 }
 
 priv fn leave_request(c: Client, context: TracingContext) {
@@ -100,6 +113,12 @@ priv fn begin_opening(c: Client) -> bool {
 priv fn end_opening(c: Client) {
     let job = std.tasks.job_id()
     c.state.with { mut s => if s.opening.find_index({ id => id == job }) is .Some(i) { let _ = s.opening.try_remove(i) } }
+}
+
+/// The innermost open span of this task, or the one that the request gives it.
+priv fn span_in_request(c: Client, root: std.sync.Mutex<RequestRoot>, context: TracingContext) -> Option<std.log.SpanContext> needs { ActiveSpan } {
+    let own = active_span(c.spans, .None)
+    if own is .Some { own } else { span_of_request(root, context) }
 }
 
 /// The span that a task of the request is in while it has none open itself.

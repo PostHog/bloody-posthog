@@ -157,14 +157,14 @@ layer LoudHttp: http.Client needs { http.Client, std.Log } {
 
 /// The program's error is sent, and what the HTTP client logs meanwhile is not.
 fn log_feedback(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Log, std.tasks.Tasks } {
-    let client = posthog.Client.new(project_token: "phc_test", host: "$base/log")
+    let client = posthog.Client.new(project_token: "phc_test", host: "$base/log", logs: posthog.LogsConfig { layer_enabled: false })
     defer client.shutdown()
     log_loudly(client)
     client.pending() == 0
 }
 
 fn log_loudly(client: posthog.Client) needs { posthog.Services, std.Log, std.tasks.Tasks } {
-    provide { posthog.LogExceptions(client) } {
+    provide { posthog.Request(client, .{}) } {
         provide { LoudHttp } {
             client.with_background_flush() { std.Log.error("first") }
         }
@@ -188,7 +188,7 @@ fn traces(base: str) -> bool needs { posthog.Services, std.sys.Env, std.Log, std
 }
 
 fn trace(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.with_span("checkout") { std.Log.with_span("pay") {} }
     }
 }

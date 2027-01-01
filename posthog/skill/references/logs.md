@@ -7,10 +7,10 @@ Structured log records for [PostHog Logs](https://posthog.com/docs/logs). Logs s
 | A record about a request | `client.logger(distinct_id: ..)`, then `logger.info(..)` |
 | A record with nested values, or a trace by its ids | `client.capture_log(posthog.LogRecord.new(..))` |
 | Everything a request logs with `std.Log`, with its person, spans and exceptions | the `posthog.Request(client, tracing)` layer: [traces.md](traces.md#one-request) |
-| Everything the program logs with `std.Log`, and nothing else | the `posthog.Logs(client)` layer |
+| The same outside of a request | `posthog.Request(client, .{})` |
 | Lines printed to stdout and stderr | the `posthog.LogsStdio(client, .{})` layer |
 
-`posthog.LogExceptions` is the layer that makes exceptions of errors, and sends nothing to Logs: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). `posthog.Request` has both.
+`posthog.Request` also makes an exception of each `std.Log.error`: [error-tracking.md](error-tracking.md#exceptions-from-stdlog). `log_exceptions: false` in the config leaves that out, and `logs: posthog.LogsConfig { layer_enabled: false }` the log records.
 
 ## Logger
 
@@ -23,7 +23,7 @@ logger.error("payment failed", [.Str("order", "o-7")])
 - `trace`, `debug`, `info`, `warn`, `error`, `fatal`, each with a text and optional `std.log.Field`s: `.Str`, `.Int`, `.Uint`, `.Float`, `.Bool`.
 - Each returns a `posthog.LogCaptured`, as `capture_log` does: `.Queued`, `.Disabled`, `.Blank`, `.Dropped` (by `BeforeSend`) or `.RateLimited`. `is_queued()` is the short form. Where the call is the last line of a block, write `let _ = logger.info(..)`.
 - For the flags and the trace of the request: `client.logger(distinct_id: id, flags: flags.enabled_keys(), trace: .Some(span))`.
-- The settings are those of a `posthog.LoggerContext`, which can be passed whole: `client.logger(posthog.LoggerContext { distinct_id: id })`. A `posthog.LogContext` is something else, the person and session of `posthog.LogsFor`, and is refused here.
+- The settings are those of a `posthog.LoggerContext`, which can be passed whole: `client.logger(posthog.LoggerContext { distinct_id: id })`.
 - Make one for each request. Without a person: `client.logger()`.
 - `session_id` is what `posthog.get_session_id()` gives in the browser, sent along with the request. It links the record to the session replay.
 - Keep the text constant and put what varies in fields. One record with many fields for each request beats many small ones.
@@ -58,7 +58,7 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Logs(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
     }
 }
@@ -68,10 +68,10 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 - Provide the layer in a function that **takes** the client. Blood refuses it where the client is created (`layer_captures_borrow`).
 - It sends `info` and above. `layer_min_level: .Debug` sends more.
 - Text printed straight to stdout or stderr is not captured by this layer: see [below](#stdout-and-stderr).
-- Its records have no person. Around the code of one request, provide `posthog.LogsFor(distinct_id: user_id.clone())` inside `posthog.Logs`. It takes `session_id` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
+- With `.{}` its records have no person. Around the code of one request, provide `posthog.Request(client, distinct_id: user_id.clone())`, also inside this one. It takes `session_id` and `trace` too, and covers forked tasks. A record that has the field `posthogDistinctId` keeps its own.
 - A target becomes `log_target`.
-- A record inside `std.Log.with_span` has the span's trace. `posthog.Traces` sends the spans: [traces.md](traces.md). A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. `std.Log.with_span` alone covers the current task only.
-- To include forked tasks, open the span with `std.Log.span` and provide `posthog.LogSpan` around the forks, inside `posthog.Logs`. A span opened inside takes precedence until it ends. An explicit context wins over either.
+- A record inside `std.Log.with_span` has the span's trace. With `traces` in the config the spans are sent too: [traces.md](traces.md). A `.Debug` or `.Trace` span counts only when `layer_min_level` or the log underneath wants that level. `std.Log.with_span` alone covers the current task only.
+- A forked task is in the first open span of the request. To name another one, open the span with `std.Log.span` and provide `posthog.LogSpan` around the forks, inside `posthog.Request`. A span opened inside takes precedence until it ends. An explicit context wins over either.
 - **Use it with `run` or `with_background_flush`.** Without, its records wait for `flush` or `shutdown`.
 
 ```blood
@@ -101,9 +101,9 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 - Everything is still printed. Each line that is not blank is a record, with `stdout` or `stderr` as the attribute `log.iostream`.
 - The second argument is a `posthog.StdioLogs`, with the level of `stdout` and of `stderr`. `.{}` sends both streams as `.Info`. `.None` leaves a stream out: do that with stdout when the program's output is data.
 - A line is sent once it ends, or at `shutdown`. One over 64 KiB becomes several records.
-- What a log such as `log.Stderr` prints for a record that `posthog.Logs` or `posthog.Request` sends does not arrive twice. Only a log that prints from a task of its own has to be **outside** this layer.
+- What a log such as `log.Stderr` prints for a record that `posthog.Request` sends does not arrive twice. Only a log that prints from a task of its own has to be **outside** this layer.
 - **Not captured:** child processes, C code, `dbg` and the message of a trap, which do not go through `std.sys.Stdio`. They need a collector outside the program.
-- Use it with `run` or `with_background_flush`, as `posthog.Logs`.
+- Use it with `run` or `with_background_flush`, as `posthog.Request`.
 
 ## Config
 
@@ -114,7 +114,8 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 | `service_name` | `OTEL_SERVICE_NAME`, then `unknown_service` | always set it: PostHog groups logs by it. The first record without a name is a warning |
 | `service_version`, `environment` | none | |
 | `resource_attributes` | none | `posthog.LogAttributes.new().with("region", "eu")` |
-| `layer_min_level` | `.Info` | of the `posthog.Logs` layer only: a logger and `capture_log` send every level |
+| `layer_enabled` | `true` | `false`: the `posthog.Request` layer sends no `std.Log` records. A logger and `capture_log` still send |
+| `layer_min_level` | `.Info` | of the `posthog.Request` layer only: a logger and `capture_log` send every level |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush`, and not on WebAssembly |
 | `max_batch_size` | 100 | |

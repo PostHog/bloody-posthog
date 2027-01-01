@@ -193,7 +193,7 @@ priv layer Prints: std.Log needs { std.sys.Stdio } {
 priv fn printing_log_inside(c: Client) needs { Services, std.sys.Stdio } {
     provide { LogsStdio(c, .{}) } {
         provide { Prints } {
-            provide { Logs(c) } {
+            provide { Request(c, .{}) } {
                 std.Log.info("once")
                 std.sys.Stdio.eprintln("printed")
             }

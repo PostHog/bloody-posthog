@@ -213,12 +213,23 @@ fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errn
 
 fn is_cancelled(reason: posthog.LossReason) -> bool { reason is .ShutdownCancelled }
 
+fn serve(client: posthog.Client) needs { posthog.Services, std.Log } {
+    provide { posthog.Traces(client), posthog.Logs(client) } {
+        provide { posthog.LogExceptions(client) } {
+            provide { posthog.ExceptionSteps(client) } {
+                provide { posthog.LogsFor(posthog.LogContext { distinct_id: "user-1" }) } { std.Log.info("started") }
+            }
+        }
+    }
+}
+
 pub fn main() fails { std.os.Errno } {
     provide { posthog.Live } {
         provide { posthog.OsInfo.None } {
             let client = posthog.Client.new(project_token: "phc_test")
             defer client.shutdown()
             charge(client)?
+            provide { std.Log.Null } { serve(client) }
             if client.flush().stopped is .Some(reason) { let _ = is_cancelled(reason) }
         }
     }
@@ -231,7 +242,7 @@ blood check
 git add -A
 git -c user.name=ci -c user.email=ci@localhost -c commit.gpgsign=false commit -qm "0.14.0"
 blood rewrite "$root/posthog/skill/migrations/to-0.15.0.rules" --apply | tee "$work/notes"
-for symbol in posthog.Client.capture_span posthog.OsInfo.None posthog.LossReason; do
+for symbol in posthog.Client.capture_span posthog.OsInfo.None posthog.LossReason posthog.Logs posthog.Traces posthog.LogExceptions posthog.ExceptionSteps posthog.LogsFor posthog.LogContext; do
   grep -qF "$symbol: " "$work/notes" || { echo "the migration has no note for $symbol" >&2; exit 1; }
 done
 echo "migrated a 0.14.0 program"

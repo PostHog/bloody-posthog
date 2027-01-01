@@ -80,9 +80,9 @@ pub struct Client {
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
-    /// Identifies this client to the request's `ExceptionSteps` layer, even with the same token.
+    /// Identifies this client to its `Request` layers, even with the same token.
     priv id: u64,
-    /// Steps for the lifetime of a single-user client. Servers keep them in `ExceptionSteps`.
+    /// Steps for the lifetime of a single-user client. Servers keep them in `Request`.
     priv steps: std.sync.Mutex<Steps>,
     priv spans: std.sync.Mutex<OpenSpans>,
     priv logs: std.sync.Mutex<LogState>,
@@ -362,7 +362,7 @@ pub struct FlushReport {
 }
 
 /// What a `flush` or a `shutdown` did with the log records of `Client.capture_log`,
-/// `Client.logger` and the `Logs` layer.
+/// `Client.logger` and the `Request` layer.
 @derive(Copy, Eq, Show)
 pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
@@ -375,7 +375,7 @@ pub struct LogsReport {
     pub queued: u64 = 0,
 }
 
-/// What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of
+/// What a `flush` or a `shutdown` did with the spans of the `Request` layer and of
 /// `Client.capture_span`.
 @derive(Copy, Eq, Show)
 pub struct SpansReport {

@@ -62,8 +62,8 @@ priv fn tracing(c: Client) -> Option<view TracesConfig> from { c } {
     match c.config.traces { .Some(found) => .Some(found), .None => .None }
 }
 
-/// Says once that the program uses the `Traces` layer or `capture_span` with a client without
-/// `traces`, which sends no span.
+/// Says once that the program uses `capture_span` with a client without `traces`, which sends no
+/// span.
 priv fn warn_traces_off(c: Client) needs { Reporter } {
     if !c.enabled || c.config.traces is .Some || is_outside(c) { return }
     let first = c.traces.with { mut s =>
@@ -122,7 +122,7 @@ priv fn submit_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Se
     .Queued
 }
 
-/// A span of the `Traces` layer that has not ended.
+/// A span of the `Request` layer that has not ended.
 priv struct LiveSpan {
     data: SpanRecord,
     /// When it began, on the monotonic clock.
@@ -140,7 +140,7 @@ priv fn state_of_live(c: Client, ctx: std.log.SpanContext) -> str {
 }
 
 /// Starts to record the span `ctx`, and returns whether there was room for it.
-priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext, is_request: bool) -> bool
+priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> bool
     needs { Services } {
     let data = SpanRecord { ctx: .Some(ctx), parent, name: name.clone() }
     put_span_fields(mut data, fields)
@@ -153,15 +153,12 @@ priv fn begin_live(c: Client, config: TracesConfig, ctx: std.log.SpanContext, pa
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
     let key = live_key(ctx.trace_id, ctx.span_id)
     let (began, evicted, first) = c.traces.with { mut s =>
-        // Another layer of this client recorded it already. The innermost comes last, and when that is
-        // a request, it says whom the span is about, also by saying nothing.
+        // A request around this one recorded it already. The innermost comes last, and says whom the
+        // span is about, also by saying nothing.
         if s.live.remove(key) is .Some(live) {
-            if is_request {
-                for id in [DISTINCT_ID, SESSION_ID] { let _ = take_entry(mut live.data.attributes, id) }
-                if is_remote { live.data.trace_state = data.trace_state.clone() }
-            }
+            for id in [DISTINCT_ID, SESSION_ID] { let _ = take_entry(mut live.data.attributes, id) }
+            if is_remote { live.data.trace_state = data.trace_state.clone() }
             for e in data.attributes { fill_entry(mut live.data.attributes, e.key, e.value.clone()) }
-            if live.data.trace_state.is_empty() && !is_request { live.data.trace_state = data.trace_state.clone() }
             let _ = s.live.insert(key, move live)
             return (true, 0u64, false)
         }
@@ -215,47 +212,9 @@ priv fn end_live(c: Client, ctx: std.log.SpanContext, status: std.log.SpanStatus
     if submit_span(c, move data) == .Queued { let _ = wake_background(c, .Traces) }
 }
 
-/// Wraps the `std.Log` underneath and sends its spans to PostHog, with their fields as attributes:
-/// those of `std.Log.with_span`, `std.Log.span` and `std.Log.span_at`. Records and spans still
-/// reach the log underneath. It sends nothing until `Config.traces` is set.
-/// For the spans, logs and exceptions of one request, `Request` does all of it.
-///
-///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
-///         provide { posthog.Traces(client) } {
-///             std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server")]) { serve() }
-///         }
-///     }
-///
-/// A span is inside the open span of its task. One that fails has the status `error`. A forked task
-/// does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`,
-/// or with the one that `TracingContext.read` finds in a request. The field `otel.trace_state`
-/// takes its `trace_state`, which the spans inside that one inherit.
-///
-/// Spans of `Info` and above are sent, and those below that `LogsConfig.layer_min_level` or the log
-/// underneath wants. Provide `Logs` too for log records, which then have the ids of these spans.
-/// Ending a span never waits for the network, so send with `run` or `with_background_flush`.
-pub layer Traces(client: Client): std.Log needs { std.Log, Services } {
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        // Here, because `std.Log` asks this first and opens no span after a `false`.
-        warn_traces_off(client)
-        wants_span(client, level) || std.Log.enabled(level, target)
-    }
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let outer = if parent is .Some { parent } else { current_span(client) }
-        record_span(client, level, target, outer, name, fields, TracingContext {}, false)
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        end_live(client, open.ctx, status, fields)
-        close_span(client, move open, status, fields)
-    }
-}
-
 /// Begins a span that is sent once it ends, about the person and the session of `context` unless its
 /// fields name their own. The log underneath gets the fields alone.
-priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext, is_request: bool) -> Option<std.log.SpanOpen>
+priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field], context: TracingContext) -> Option<std.log.SpanOpen>
     needs { std.Log, Services } {
     let (below, is_refused) = begin_below(c, level, target, outer, name, fields)
     // Spans of the HTTP client or `Reporter` would become spans to send, without end.
@@ -264,7 +223,7 @@ priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<
         .Some(open) => {
             // Whatever its level: a span inside it may be sent, and would miss its parent.
             if records && !is_refused && tracing(c) is .Some(config) {
-                let _ = begin_live(c, config, open.ctx, parent_of(open, outer), name, fields, context, is_request)
+                let _ = begin_live(c, config, open.ctx, parent_of(open, outer), name, fields, context)
             }
             push_span(c.spans, OpenSpan { ctx: open.ctx, is_below: true })
             .Some(move open)
@@ -274,19 +233,19 @@ priv fn record_span(c: Client, level: std.log.Level, target: str, outer: Option<
             let config = tracing(c) ?? return .None
             let ctx = new_span(outer) ?? return .None
             let parent_id: Option<std.log.SpanId> = if outer is .Some(p) { .Some(p.span_id) } else { .None }
-            if !begin_live(c, config, ctx, outer, name, fields, context, is_request) { return .None }
+            if !begin_live(c, config, ctx, outer, name, fields, context) { return .None }
             push_span(c.spans, OpenSpan { ctx, is_below: false })
             .Some(std.log.SpanOpen.new(ctx, parent_id, std.sys.Clock.now()))
         },
     }
 }
 
-/// A span that a layer of this client asks the log underneath to begin, on the task `job`.
+/// A span that a request of this client asks the log underneath to begin, on the task `job`.
 @derive(Copy)
 priv struct Opening { job: u64, is_refused: bool = false }
 
-/// Begins the span underneath. Also returns whether a layer there had no room for it and counted it
-/// as lost, which the one above must not do again.
+/// Begins the span underneath. Also returns whether a request there had no room for it and counted
+/// it as lost, which the one inside it must not do again.
 priv fn begin_below(c: Client, level: std.log.Level, target: str, outer: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> (Option<std.log.SpanOpen>, bool) needs { std.Log } {
     if !std.Log.enabled(level, target) { return (.None, false) }
     let job = std.tasks.job_id()
@@ -308,15 +267,15 @@ priv fn parent_of(open: std.log.SpanOpen, outer: Option<std.log.SpanContext>) ->
     .Some(std.log.SpanContext { trace_id: open.ctx.trace_id, span_id: id, flags: open.ctx.flags, is_remote: false })
 }
 
-/// The spans that `Logs` would give ids to by itself are among them, so none is a parent that
-/// PostHog never gets.
+/// The spans that give log records their ids are among them, so none is a parent that PostHog
+/// never gets.
 priv fn wants_span(c: Client, level: std.log.Level) -> bool {
     tracing(c).is_some() && (level >= .Info || log_level(level) >= c.config.logs.layer_min_level)
 }
 
 /// Adds something that happened to an open `std.Log` span, with the time of this call: `span`, or
-/// the open span of this task. Returns whether there is one that the `Request` or `Traces` layer of
-/// this client will send, and that has room for it: see `TracesConfig.max_events_per_span`.
+/// the open span of this task. Returns whether there is one that the `Request` layer of this client
+/// will send, and that has room for it: see `TracesConfig.max_events_per_span`.
 ///
 ///     std.Log.with_span("charge") {
 ///         let _ = client.add_span_event("retry", [.Uint("attempt", 2)])

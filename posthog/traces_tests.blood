@@ -44,8 +44,8 @@ priv fn pay() needs { std.Log, Services } fails { Declined } {
 }
 
 priv fn checkout_spans(client: Client) needs { std.Log, Services } {
-    provide { Traces(client), Logs(client) } {
-        provide { LogsFor(distinct_id: "user-1", session_id: "s-1") } {
+    provide { Request(client, .{}) } {
+        provide { Request(client, distinct_id: "user-1", session_id: "s-1") } {
             std.Log.with_span("POST /orders", [.Str("otel.kind", "Server"), .Uint("items", 3)]) {
                 std.sys.Clock.sleep(std.time.millis(5))
                 std.Log.info("inside")
@@ -108,7 +108,7 @@ test "a request is OTLP JSON for the traces endpoint, with the token in a header
 }
 
 priv fn one_span(client: Client) -> bool needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         let span = std.Log.span("a")
         let active = span.is_active()
         span.end()
@@ -120,7 +120,8 @@ test "nothing is recorded without traces in the config, or by a disabled client"
     provide { Test, std.Log.Null } {
         for settings in [Config { project_token: "phc_test" }, Config { project_token: "phc_test", disabled: true, traces: .Some(TracesConfig {}) }] {
             let c = Client.new(settings.clone())
-            assert !one_span(c)
+            // Without traces a span still gives the records inside it their ids.
+            assert one_span(c) == !settings.disabled
             assert c.capture_span(some_span("a")) == .Disabled
             assert c.shutdown().spans == SpansReport {}
         }
@@ -128,12 +129,12 @@ test "nothing is recorded without traces in the config, or by a disabled client"
     }
 }
 
-test "spans for a client without traces in the config are a warning, once for each client" {
+test "a span captured by a client without traces in the config is a warning, once for each client" {
     provide { Test, std.Log.Null } {
         let c = Client.new(project_token: "phc_test")
-        assert !one_span(c) && !one_span(c)
-        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 1
-        assert c.capture_span(some_span("a")) == .Disabled
+        assert one_span(c)
+        assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).is_empty()
+        assert c.capture_span(some_span("a")) == .Disabled && c.capture_span(some_span("b")) == .Disabled
         let _ = c.shutdown()
         assert Test.warnings().filter({ w => w.contains("the client has no `traces`") }).len() == 1
         let off = Client.new(project_token: "phc_test", disabled: true)
@@ -148,7 +149,7 @@ test "spans for a client without traces in the config are a warning, once for ea
 }
 
 priv fn continue_trace(client: Client, caller: std.log.SpanContext) -> str needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         let span = std.Log.span_at(.Info, "", .Some(caller), "handle")
         let header = if span.context() is .Some(ctx) { ctx.to_traceparent() } else { "" }
         std.Log.span("inner").end()
@@ -181,7 +182,7 @@ priv layer Backwards: std.sys.Clock needs { std.sys.Clock } {
 }
 
 priv fn nested(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("outer") {
             std.sys.Clock.sleep(std.time.millis(1))
             std.Log.with_span("inner") { std.sys.Clock.sleep(std.time.millis(1)) }
@@ -203,7 +204,7 @@ test "a wall clock that goes back leaves a span inside its parent" {
 }
 
 priv fn trace_and_log(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("checkout") { std.Log.info("a"); std.Log.with_span("pay") {} }
     }
 }
@@ -222,7 +223,7 @@ test "the ids of a log below that keeps spans are used, and it ends them" {
 }
 
 priv fn debug_span_between(client: Client) needs { std.Log, Services } {
-    provide { Traces(client), Logs(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("outer") {
             let middle = std.Log.span_at(.Debug, "", .None, "middle")
             std.Log.with_span("inner") {}
@@ -339,7 +340,7 @@ test "the span that fills a batch sends it" {
 }
 
 priv fn open_spans(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         let one = std.Log.span("one")
         let two = std.Log.span("two")
         assert one.is_active() && !two.is_active()
@@ -459,7 +460,7 @@ priv layer SpanEachRequest: http.Client needs { http.Client, std.Log } {
 }
 
 priv fn flush_with_traced_http(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         provide { SpanEachRequest } {
             std.Log.with_span("work") {}
             let _ = client.flush()
@@ -477,7 +478,7 @@ test "sending does not record spans of its own" {
 }
 
 priv fn spans_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("parent") {
             scope {
                 let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -496,8 +497,12 @@ test "tasks keep their spans apart, and the background flush sends all of them" 
         let tasks: Map<str, str> = Map.new()
         for s in spans { if s.name == "task" { let _ = tasks.insert(s.span_id.clone(), s.trace_id.clone()) } }
         assert tasks.len() == 200
+        let parent = spans[400].clone()
+        assert parent.name == "parent" && parent.parent_span_id.is_empty()
         for s in spans {
-            if s.name == "step" { assert tasks.lookup(s.parent_span_id) == .Some(s.trace_id.clone()) } else { assert s.parent_span_id.is_empty() }
+            if s.name == "step" { assert tasks.lookup(s.parent_span_id) == .Some(s.trace_id.clone()) }
+            // A task is in the first open span of the request that forked it.
+            if s.name == "task" { assert s.parent_span_id == parent.span_id && s.trace_id == parent.trace_id }
         }
     }
 }
@@ -513,7 +518,7 @@ test "a number of 0 in the config is its default, and what is left out comes fro
 }
 
 priv fn fail_and_call(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         provide { TracingHeaders(client, trace_propagation_targets: ["orders.example.com"]) } {
             std.Log.with_span("checkout") {
                 let _ = client.capture_exception("declined", "user-1")
@@ -559,7 +564,7 @@ priv layer HideCards: BeforeSend {
 }
 
 priv fn span_with(client: Client, name: str, fields: [std.log.Field]) needs { std.Log, Services } {
-    provide { Traces(client) } { std.Log.span(name, fields).end() }
+    provide { Request(client, .{}) } { std.Log.span(name, fields).end() }
 }
 
 test "BeforeSend sees the value that a repeated key is sent with" {
@@ -587,7 +592,7 @@ priv layer SameIds: std.Log {
 }
 
 priv fn overlap(client: Client, one: std.log.SpanContext, two: std.log.SpanContext) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         let first = std.Log.span_at(.Info, "", .Some(one), "first")
         let second = std.Log.span_at(.Info, "", .Some(two), "second")
         first.end()
@@ -609,7 +614,7 @@ test "spans of two traces may have the same id" {
 }
 
 priv fn spans_with_parts(client: Client, other: std.log.SpanContext) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("charge") {
             std.sys.Clock.sleep(std.time.millis(2))
             assert client.add_span_event("retry", [.Uint("attempt", 2), .Float("ratio", std.f64.NAN)])
@@ -620,7 +625,7 @@ priv fn spans_with_parts(client: Client, other: std.log.SpanContext) needs { std
         let outer = std.Log.span("outer")
         let context = outer.context()
         scope {
-            let task = fork { client.add_span_event("in a task", [], context) && !client.add_span_event("no span here") }
+            let task = fork { client.add_span_event("in a task", [], context) }
             assert std.tasks.Task.join_ok(move task)
         }
         assert client.set_span_error("a passing problem")
@@ -648,7 +653,7 @@ test "an open std.Log span takes events, links and what went wrong" {
 }
 
 priv fn many_events(client: Client) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("busy") {
             let kept: u64 = 0
             for i in 0..5u64 { if client.add_span_event("$i") { kept += 1 } }
@@ -676,7 +681,7 @@ test "without traces a span takes nothing" {
 }
 
 priv fn records_inside(client: Client, own: std.log.SpanContext, caller: std.log.SpanContext) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         std.Log.with_span("open") { let _ = client.capture_span(some_span("inherits")) }
         let _ = client.capture_span(some_span("whole").with_context(own).with_trace_state("vendor=abc"))
         let _ = client.capture_span(some_span("part").with_parent(own))
@@ -703,7 +708,7 @@ test "a record without ids is inside its parent, or the open span of its task" {
 }
 
 priv fn spans_with_state(client: Client, tracing: TracingContext) needs { std.Log, Services } {
-    provide { Traces(client) } {
+    provide { Request(client, .{}) } {
         let request = std.Log.span_at(.Info, "", tracing.trace, "request", [.Str("otel.trace_state", tracing.trace_state)])
         std.Log.with_span("child", [.Str("otel.trace_state", "other=1")]) { std.Log.with_span("grandchild") {} }
         request.end()
