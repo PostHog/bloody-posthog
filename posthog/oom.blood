@@ -9,6 +9,8 @@ priv const OOM_READ_NS: u64 = 5_000_000_000
 priv struct OomKills {
     /// Empty where there is no count: on other systems, and without control groups v2.
     path: str = "",
+    /// The control group, empty for the root that a container sees.
+    group: str = "",
     /// The count at the last two reads. The kernel counts before it kills, so the last read may
     /// already include the copy.
     before: u64 = 0,
@@ -21,11 +23,47 @@ priv fn count_oom_kills() -> OomKills needs { std.sys.Fs, std.sys.Clock } {
     for line in groups.lines() {
         if !line.starts_with("0::/") { continue }
         let group = if line == "0::/" { "" } else { line[3..line.len()].clone() }
-        let path = "/sys/fs/cgroup$group/memory.events"
-        let count = read_oom_kills(path) ?? return OomKills {}
-        return OomKills { path, before: count, last: count, read_at: std.sys.Clock.now() }
+        // The other file also counts the groups below this one. Linux before 5.2 has no local count.
+        for name in ["memory.events.local", "memory.events"] {
+            let path = "/sys/fs/cgroup$group/$name"
+            let .Some(count) = read_oom_kills(path) else { continue }
+            return OomKills { path, group, before: count, last: count, read_at: std.sys.Clock.now() }
+        }
+        return OomKills {}
     }
     OomKills {}
+}
+
+priv const OOM_SCORE: str = "/proc/self/oom_score_adj"
+priv const LOWEST_OOM_SCORE: str = "-1000"
+
+/// Keeps this process alive when Linux kills the whole control group, which it does not do to one
+/// with the lowest score. Takes `CAP_SYS_RESOURCE`, and changes nothing without it. Returns the
+/// score to go back to. Call it after starting the copy, which would inherit the score.
+priv fn survive_group_kill(k: OomKills) -> Option<str> needs { std.sys.Fs } {
+    if !kills_group(k) { return .None }
+    let previous = (try_read(OOM_SCORE) ?? return .None).trim()
+    // Already protected, by the user or by a call on another task, which then also undoes it.
+    if previous == LOWEST_OOM_SCORE { return .None }
+    if set_oom_score(LOWEST_OOM_SCORE) { .Some(previous) } else { .None }
+}
+
+/// Whether running out of memory ends every process of the group, as Kubernetes asks for.
+priv fn kills_group(k: OomKills) -> bool needs { std.sys.Fs } {
+    if k.path.is_empty() { return false }
+    let group = k.group.clone()
+    loop {
+        if (try_read("/sys/fs/cgroup$group/memory.oom.group") ?? "").trim() == "1" { return true }
+        if group.is_empty() { return false }
+        group = group[0..group.rfind("/") ?? 0].clone()
+    }
+}
+
+priv fn set_oom_score(score: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(OOM_SCORE, .WriteOnly) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, score) ?? return false
+    true
 }
 
 priv fn refresh_oom_kills(mut k: OomKills) needs { std.sys.Fs, std.sys.Clock } {

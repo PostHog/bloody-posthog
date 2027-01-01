@@ -44,7 +44,7 @@ Package {
 }
 ```
 
-The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` or `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.27.
+The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` or `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.28.
 
 `posthog.Live` and `posthog.native.Live` use `tls.Unaudited`, the TLS that is written in Blood. Its authors say that it is not audited and not for production.
 
@@ -529,7 +529,7 @@ fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 ```
 
-`ExceptionSteps` captures errors too. The request and its forked tasks share the newest 32 KiB of `info` and `warn` records. Each logged or manually captured exception gets the steps so far. The next request starts empty, even on the same task. With `runtime: .Some(.Client)` for a single-user app, `LogExceptions` keeps steps for the lifetime of the client. A crash report never includes these log steps. For explicit crash context, see [A user and steps in a crash report](#a-user-and-steps-in-a-crash-report).
+`ExceptionSteps` captures errors too. The request and its forked tasks share the newest 32 KiB of `info` and `warn` records. Each logged or manually captured exception gets the steps so far. The next request starts empty, even on the same task. With `runtime: .Some(.Client)` for a single-user app, `LogExceptions` keeps steps for the lifetime of the client. A crash report includes them only with `posthog.CrashSteps`: see [A user and steps in a crash report](#a-user-and-steps-in-a-crash-report).
 
 `log.Stderr` is from Blood's own `log` package. Without a log of your own, `std.Log.Null` is enough.
 
@@ -583,15 +583,18 @@ pub fn main() -> u8 {
 `supervise` starts a second copy of the program, which runs the block. The first copy waits, and when the second ends in a trap, a crash or a failure that nothing caught, reports it as a fatal exception. Create the client for your own events inside the block. `supervise` takes the same settings as `Client.new` and reads the same environment variables, so give both the same token and `host`, or neither.
 
 - The exit status stays the same: 101 for a trap, 128 plus the signal for a crash, otherwise that of the block.
-- The program's stderr passes through the first copy, so it is a pipe and not a terminal. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
+- The program's stderr passes through the first copy. On macOS and Linux it is still a terminal when yours is one, so colors stay. To read a password, turn echo off through stdin or `/dev/tty`: through stderr it reaches your terminal about 10 ms later, and what is typed before that shows. On Windows it is always a pipe. `SIGTERM`, `SIGHUP`, `SIGUSR1` and `SIGUSR2` are passed on.
 - By default the report has no person or steps. Put what is true of the whole program in `defaults`: `posthog.supervise(defaults: ...) { ... }`.
 - On Linux, a kill because memory ran out is reported as `OutOfMemory`, without a stack trace. See [Out of memory](#out-of-memory) for when it cannot be. A `SIGKILL` for another reason is not reported.
 
 #### Out of memory
 
-Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events` of the control group, rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in about the ten seconds before a `kill -9`, the report is wrong. There is no report:
+Linux ends a program that goes over the memory limit of its container or service with `SIGKILL`. `supervise` reports that when the kernel's own count of such kills, `memory.events.local` of the control group (`memory.events` before Linux 5.2), rose in the last seconds. So a `kill -9` or a forced stop is normally not taken for one. The count does not say which process was killed: when another process of the same group ran out of memory in about the ten seconds before a `kill -9`, the report is wrong. There is no report:
 
-- When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. The kubelet setting `singleProcessOOMKill: true` turns it off. With systemd it is `OOMPolicy=kill`, which is not the default.
+- When the kernel kills the whole group, and the first copy with it. Kubernetes asks for that by default with control groups v2. There are two ways around it:
+  - Run the container as root with the capability `SYS_RESOURCE`. The first copy then protects itself, by lowering its own `oom_score_adj` to -1000, and reports the kill. The program is not protected, unless your code calls `supervise_program` for a second one while the first runs. For another user the added capability has no effect.
+  - The kubelet setting `singleProcessOOMKill: true` makes the kernel kill only one process.
+- With systemd's `OOMPolicy=kill`, which is not the default, the report may be lost even with that capability, because systemd ends the first copy itself.
 - With control groups v1, and on macOS and Windows, where nothing says why the program was killed.
 
 An allocation that the system refuses, for example under `ulimit -v`, is a trap like any other and is reported everywhere.
@@ -615,6 +618,7 @@ pub fn main() -> u8 {
 
 - There is one context for the whole process. **Never set it from a request on a server.** Nothing is inferred from events or logs. Leave out `set_user` to send just the steps.
 - `set_user` starts over without earlier steps. Call `crash.clear()` on logout to forget both the user and the steps. A blank id or one over 1024 UTF-8 bytes also clears both.
+- To make the program's `std.Log` records steps too, provide `posthog.CrashSteps(client, crash)` around its work, inside `posthog.LogExceptions(client)` if you use that. It takes `info`, `warn` and `error`, with their fields, and needs a client with `runtime: .Some(.Client)`: on a server client it records nothing and warns once. The user still comes from `set_user` alone. Each such record writes the kept steps to the file before the log call returns, so keep the records of a hot path at `debug`.
 - Only the latest 32 KiB of steps are kept. Each update writes to a private temporary file, unlinked before the first update, not to stderr. If the file is unavailable the report goes without context. Use an opaque id and keep secrets out of messages.
 
 #### Without changing the program
