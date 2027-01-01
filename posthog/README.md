@@ -2,7 +2,7 @@
 
 The PostHog SDK for [Blood](https://github.com/anomalyco/blood): analytics events, feature flags and error tracking.
 
-This is version 0.15.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.15.0#readme>.
+This is version 0.15.1. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.15.1#readme>.
 
 A `main` provides `posthog.Live`, and a test `posthog.Test`. Stack traces and crash reports are in the `posthog.native` package.
 

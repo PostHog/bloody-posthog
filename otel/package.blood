@@ -1,6 +1,6 @@
 Package {
     name: "posthog.otel"
-    version: "0.15.0"
+    version: "0.15.1"
     deps: [
         Dep { name: "posthog", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }

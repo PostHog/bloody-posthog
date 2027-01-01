@@ -17,7 +17,7 @@ With `posthog.Live`, a caught error has its type and message, and `supervise` do
 ```blood
 Dep {
     name: "posthog.native"
-    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "native" }
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.1", path: "native" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }

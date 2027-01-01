@@ -2,7 +2,7 @@
 
 Stack traces for errors on macOS and Linux, and crash reports on macOS, Linux and Windows, for the `posthog` package. It calls into the operating system, so it needs `allow_ffi`.
 
-This is version 0.15.0. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.15.0#readme>.
+This is version 0.15.1. The documentation of this version is at <https://github.com/PostHog/bloody-posthog/tree/v0.15.1#readme>.
 
 A `main` provides `posthog.native.Live` instead of `posthog.Live`.
 

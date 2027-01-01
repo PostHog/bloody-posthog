@@ -1,7 +1,7 @@
 import { envValue, inBrowser } from "./posthog.js";
 
 // scripts/release.sh sets it.
-const LIB_VERSION = "0.15.0";
+const LIB_VERSION = "0.15.1";
 const REPORT_TIMEOUT_MS = 5000;
 
 // The token and the report go over HTTPS, or stay on this machine.
