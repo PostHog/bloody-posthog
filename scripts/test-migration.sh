@@ -200,6 +200,8 @@ echo "migrated a 0.12.0 program"
 
 mkdir "$work/spans"
 cd "$work/spans"
+# Blood 0.0.29 and later refuse 0.14.0, which has no case for `otel.AttrValue.AnyArray`.
+export BLOOD_TOOLCHAIN=0.0.28 BLOOD_TOOLCHAIN_AUTO=1
 sed -e 's/tag: "v0.6.3"/tag: "v0.14.0"/' -e '/allow_ffi: true/d' -e '/name: "tls"/s/.*/        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }/' \
   -e 's/^    grants: \[/&\n        Grant { via: ["posthog", "tls"], source: .Blood, caps: [.Fs] }/' "$work/app/package.blood" |
   awk '{ gsub(/\\n/, "\n"); print }' > package.blood
