@@ -90,8 +90,8 @@ function uuid() {
 
 /**
  * Returns a `capture(event, properties)` for `superviseWasm` that sends the report to PostHog
- * itself, once and for at most five seconds. It does not use the module, which a trap leaves
- * broken. `distinctId` is the person, or a function that returns it. Without one the report has no
+ * itself, once and for at most five seconds, for which `superviseWasm` waits before it throws the
+ * trap. It does not use the module, which a trap leaves broken. `distinctId` is the person, or a function that returns it. Without one the report has no
  * person. `projectToken` and `host` default to `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` of `env`.
  * @param {{ projectToken?: string, host?: string, distinctId?: string | (() => string) }} options
  * @param {Record<string, string>} env
@@ -103,7 +103,7 @@ export function crashReporter({ projectToken, host, distinctId } = {}, env = {})
   const problem = !token || token.startsWith("phx_") ? "pass the project's `phc_...` token as `projectToken`"
     : !isSafe(base) ? "`host` must start with https://" : undefined;
   if (problem) console.warn(`posthog: traps are not reported: ${problem}`);
-  return async (event, properties, options = {}) => {
+  return async (event, properties, { options = {}, sessionId } = {}) => {
     if (problem) return;
     try {
       const person = String((typeof distinctId === "function" ? distinctId() : distinctId) ?? "").trim();
@@ -127,6 +127,7 @@ export function crashReporter({ projectToken, host, distinctId } = {}, env = {})
             event,
             uuid: id,
             distinct_id: person || uuid(),
+            ...(sessionId && { session_id: sessionId }),
             timestamp: now,
             options: person ? options : { process_person_profile: false },
             properties: {

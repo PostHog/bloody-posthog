@@ -971,7 +971,7 @@ const app = await posthogInstance(module, {
 });
 ```
 
-`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. It is read when a call is made. Without it the report has no person. The host needs `https://`, except on the same machine. The report is sent once, takes at most five seconds, and does not use the module, whose queued events a trap loses.
+`projectToken` and `host` can come from `env` instead: `crashReports: true`. `distinctId` can be a function, for a person who signs in later. It is read when a call is made. Without it the report has the person of [`posthogJs`](#together-with-posthog-js), whose session it has in any case, and no person without `posthogJs`. The host needs `https://`, except on the same machine. The report is sent once and does not use the module, whose queued events a trap loses. `app.call` waits for it before it throws the trap, for at most five seconds, so that the report is not lost when the program ends because of the trap.
 
 Build with `--symbols` for the functions of the trap. A release build without it has no names, and the report then has only the kind of trap. It makes the module about a tenth larger.
 

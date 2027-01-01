@@ -54,6 +54,7 @@ const v7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}
 assert.match(event.uuid, v7);
 assert.ok(Math.abs(parseInt(event.uuid.replace("-", "").slice(0, 12), 16) - Date.now()) < 5000);
 assert.match(event.distinct_id, v7);
+assert.equal(event.session_id, undefined);
 assert.deepEqual(event.options, { process_person_profile: false });
 assert.equal(event.properties.$release_id, "rel-1");
 assert.equal(event.properties.$exception_level, "fatal");

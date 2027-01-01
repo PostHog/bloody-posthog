@@ -428,6 +428,17 @@ test("the loader reports no trap of a person who opted out", async (t) => {
   }
 });
 
+test("a trap on a page belongs to its person and session", async (t) => {
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_, { body }) => { sent.push(JSON.parse(body).batch[0]); return new Response("{}"); });
+  for (const distinctId of [undefined, "own"]) {
+    const app = await posthogInstance(module, { posthogJs: fakePosthogJs(), crashReports: { projectToken: "phc_test", distinctId } });
+    await assert.rejects(app.call("run_case", "trap", ""), WebAssembly.RuntimeError);
+  }
+  assert.deepEqual(sent.map((event) => [event.distinct_id, event.session_id, event.options]),
+    [["anon-1", "session-1", { process_person_profile: false }], ["own", "session-1", {}]]);
+});
+
 test("an instance without posthog-js captures, and shares no person", async (t) => {
   const { enabled, events } = await runPage(t, undefined);
   assert.equal(enabled, 0);

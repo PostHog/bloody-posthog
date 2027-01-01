@@ -63,6 +63,7 @@ function pageOf(source) {
     enter: (context) => { current = context; },
     context: () => (mayCapture() ? json(current) : undefined),
     capturing: () => (mayCapture() ? "1" : "0"),
+    sessionId: () => current?.sessionId || undefined,
     // The capture options for an event of `person`.
     optionsFor: (person) => (person && person === current?.distinctId?.trim() && !current.personProfile ? { process_person_profile: false } : {}),
     flag: (key) => ofSamePerson((posthog) => posthog.getFeatureFlag(key)),
@@ -105,11 +106,13 @@ const KEEP_REFUSED = 2;
  * `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST`. A trap that escapes an export is thrown again, after
  * it was reported as a fatal `$exception`: with `crashReports`, by the loader itself (see
  * `crashReporter` for its fields, which `env` fills in), or with `captureCrash(event, properties)`
- * by a client of your own.
+ * by a client of your own. The call waits for the report before it throws, with `crashReports` for
+ * at most five seconds.
  *
  * `posthogJs` is the posthog-js of the page, or a function that returns it, for one that loads
  * later. `posthog.web.Page` then has its person, session, groups and flags, and nothing is captured
- * while posthog-js has not loaded or the person opted out.
+ * while posthog-js has not loaded or the person opted out. A report of `crashReports` has its
+ * session, and its person when `distinctId` gives none.
  */
 export async function posthogInstance(module, options) {
   return createInstance(module, options);
@@ -123,7 +126,7 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   if (crashReports) {
     const report = crashReporter({ ...crashReports, distinctId: () => crashPerson }, env);
     captureCrash = async (event, properties) => {
-      if (!page || page.capturing() === "1") await report(event, properties, page?.optionsFor(crashPerson));
+      if (!page || page.capturing() === "1") await report(event, properties, { options: page?.optionsFor(crashPerson), sessionId: page?.sessionId() });
     };
   }
   if (captureCrash !== undefined && typeof captureCrash !== "function") {
@@ -180,7 +183,7 @@ async function createInstance(module, { env, crashReports, captureCrash, posthog
   function enqueue(job) {
     // Those who made the call, who may be others when its turn comes.
     const context = page?.snapshot();
-    const person = personOf(crashReports);
+    const person = personOf(crashReports) || context?.distinctId?.trim() || "";
     const result = last.then(() => {
       page?.enter(context);
       crashPerson = person;
