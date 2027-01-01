@@ -13,13 +13,13 @@ Package {
     deps: [
         Dep {
             name: "posthog"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "posthog" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "posthog" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         // For stack traces and crash reports. Leave it out, and provide `posthog.Live`, to go without.
         Dep {
             name: "posthog.native"
-            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "native" }
+            source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.15.0", path: "native" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
