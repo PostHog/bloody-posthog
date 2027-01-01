@@ -257,11 +257,11 @@ priv fn redacted_request(c: Client) needs { Services, std.Log } {
         std.Log.with_span("job", [.Str("email", "a@example.com"), .Str("ok", "span")]) {
             let nested = json(r#"{"email":"a@example.com"}"#)
             let _ = c.capture_log(LogRecord.new("nested").with("$$exception_list", nested))
-            let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested))
+            let linked = LogAttributes.new().with("email", "a@example.com").with("ok", "link")
+            let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested).with_link(new_span_context(), linked))
             let _ = c.capture(Event.new("user-1", "$$exception").with("$$exception_list", json(r#"[{"type":"Own","value":"v","email":"a@example.com","more":{"value":"secret","type":"t"},"mechanism":{"handled":true,"value":"secret"}}]"#)))
             let _ = c.capture(named("Nested").with("$$exception_list", nested))
             let _ = c.add_span_event("sent", [.Str("email", "a@example.com"), .Str("ok", "event")])
-            let _ = c.add_span_link(new_span_context(), [.Str("email", "a@example.com")])
             std.Log.info("a step", [.Str("email", "a@example.com"), .Str("ok", "step")])
             std.Log.error("failed", [.Str("email", "a@example.com"), .Str("value", "secret")])
         }
@@ -284,7 +284,8 @@ test "Redact removes what it names from everything that is sent" {
         assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_list").unwrap_or(.Null)) == r#"[{"type":"Own","value":"v","more":{"type":"t"},"mechanism":{"handled":true}}]"#
         let steps = std.json.encode(error.property("$$exception_steps").unwrap_or(.Null))
         assert steps.contains("\"ok\":\"step\"")
-        assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.links.len() == 1 && span.attribute("ok").is_some()
+        assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.attribute("ok").is_some()
+        assert std.json.encode(Test.spans()[0].links[0].attributes) == r#"{"ok":"link"}"#
         for part in ["${e.properties}", "${error.properties}", "${Test.spans()}", "${Test.logs()}", "${Test.events()}"] { assert !part.contains("a@example.com") && !part.contains("secret") }
     }
 }

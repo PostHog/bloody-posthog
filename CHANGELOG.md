@@ -8,7 +8,7 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Removed: the `posthog.Traces`, `posthog.Logs`, `posthog.LogExceptions`, `posthog.ExceptionSteps` and `posthog.LogsFor` layers, and `posthog.LogContext`. `posthog.Request` does what they did, so there is one way to do it and no order to get wrong.
 - Added: `layer_enabled` in `posthog.LogsConfig` and `log_exceptions` in the config, both `true`. With `false`, `posthog.Request` sends no log records, or makes no exceptions and steps of `std.Log`.
 - Added: the `posthog.Redact(["email"])` layer removes values by name from events, log records, spans and exception steps, also inside lists and objects.
-- Added: `client.add_span_event`, `client.add_span_link` and `client.set_span_error` add events, links and what went wrong to an open `std.Log` span, without the `otel` package.
+- Added: `client.add_span_event` and `client.set_span_error` add events and what went wrong to an open `std.Log` span, without the `otel` package.
 - Added: `posthog.SpanRecord.new(name, start, end)` describes a span with times of your own for `client.capture_span`, and `posthog.new_span_context()` makes ids for it.
 - Added: `redirects` in `posthog.TracingHeadersConfig` follows redirects and checks the host of each, so that the headers do not reach another host.
 - Added: `TestSpan.links`.

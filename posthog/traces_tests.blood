@@ -613,12 +613,11 @@ test "spans of two traces may have the same id" {
     }
 }
 
-priv fn spans_with_parts(client: Client, other: std.log.SpanContext) needs { std.Log, Services, std.tasks.Tasks } {
+priv fn spans_with_parts(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
     provide { Request(client, .{}) } {
         std.Log.with_span("charge") {
             std.sys.Clock.sleep(std.time.millis(2))
             assert client.add_span_event("retry", [.Uint("attempt", 2), .Float("ratio", std.f64.NAN)])
-            assert client.add_span_link(other, [.Str("why", "queued by")])
             assert client.set_span_error("insufficient funds")
             std.Log.with_span("refund") { assert client.add_span_event("asked") }
         }
@@ -630,22 +629,20 @@ priv fn spans_with_parts(client: Client, other: std.log.SpanContext) needs { std
         }
         assert client.set_span_error("a passing problem")
         outer.end_with(.Ok, [])
-        assert !client.add_span_event("too late") && !client.add_span_link(other) && !client.set_span_error("too late")
+        assert !client.add_span_event("too late") && !client.set_span_error("too late")
     }
 }
 
-test "an open std.Log span takes events, links and what went wrong" {
+test "an open std.Log span takes events and what went wrong" {
     provide { Test, std.Log.Null } {
         let c = Client.new(project_token: "phc_test", traces: .Some(TracesConfig {}))
-        let other = new_span_context()
-        spans_with_parts(c, other)
+        spans_with_parts(c)
         assert c.shutdown().is_complete()
         let spans = Test.spans()
         let (refund, charge, outer) = (spans[0].clone(), spans[1].clone(), spans[2].clone())
         assert charge.name == "charge" && charge.status == "error" && charge.status_message == "insufficient funds"
         assert charge.events.len() == 1 && charge.events[0].name == "retry" && charge.events[0].timestamp.ns - charge.start.ns == 2_000_000
         assert std.json.encode(charge.events[0].attributes) == r#"{"attempt":2,"ratio":"NaN"}"#
-        assert charge.links == [TestSpanLink { trace_id: other.trace_id.to_hex(), span_id: other.span_id.to_hex(), attributes: json(r#"{"why":"queued by"}"#) }]
         assert refund.events.len() == 1 && refund.events[0].name == "asked" && refund.links.is_empty() && refund.status == "unset"
         assert outer.events.len() == 1 && outer.events[0].name == "in a task"
         assert outer.status == "ok" && outer.status_message == ""
@@ -675,7 +672,7 @@ test "an open span keeps the first events, and counts the others" {
 test "without traces a span takes nothing" {
     provide { Test } {
         let c = Client.new(project_token: "phc_test")
-        assert !c.add_span_event("a", [], .Some(new_span_context())) && !c.set_span_error("a") && !c.add_span_link(new_span_context())
+        assert !c.add_span_event("a", [], .Some(new_span_context())) && !c.set_span_error("a")
         let _ = c.shutdown()
     }
 }

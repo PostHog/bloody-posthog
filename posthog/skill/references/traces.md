@@ -6,7 +6,7 @@ Spans for [PostHog distributed tracing](https://posthog.com/docs/distributed-tra
 |---|---|
 | Time a piece of work | `std.Log.with_span("db.query") { .. }` inside the `posthog.Request(client, .{})` layer |
 | The same for a whole request, with its person and the trace of its caller | `posthog.Request(client, tracing)`: [below](#one-request) |
-| Add an event, a link or what went wrong to an open span | `client.add_span_event`, `client.add_span_link`, `client.set_span_error` |
+| Add an event or what went wrong to an open span | `client.add_span_event`, `client.set_span_error` |
 | A span with your own times | `client.capture_span(posthog.SpanRecord.new(name, began, ended))` |
 | A span of Blood's `otel` package | `client.capture_span(posthog.otel.record(done))` |
 
@@ -67,12 +67,11 @@ fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs {
 - Around what is not a request, such as the start of the program or a job, provide `posthog.Request(client, .{})`. The requests inside it send their own. **Do not leave it at one layer around all requests of a server:** the steps of an exception would be those of all of them.
 - Give it a `provide` of its own, inside `BeforeSend` or `posthog.Redact`.
 
-## Events, links and what went wrong
+## Events and what went wrong
 
 ```blood
-fn charge(client: posthog.Client, queued_by: std.log.SpanContext) needs { posthog.Services, std.Log } {
+fn charge(client: posthog.Client) needs { posthog.Services, std.Log } {
     std.Log.with_span("charge", [.Str("otel.kind", "client")]) {
-        let _ = client.add_span_link(queued_by)
         let _ = client.add_span_event("retry", [.Uint("attempt", 2)])
         let _ = client.set_span_error("insufficient funds")
     }
@@ -80,7 +79,7 @@ fn charge(client: posthog.Client, queued_by: std.log.SpanContext) needs { postho
 ```
 
 - They are about the open span of the task. For another one, pass its `context()` as the last argument: `client.add_span_event("retry", [], span.context())`.
-- Each returns `false` when there is no open span that `Request` will send, or no room: 128 events (`max_events_per_span`) and 128 links.
+- Each returns `false` when there is no open span that `Request` will send, or no room: 128 events (`max_events_per_span`).
 - `set_span_error` sets the status `error` with a message. The block does not have to fail. Only `span.end_with(.Ok, ..)` replaces it. Keep secrets out of the message.
 - Inside the block of a span, a `provide` with a `fork` in it needs a function of its own: `bad_callback` in [SKILL.md](../SKILL.md#compiler-errors-to-expect).
 

@@ -418,12 +418,11 @@ A span inside another one is its child, and one whose block fails has the status
 
 A task that the request forks is inside its first open span, and `posthog.LogSpan` names another one. `std.Log.span_at` opens a span inside the one whose `context()` you pass. The same function continues the trace of another service, with the `trace` that `posthog.TracingContext.read` finds in its request: see [Tracing headers](#tracing-headers).
 
-While a span is open, the client adds what `std.Log` has no word for: events, links to other spans, and what went wrong. Each is about the open span of the task, or about the one whose `context()` you pass last, and returns whether there was one:
+While a span is open, the client adds what `std.Log` has no word for: events, and what went wrong. Each is about the open span of the task, or about the one whose `context()` you pass last, and returns whether there was one:
 
 ```blood
-fn charge(client: posthog.Client, queued_by: std.log.SpanContext) needs { posthog.Services, std.Log } {
+fn charge(client: posthog.Client) needs { posthog.Services, std.Log } {
     std.Log.with_span("charge", [.Str("otel.kind", "client")]) {
-        let _ = client.add_span_link(queued_by)
         let _ = client.add_span_event("retry", [.Uint("attempt", 2)])
         let _ = client.set_span_error("insufficient funds")
     }

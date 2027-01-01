@@ -295,21 +295,6 @@ pub fn Client.add_span_event(c: Client, name: str, fields: [std.log.Field] = [],
     }
 }
 
-/// Links an open `std.Log` span to another one, such as the span that put this message in the
-/// queue: `span`, or the open span of this task. Returns whether there is one, like
-/// `add_span_event`, and it has fewer than 128 links.
-pub fn Client.add_span_link(c: Client, to: std.log.SpanContext, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services } {
-    let attributes = field_entries(fields)
-    change_live(c, span) { mut live =>
-        if live.data.links.len() >= MAX_LINKS {
-            live.data.dropped_links = live.data.dropped_links.saturating_add(1)
-            return false
-        }
-        live.data.links.push(SpanLink { ctx: to, attributes: copy_entries(attributes) })
-        true
-    }
-}
-
 /// Gives an open `std.Log` span the status `error`, and says what went wrong: `span`, or the open
 /// span of this task. The span keeps both when its block does not fail, and only
 /// `Span.end_with(.Ok, ..)` replaces them. Returns whether there is one, like `add_span_event`.

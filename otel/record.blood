@@ -8,7 +8,7 @@ namespace posthog.otel
 ///
 /// `finish` returns `None` for a span that was not sampled. Every span arrives with the scope of the
 /// SDK, not that of the tracer. A program without `otel` needs none of this: `std.Log` spans take
-/// events, links and a status message from the client, and `posthog.SpanRecord.new` takes times.
+/// events and a status message from the client, and `posthog.SpanRecord.new` takes times.
 pub fn record(span: otel.SpanData) -> posthog.SpanRecord {
     let out = posthog.SpanRecord.new(span.name, at(span.start_time_unix_nano), at(span.end_time_unix_nano))
         .with_context(span.context.span)

@@ -242,7 +242,6 @@ posthog/testing.blood:
   pub struct TestSpanLink  // Another span that a `TestSpan` is linked to.
 posthog/traces.blood:
   pub fn Client.add_span_event(c: Client, name: str, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Adds something that happened to an open `std.Log` span, with the time of this call: `span`, or the open span of this task.
-  pub fn Client.add_span_link(c: Client, to: std.log.SpanContext, fields: [std.log.Field] = [], span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Links an open `std.Log` span to another one, such as the span that put this message in the queue: `span`, or the open span of this task.
   pub fn Client.capture_span(c: Client, move span: SpanRecord) -> SpanCaptured needs { Services }  // Queues a span that has ended and says what became of it, for work with times of your own.
   pub fn Client.set_span_error(c: Client, message: str, span: Option<std.log.SpanContext> = .None) -> bool needs { Services }  // Gives an open `std.Log` span the status `error`, and says what went wrong: `span`, or the open span of this task.
   pub fn Client.span_counts(c: Client) -> SpansReport  // The spans of the client since it was made: `sent`, `queued` now, and `lost`, which counts every span that `Reporter.lost_spans` got.
