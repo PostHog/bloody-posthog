@@ -75,11 +75,15 @@ async function showMenu() {
 
 async function order(spice) {
   const { note: text, card } = Object.fromEntries(new FormData($("order")));
+  const guest = posthog.get_distinct_id();
   const body = { drink, spice, note: text, card: card ?? "" };
   const status = await app.call("send_order", tab, location.origin, JSON.stringify(body));
   note("page wasm", "span", "order", `HTTP ${status || "none"}`);
   say({ 200: "Cheers! Your drink is served.", 402: "Your card was declined.", 502: "The kitchen did not answer.", 0: "The bar did not answer." }[status] ?? `HTTP ${status}`);
-  if (status === 200) paid = Number(await app.call("price", body.drink, spice));
+  const price = Number(await app.call("price", body.drink, spice));
+  // Somebody else may have signed in meanwhile.
+  if (guest !== posthog.get_distinct_id()) return;
+  if (status === 200) paid = price;
   $("receipt").disabled = status !== 200;
 }
 
@@ -90,6 +94,7 @@ $("sign-in").addEventListener("submit", async (event) => {
   // Another guest at the same table is another person, with a session of their own.
   if (posthog.get_property("$user_state") === "identified" && posthog.get_distinct_id() !== user) {
     posthog.reset();
+    $("receipt").disabled = true;
     posthog.register(ours);
   }
   posthog.identify(user);
