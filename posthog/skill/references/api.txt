@@ -6,6 +6,8 @@ native/stack_trace.blood:
   pub bundle Live  // What a native `main` provides instead of `posthog.Live`: the same, with stack traces for errors and what `posthog.supervise` needs to report crashes.
   pub layer StackTrace: posthog.StackTrace needs { Dyld, Glibc, std.sys.Fs }  // Reads the call stack on macOS and Linux, and has no frames elsewhere.
   pub bundle Test  // Like `posthog.Test`, with the running program's real stack traces where supported.
+native/terminal.blood:
+  pub layer Terminal: posthog.Terminal needs { Pty }  // Gives a supervised program a terminal as its stderr on macOS and Linux when this process has one, and does nothing elsewhere.
 posthog/before_send.blood:
   pub shareable service BeforeSend default BeforeSend.None  // Sees each event before it is queued, with the defaults and the SDK's own values filled in.
   pub layer BeforeSend.None: BeforeSend  // Sends every event, log record and span as it is.
@@ -42,6 +44,7 @@ posthog/crash_context.blood:
   pub fn CrashContext.add_step(c: CrashContext, message: str) needs { std.sys.Fs, std.sys.Clock }  // Adds a message with the current time.
   pub fn CrashContext.clear(c: CrashContext) needs { std.sys.Fs }  // Forgets the user and all steps, for example on logout.
   pub fn CrashContext.set_user(c: CrashContext, distinct_id: str) needs { std.sys.Fs }  // Starts a fresh context for this user, discarding earlier steps.
+  pub layer CrashSteps(client: Client, crash: CrashContext): std.Log needs { std.Log, Services, std.sys.Fs }  // Makes the `info`, `warn` and `error` records of `std.Log` steps of the crash report as well, for a single-user program with `runtime: .Some(.Client)`.
   pub fn supervise_with_context(move config: Config = Config {}, body: CrashContext -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Like `supervise`, but gives a single-user program a way to send a distinct id and steps with its crash report.
 posthog/defaults.blood:
   pub struct Defaults  // Properties and options for every event of a client.
@@ -180,8 +183,11 @@ posthog/stack_trace.blood:
   pub shareable service StackTrace default StackTrace.None  // Reads the call stack, for the stack traces of errors.
   pub layer StackTrace.None: StackTrace  // No stack traces: errors are reported with their type and message.
 posthog/supervisor.blood:
+  pub struct ChildTerminal  // The two ends of a terminal that `Terminal.open` made, as file descriptors.
   pub shareable service Environment  // Changes this process's environment variables, which takes a call into the operating system.
   pub bundle SupervisorServices  // What `supervise` needs besides `Services`.
+  pub shareable service Terminal default Terminal.None  // A terminal for the stderr of the supervised program, so that it still sees one when this process has one.
+  pub layer Terminal.None: Terminal  // No terminal: the program's stderr is a pipe.
   pub fn supervise(move config: Config = Config {}, body: || -> u8 from { body } fails E) -> u8 needs { Services, SupervisorServices } fails E  // Runs `body` in a second copy of the program and reports how that copy ends: a trap, a crash such as a segfault, a failure that `main` did not catch, or on Linux a kill because memory ran out.
   pub fn supervise_program(command: Vec<str>, move config: Config = Config {}) -> u8 needs { Services, SupervisorServices } fails { std.sys.IoError }  // Runs another program, any Blood binary, and reports how it ends like `supervise`.
 posthog/testing.blood:
@@ -291,6 +297,16 @@ pub enum Captured {
     Dropped,
     /// The event cannot be sent as it is, or the queue is full. `Reporter.lost` got it too.
     Refused { reason: LossReason },
+}
+
+/// The two ends of a terminal that `Terminal.open` made, as file descriptors.
+pub struct ChildTerminal {
+    /// Where the program opens it.
+    pub path: str,
+    pub reader: i32,
+    /// Keeps its settings until the program has it open, and on macOS what the program wrote last.
+    /// -1 once closed.
+    pub writer: i32,
 }
 
 /// Queues events, logs and spans, and sends them in batches. Share it by reference between tasks.
@@ -747,6 +763,22 @@ pub struct StdioLogs {
     pub stdout: Option<LogLevel> = .Some(.Info),
     /// Programs print more than errors here, so the level is no higher than that of `stdout`.
     pub stderr: Option<LogLevel> = .Some(.Info),
+}
+
+/// A terminal for the stderr of the supervised program, so that it still sees one when this
+/// process has one. Without it, that stderr is a pipe. `posthog.native.Live` has the layer for
+/// macOS and Linux.
+pub shareable service Terminal default Terminal.None {
+    /// Opens a terminal of the size of the one that is this process's stderr, or returns `None`
+    /// when that is not a terminal.
+    fn open() -> Option<ChildTerminal>;
+    /// Appends what the program wrote to `into` and returns how much, 0 when nothing has the
+    /// terminal open any more, or `None` when nothing came in time. Also passes on a new size, and to
+    /// this process's terminal the keyboard settings that the program changed, such as no echo.
+    fn read(reader: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64>;
+    /// Gives this process's terminal back the keyboard settings it had before the program.
+    fn restore(reader: i32) {}
+    fn close(descriptor: i32);
 }
 
 /// Gives `Test` its answers and reads what it received. Use the functions on `Test`.

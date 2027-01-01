@@ -10,6 +10,11 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
 - Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter`.
 - Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
+- Added: `posthog.CrashSteps(client, crash)` makes the `std.Log` records of a single-user program steps of its crash report. Provide it inside `supervise_with_context`. It needs a client with `runtime: .Some(.Client)`.
+- Changed: on macOS and Linux, a program run by `supervise` or `posthog-supervise` has a terminal as its stderr when the supervisor has one. Before, it was always a pipe, so programs turned their colors off. On Windows it still is.
+- Added: on Linux, `supervise` and `posthog-supervise` report an `OutOfMemory` when the kernel kills the whole control group, as Kubernetes asks for by default, if they run as root with `CAP_SYS_RESOURCE`. They then lower their own `oom_score_adj` to -1000, but not that of the program. See "Out of memory" in the README.
+- Fixed: on Linux 5.2 and later, a process that runs out of memory in a control group below the program's no longer counts as a kill of the program.
+- Changed: `posthog.SupervisorServices` includes the new `posthog.Terminal`.
 - Changed: the SDK is built and tested with Blood 0.0.28. It still works with 0.0.27.
 - Docs: why a full queue drops new events and spans, but the oldest log records.
 
@@ -19,6 +24,7 @@ To upgrade:
 - If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
 - Add `posthog.Reporter` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
 - Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
+- If the program provides the services of `supervise` one by one, instead of `posthog.native.Live`, add `posthog.native.Terminal`, or `posthog.Terminal.None` to keep the program's stderr a pipe.
 
 ## 0.14.0 - 2026-12-30
 

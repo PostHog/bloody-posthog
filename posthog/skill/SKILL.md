@@ -119,6 +119,7 @@ Most of the SDK is a layer that the program provides. Where a layer goes decides
 | `posthog.Traces(client)` | sends `std.Log` spans, with `traces` in the config | the same. It can share a `provide` with `Logs` |
 | `posthog.ExceptionSteps(client)` | makes an exception of `std.Log.error`, with the steps of one request | once for each request, in a `provide` of its own inside `Logs` and `Traces` |
 | `posthog.LogExceptions(client)` | the same without steps, or with them in a single-user program | once, in a `provide` of its own, in place of `ExceptionSteps` |
+| `posthog.CrashSteps(client, crash)` | adds `std.Log` records to the crash report of a single-user program | once, in a `provide` of its own inside `LogExceptions` and `supervise_with_context` |
 | `posthog.LogsFor(distinct_id: ..)` | links records and spans to a person and a session | for each request, inside the layers above and around its first span |
 | `posthog.LogSpan(span.context())` | carries a span into forked tasks | around the forks |
 | `posthog.LogsStdio(client, .{})` | sends printed lines to Logs | around the code that prints |
