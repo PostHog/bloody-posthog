@@ -18,6 +18,7 @@ Before that, an agent can read [`SKILL.md`](posthog/skill/SKILL.md) here and fol
 - [`references/api.txt`](posthog/skill/references/api.txt), with every public signature and the functions of the JavaScript loaders;
 - [`references/upgrading.md`](posthog/skill/references/upgrading.md) and the `migrations` folder, with the rule files that `blood rewrite` runs to move a program to a newer version;
 - [a whole program](posthog/skill/references/example-native.md) that CI builds and tests.
+- [the Bloody Mary Bar](example), a demo with everything in the SDK: two servers, a command line and a web page.
 
 ## Install
 
@@ -948,7 +949,7 @@ await pool.call("checkout", token, user);
 
 It makes up to `size` instances (default 8) when they are needed, and further calls wait their turn. After a trap it replaces the instance. The other options are those of `posthogInstance`. An export that a pool runs shuts its client down before it returns, as `checkout` does: a client [kept between calls](#flushing-between-calls) belongs to one instance, so `posthog.web.keep` returns zero in a pool. On Cloudflare Workers, call `await posthogInstance(module)` inside each request handler instead, because one request may not wait for another. Instances share compiled code, not memory. If you use the lower-level `posthogAsync` directly, wrap every export with the same `posthog.wrap` and never allocate or free memory while an export is suspended.
 
-With `posthog.js`, call the exports directly, from a worker. [`example/web`](example/web) is a complete example.
+With `posthog.js`, call the exports directly, from a worker. [`worker.js`](example/page/worker.js) of the [demo](example) does that.
 
 ```js
 let app;

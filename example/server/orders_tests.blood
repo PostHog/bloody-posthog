@@ -1,0 +1,84 @@
+namespace barserver
+
+const GUEST: str = "guest-1"
+
+fn guest() -> posthog.TracingContext { posthog.TracingContext { distinct_id: GUEST, session_id: "0199c3e8-4c7b-7e2e-9f21-2b6d5a1c9e00" } }
+fn order(card: str) -> bar.Order { bar.Order { drink: "classic", spice: 2, note: "ask mary@bar.test", card: card.clone() } }
+
+/// A kitchen that takes every order, or none.
+layer Cook(is_open: bool): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !req.url.starts_with(KITCHEN) { return http.Client.open(req)? }
+        if !is_open { fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "refused" } } }
+        // A path that the PostHog in memory answers with 200.
+        http.Client.open(http.ClientRequest { url: "https://us.i.posthog.com/flags/?v=4", ..req.clone() })?
+    }
+    ..
+}
+
+test "an order is captured for the guest and the bar, without the card and the email address" {
+    provide { posthog.Test, std.Log.Null, std.sys.Stdio.Null, Journal.Memory } {
+        provide { Witness, Cook(true) } {
+            provide { posthog.Redact(bar.secrets()) } {
+                posthog.Test.set_flag(bar.CHECKOUT_FLAG, true)
+                let client = posthog.Client.new(project_token: "phc_test")
+                let answer = place(client, guest(), order("4242"))
+                let _ = client.shutdown()
+                assert answer.status == 200
+                let events = posthog.Test.events_named("Order Placed")
+                assert events.len() == 1 && events[0].distinct_id == GUEST
+                let sent = std.json.encode(events[0].properties)
+                assert !sent.contains("4242") && !sent.contains("mary@bar.test")
+                assert sent.contains("ask [email]") && sent.contains(bar.NAME)
+            }
+        }
+    }
+}
+
+test "a declined card is a warning, and no order" {
+    provide { posthog.Test, std.Log.Null, std.sys.Stdio.Null, Journal.Memory } {
+        provide { Witness, Cook(true) } {
+            let client = posthog.Client.new(project_token: "phc_test")
+            assert place(client, guest(), order("4000")).status == 402
+            let _ = client.shutdown()
+            assert posthog.Test.events_named("Order Placed").is_empty()
+            let errors = posthog.Test.events_named("$$exception")
+            assert errors.len() == 1 && errors[0].property("$$exception_level") == .Some(.Str { value: "warning" })
+        }
+    }
+}
+
+test "a closed kitchen fails the order" {
+    provide { posthog.Test, std.Log.Null, std.sys.Stdio.Null, Journal.Memory } {
+        provide { Witness, Cook(false) } {
+            let client = posthog.Client.new(project_token: "phc_test")
+            assert place(client, guest(), order("4242")).status == 502
+            let _ = client.shutdown()
+            assert posthog.Test.events_named("$$exception").len() == 1
+        }
+    }
+}
+
+test "without PostHog the menu is the plain one and says why" {
+    provide { posthog.Test } {
+        posthog.Test.set_flag(bar.LAYOUT_FLAG, "blue")
+        posthog.Test.respond_with(503)
+        let client = posthog.Client.new(project_token: "phc_test", request_capture_max_retries: 0)
+        let menu = read_menu(client, GUEST)
+        let _ = client.shutdown()
+        assert menu.layout == "control" && menu.columns == 1 && !menu.one_tap && menu.flags_error.is_some()
+        assert !posthog.Test.lost().is_empty()
+    }
+}
+
+test "the layout comes from the flag and its payload" {
+    provide { posthog.Test } {
+        posthog.Test.set_flag(bar.LAYOUT_FLAG, "blue")
+        posthog.Test.set_flag_payload(bar.LAYOUT_FLAG, Layout { columns: 2 })
+        let client = posthog.Client.new(project_token: "phc_test")
+        let menu = read_menu(client, GUEST)
+        let _ = client.shutdown()
+        assert menu.layout == "blue" && menu.columns == 2 && menu.flags_error.is_none()
+        assert posthog.Test.flag_requests() == 1
+    }
+}

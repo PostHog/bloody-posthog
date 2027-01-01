@@ -1,0 +1,13 @@
+namespace barkeep
+
+test "a stamp belongs to the card of the guest" {
+    provide { posthog.Test, std.Log.Null, std.sys.Stdio.Null } {
+        posthog.Test.set_flag(bar.CHECKOUT_FLAG, true)
+        let client = posthog.Client.new(project_token: "phc_test")
+        stamp(client, "guest-1", client.evaluate_flags(posthog.FlagContext.new(STAFF)))
+        let _ = client.shutdown()
+        let events = posthog.Test.events_named("Loyalty Card Stamped")
+        assert events.len() == 1 && events[0].distinct_id == "loyalty-guest-1"
+        assert events[0].property("$$feature/demo-checkout") == .Some(.Bool { value: true })
+    }
+}

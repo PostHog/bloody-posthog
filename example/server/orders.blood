@@ -1,0 +1,123 @@
+namespace barserver
+
+@derive(std.Json)
+pub struct SignIn { pub user: str, pub name: str, pub email: str, pub bar: str }
+
+@derive(std.Json, Show)
+pub struct MenuPage {
+    pub drinks: Vec<bar.Drink>,
+    pub layout: str,
+    pub columns: u64,
+    pub one_tap: bool,
+    /// Why the flags have no values, when they have none.
+    pub flags_error: Option<str>,
+}
+
+/// Names the person and the bar, and links the person's loyalty card, which the staff scans.
+pub fn sign_in(client: posthog.Client, form: SignIn) -> http.Response needs { posthog.Services, std.Log } {
+    let _ = client.capture(
+        posthog.Event.identify(form.user)
+            .with_person_property("name", form.name)
+            .with_person_property("email", form.email)
+            .with_person_property_once("first_bar", form.bar)
+    )
+    let _ = client.capture(posthog.Event.alias(form.user, "loyalty-${form.user}"))
+    let _ = client.capture(
+        posthog.Event.group_identify(bar.GROUP, form.bar).with_distinct_id(form.user).with_group_property("seats", 24u64)
+    )
+    std.Log.info("signed in", [.Str("bar", form.bar)])
+    http.Response.no_content()
+}
+
+pub fn read_menu(client: posthog.Client, user: str) -> MenuPage needs { posthog.Services } {
+    let flags = client.evaluate_flags(
+        posthog.FlagContext.new(user)
+            .with_flag_keys([bar.LAYOUT_FLAG, bar.CHECKOUT_FLAG])
+            .with_person_property("guest", true)
+            .with_group(bar.GROUP, bar.NAME)
+            .with_group_property(bar.GROUP, "seats", 24u64)
+    )
+    let layout = match flags.get_flag(bar.LAYOUT_FLAG) {
+        .Some(.Variant { key }) => key,
+        .Some(.Bool { .. }) | .None => "control",
+    }
+    let columns = if flags.get_flag_payload(bar.LAYOUT_FLAG) is .Some(payload) { columns_of(payload) } else { 1 }
+    // Only the layout is on the event: the order says what the checkout flag was.
+    let _ = client.capture(posthog.Event.new(user, "Menu Viewed").with_flags(flags.only_accessed()))
+    MenuPage {
+        drinks: bar.menu(),
+        layout,
+        columns,
+        one_tap: flags.is_enabled(bar.CHECKOUT_FLAG),
+        flags_error: if flags.error() is .Some(e) { .Some(e.code()) } else { .None },
+    }
+}
+
+@derive(Copy, std.Json)
+struct Layout { columns: u64 = 1 }
+
+fn columns_of(payload: std.json.Value) -> u64 {
+    let layout = std.json.decode<Layout>(std.json.encode(payload)) ?? Layout {}
+    layout.columns
+}
+
+/// Charges the card, has the kitchen make the drink, and captures what came of it.
+pub fn place(client: posthog.Client, tracing: posthog.TracingContext, order: bar.Order) -> http.Response needs { posthog.Services, std.Log } {
+    std.Log.info("order received", [.Str("drink", order.drink), .Uint("spice", order.spice.to_u64())])
+    let flags = client.evaluate_flags(posthog.FlagContext.new(tracing.distinct_id).with_flag_keys([bar.CHECKOUT_FLAG]))
+    let one_tap = flags.is_enabled(bar.CHECKOUT_FLAG)
+    try {
+        let drink = bar.find(order.drink)?
+        bar.charge(order.card)?
+        send_to_kitchen(client, tracing, order)?
+        let cents = bar.price(drink, order.spice)
+        let _ = client.capture(
+            about(posthog.Event.new(tracing.distinct_id, "Order Placed"), tracing, order).with("cents", cents).with_flags(flags)
+        )
+        http.Response.json(200, bar.Receipt { drink: drink.name, cents, one_tap })
+    } catch {
+        e => {
+            let level: posthog.ExceptionLevel = if e is .CardDeclined { .. } { .Warning } else { .Error }
+            let error = about(posthog.Event.exception(e), tracing, order).with_exception_level(level)
+            // The reason differs each time, and it is one issue.
+            if e is .KitchenClosed { .. } { error = error.with_fingerprint("kitchen-closed") }
+            let _ = client.capture(move error)
+            refuse(client, e)
+        },
+    }
+}
+
+/// The card and an email address in the note are on the event here. `main` has the layers that
+/// remove them, also from events that are written later by somebody who does not think of it.
+fn about(move event: posthog.Event, tracing: posthog.TracingContext, order: bar.Order) -> posthog.Event {
+    event.with_tracing(tracing)
+        .with_group(bar.GROUP, bar.NAME)
+        .with("drink", order.drink)
+        .with("spice", order.spice)
+        .with("note", order.note)
+        .with("card", order.card)
+}
+
+fn refuse(client: posthog.Client, error: bar.OrderError) -> http.Response needs { posthog.Services } {
+    let _ = client.set_span_error("the order failed")
+    match error {
+        .NotOnTheMenu { .. } => http.Response.error_json(404, "not_on_the_menu", "We do not serve that."),
+        .CardDeclined { .. } => http.Response.error_json(402, "card_declined", "Your card was declined."),
+        .KitchenClosed { .. } => http.Response.error_json(502, "kitchen_closed", "The kitchen did not answer."),
+    }
+}
+
+/// The kitchen gets the person, the session and the trace in the headers of the request.
+fn send_to_kitchen(client: posthog.Client, tracing: posthog.TracingContext, order: bar.Order) needs { posthog.Services, std.Log } fails { bar.OrderError } {
+    provide {
+        posthog.TracingHeaders(client, context: tracing.clone(), tracing_headers: ["127.0.0.1"], trace_propagation_targets: [KITCHEN])
+    } {
+        std.Log.with_span("kitchen.order", [.Str("otel.kind", "client")]) {
+            let answer = http.Client.execute(http.ClientRequest.post("$KITCHEN/drinks").with_json(order)) catch {
+                http.ClientError.Request { kind, .. } => fail .KitchenClosed { reason: "$kind" },
+                http.ClientError.Response { kind, .. } => fail .KitchenClosed { reason: "$kind" },
+            }
+            if !answer.is_ok() { fail .KitchenClosed { reason: "HTTP ${answer.status}" } }
+        }?
+    }
+}

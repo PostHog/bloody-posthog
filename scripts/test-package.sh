@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the SDK from a Git tag the way a user does, with the README's manifest and first
-# example, and builds the result. Builds example/main.blood and the skill's examples the same way.
+# example, and builds the result. Builds the skill's examples the same way.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,7 +61,6 @@ git -C "$work/sdk" -c tag.gpgsign=false tag "v$version"
 block() { awk -v want="$1" '/^```blood$/ { n++; on = 1; next } /^```$/ { on = 0 } on && n == want' "$root/README.md"; }
 block 1 | sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" > "$work/app/package.blood"
 block 2 > "$work/app/main.blood"
-cp "$root/example/main.blood" "$work/app/example.blood"
 
 cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1
@@ -70,7 +69,7 @@ export BLOOD_PKG_ALLOW_LOCAL=1
 sed -e '/\.Stdio\]$/s/, \.Stdio//' -e '/"tls.io"/d' package.blood > "$work/broken.blood"
 mkdir "$work/broken" && mv "$work/broken.blood" "$work/broken/package.blood"
 # In a workspace, the grants may start at another member's own `http` dependency.
-"$skill/scripts/check-install.sh" "$root/example/web"
+"$skill/scripts/check-install.sh" "$root/example/page"
 if "$skill/scripts/check-install.sh" "$work/broken" > "$work/missing"; then
   echo "check-install.sh accepted a manifest without .Stdio and the tls.io grant" >&2; exit 1
 fi
@@ -137,7 +136,7 @@ fi
 grep -qF 'is at v0.11.0' "$work/missing"
 grep -qF 'references/upgrading.md' "$work/missing"
 ! grep -qF 'Grant {' "$work/missing" || { echo "check-install.sh gave the advice of this version to another one" >&2; exit 1; }
-sed -e '/path: "native"/s/tag: "v[0-9.]*"/tag: "v0.11.0"/' "$root/example/skill-native/package.blood" > "$work/mixed/package.blood"
+sed -e '/path: "native"/s/tag: "v[0-9.]*"/tag: "v0.11.0"/' "$root/skill-examples/native/package.blood" > "$work/mixed/package.blood"
 if "$skill/scripts/check-install.sh" "$work/mixed" > "$work/missing"; then
   echo "check-install.sh accepted posthog.native at another tag than posthog" >&2; exit 1
 fi
@@ -162,7 +161,6 @@ for rules in $(grep -oE 'to-[0-9.]+\.rules' "$root/posthog/skill/references/upgr
   [ -f "$installed/skill/migrations/$rules" ] || { echo "the installed skill has no migrations/$rules, which upgrading.md names" >&2; exit 1; }
 done
 blood build app.main -o "$work/out"
-blood build example.main -o "$work/example"
 env -u POSTHOG_PROJECT_TOKEN "$work/out" 2>&1 | grep -F "no project token"
 # The SDK names the request it could not make, and what to change.
 POSTHOG_PROJECT_TOKEN=phc_test POSTHOG_HOST=http://127.0.0.1:9 POSTHOG_DEBUG=1 "$work/out" > "$work/log" 2>&1
@@ -193,9 +191,9 @@ fi
 grep -qF 'allow_callbacks: ["posthog_web_host"]' "$work/missing"
 
 for name in native web; do
-  cp -R "$root/example/skill-$name" "$work/skill-$name"
+  cp -R "$root/skill-examples/$name" "$work/skill-$name"
   cd "$work/skill-$name"
-  sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/example/skill-$name/package.blood" > package.blood
+  sed "s#https://github.com/PostHog/bloody-posthog.git#file://$work/sdk#" "$root/skill-examples/$name/package.blood" > package.blood
   "$skill/scripts/check-install.sh" .
   blood pkg lock
   blood check
@@ -222,7 +220,6 @@ pub fn main() fails { std.os.Errno } {
     }
 }
 PROGRAM
-rm -f example.blood
 blood pkg lock
 blood check
 echo "installed and ran v$version"

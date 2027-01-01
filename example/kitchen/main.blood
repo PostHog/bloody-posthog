@@ -1,0 +1,135 @@
+/// Makes the drinks. It has no `posthog.native`: `posthog-supervise` runs it and reports its crashes.
+namespace kitchen
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { posthog.Live, std.Log.Null } {
+        provide { posthog.Redact(bar.secrets()) } {
+            // Before `run` starts its task: on Linux a signal ends a program with a thread from before.
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            posthog.run(posthog.Client.new(settings())) { client => open_kitchen(client, signals)? }
+        }
+    }
+}
+
+/// The kitchen knows its guests by their id only, so its events make no profiles of them.
+fn settings() -> posthog.Config needs { std.sys.Env } {
+    let config = bar.config("bar-kitchen", std.sys.Env.var("BAR_RUN_ID") ?? "local")
+    config.defaults = config.defaults.with_option("process_person_profile", false)
+    config
+}
+
+@derive(Copy, Show)
+enum PantryError { OutOfCelery }
+
+fn open_kitchen(client: posthog.Client, signals: std.sys.SignalWatcher) needs { posthog.Services, std.Log, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    // What the program prints goes to Logs as well.
+    provide { posthog.LogsStdio(client, .{ stdout: .None, stderr: .Some(.Info) }) } {
+        provide { Kitchen(client) } {
+            std.sys.Stdio.eprintln("the kitchen is open on http://127.0.0.1:8081")
+            let listener = http.listen(8081)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+    }
+}
+
+layer Kitchen(client: posthog.Client): http.App needs { posthog.Services, std.Log, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/drinks", 0)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let order = req.json<bar.Order>() catch { http.Answered { answer } => return answer }
+        let tracing = posthog.TracingContext.read() { name => req.header(name) }
+        make(client, tracing, order)
+    }
+}
+
+/// One drink, in the trace of the server that ordered it.
+pub fn make(client: posthog.Client, tracing: posthog.TracingContext, order: bar.Order) -> http.Response needs { posthog.Services, std.Log, std.tasks.Tasks } {
+    provide { posthog.Request(client, tracing) } {
+        std.Log.with_span("POST /drinks", [.Str("otel.kind", "server"), .Str("drink", order.drink)]) {
+            let spice = bar.SPICES[order.spice.to_u64()]
+            let ticket = read_ticket(client, order)
+            prepare(client, spice, tracing.distinct_id)
+            check_fridge(client, ticket)
+            pour(client, ticket)
+            std.Log.info("drink served", [.Str("drink", order.drink), .Str("spice", spice)])
+            http.Response.no_content()
+        }
+    }
+}
+
+/// The ticket was printed a moment ago, so its span has times of its own. Returns its ids.
+fn read_ticket(client: posthog.Client, order: bar.Order) -> std.log.SpanContext needs { posthog.Services } {
+    let ticket = posthog.new_span_context()
+    let now = std.sys.Clock.wall()
+    let printed = std.time.Timestamp { ns: now.ns - 20_000_000 }
+    let _ = client.capture_span(
+        posthog.SpanRecord.new("ticket.print", printed, now)
+            .with_context(ticket)
+            .with_kind(.Producer)
+            .with("drink", order.drink)
+            .with_event("paper low", now, posthog.LogAttributes.new().with_float("meters_left", 0.5))
+            .with_status(.Ok)
+    )
+    ticket
+}
+
+/// Two cooks work at the same time, in the span that is open around them.
+fn prepare(client: posthog.Client, spice: str, guest: str) needs { posthog.Services, std.Log, std.tasks.Tasks } {
+    let span = std.Log.span("prepare")
+    defer span.end()
+    provide { posthog.LogSpan(span.context()) } {
+        let _ = all { shake(client, spice), garnish(client, guest) }
+    }
+}
+
+fn shake(client: posthog.Client, spice: str) needs { posthog.Services, std.Log } {
+    std.Log.with_span("shake", [.Str("spice", spice)]) {
+        let _ = client.add_span_event("ice added", [.Uint("cubes", 4)])
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+/// There is never any celery. The drink is served with a pickle, so this is an error of this step
+/// and not of the request.
+fn garnish(client: posthog.Client, guest: str) needs { posthog.Services, std.Log } {
+    std.Log.with_span("garnish") {
+        try { take_celery()? } catch {
+            e => {
+                let _ = client.capture_exception(e, guest)
+                let _ = client.set_span_error("out of celery")
+                std.Log.warn("used a pickle")
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+}
+
+fn take_celery() fails { PantryError } { fail .OutOfCelery }
+
+/// A log record with values that a field of `std.Log` cannot have: a list, and a probe that is broken.
+fn check_fridge(client: posthog.Client, ticket: std.log.SpanContext) needs { posthog.Services } {
+    let probes: Vec<std.json.Value> = [posthog.log_float(4.5), posthog.log_float(std.f64.NAN)]
+    let _ = client.capture_log(
+        posthog.LogRecord.new("fridge checked")
+            .with_level(.Debug)
+            .with("probes", probes)
+            .with_float("door_open_seconds", 1.5)
+            .with_fields([.Bool("needs_ice", true)])
+            .with_trace(ticket)
+    )
+}
+
+/// A span of Blood's `otel` package, linked to the ticket.
+fn pour(client: posthog.Client, ticket: std.log.SpanContext) needs { posthog.Services, std.Log } {
+    let around = std.Log.span("pour")
+    defer around.end()
+    let tracer = otel.Tracer.new(otel.TracerConfig {}) ?? return
+    let parent: Option<otel.TraceContext> = if around.context() is .Some(span) { .Some(otel.TraceContext { span }) } else { .None }
+    let span = tracer.start_now("pour.glass", .Internal, parent)
+    span.set_str("glass", "highball")
+    span.add_link(otel.TraceContext { span: ticket }, [])
+    if span.finish_now() is .Some(done) { let _ = client.capture_span(posthog.otel.record(done)) }
+}

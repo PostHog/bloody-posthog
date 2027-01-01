@@ -2,7 +2,7 @@
 # Writes the two example programs of the skill into its references, as Markdown. A package that
 # is installed leaves out the packages inside it, so the skill carries its examples as text. With
 # --check it fails when a file is not current. scripts/test-package.sh builds and tests the
-# programs themselves, from example/skill-native and example/skill-web.
+# programs themselves, from skill-examples/native and skill-examples/web.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,11 +14,11 @@ write() {
   out=posthog/skill/references/example-$name.md
   new=$(mktemp)
   {
-    printf '# %s\n\n%s\n\nWritten by scripts/examples.sh from `example/skill-%s`, which CI builds.\n' "$title" "$intro" "$name"
+    printf '# %s\n\n%s\n\nWritten by scripts/examples.sh from `skill-examples/%s`, which CI builds.\n' "$title" "$intro" "$name"
     for file in "$@"; do
       case $file in *.js) language=js ;; *) language=blood ;; esac
       printf '\n## %s\n\n```%s\n' "$file" "$language"
-      cat "example/skill-$name/$file"
+      cat "skill-examples/$name/$file"
       printf '```\n'
     done
   } > "$new"

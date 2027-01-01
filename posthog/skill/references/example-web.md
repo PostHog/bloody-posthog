@@ -2,7 +2,7 @@
 
 A module with analytics, feature flags and caught errors, and the JavaScript that loads it.
 
-Written by scripts/examples.sh from `example/skill-web`, which CI builds.
+Written by scripts/examples.sh from `skill-examples/web`, which CI builds.
 
 ## package.blood
 

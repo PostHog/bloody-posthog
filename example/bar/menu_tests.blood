@@ -1,0 +1,12 @@
+namespace bar
+
+test "spice costs extra" { assert price(find("classic")?, 2) == 1000 }
+
+test "a drink that is not on the menu" {
+    let found = try { find("water")? }
+    assert found == .Err(OrderError.NotOnTheMenu { drink: "water" })
+}
+
+test "an email address is hidden and the rest stays" {
+    assert scrub("extra celery, mary@bar.test please") == "extra celery, [email] please"
+}

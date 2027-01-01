@@ -1,0 +1,29 @@
+/// The PostHog settings that the programs share.
+namespace bar
+
+/// `demo-checkout` turns one-tap checkout on.
+pub const CHECKOUT_FLAG: str = "demo-checkout"
+/// `demo-layout` has the variants `control` and `blue`, each with a payload such as `{"columns": 2}`.
+pub const LAYOUT_FLAG: str = "demo-layout"
+
+/// A project can have five group types, so this is a common one: the bar that a person is in.
+pub const GROUP: str = "org"
+pub const NAME: str = "bloody-mary-bar"
+
+/// The names that `posthog.Redact` removes from everything that is sent.
+pub fn secrets() -> Vec<str> { ["card", "email"] }
+
+/// `run_id` tells the runs of the demo apart, on every event, log record and span.
+pub fn config(program: str, run_id: str) -> posthog.Config {
+    let resource = posthog.LogAttributes.new().with("run_id", run_id)
+    posthog.Config {
+        defaults: posthog.Defaults.new().with("run_id", run_id).with("program", program),
+        logs: posthog.LogsConfig { service_name: program.clone(), service_version: "1.0.0", environment: "demo", resource_attributes: resource },
+        traces: .Some(posthog.TracesConfig {}),
+    }
+}
+
+/// Hides what looks like an email address in a text that somebody typed.
+pub fn scrub(text: str) -> str {
+    std.text.join([if word.contains("@") { "[email]" } else { word.clone() } for word in text.split(" ")], " ")
+}

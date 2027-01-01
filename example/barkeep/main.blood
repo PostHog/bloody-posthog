@@ -1,0 +1,85 @@
+/// The command line of the staff: one person on their own computer, so crash reports may name them.
+///
+///     barkeep stamp <guest>   scan a guest's loyalty card
+///     barkeep close           count the till, which is short: a failure that nothing catches
+///     barkeep drop            drop a bottle: a crash, with the steps that led to it
+namespace barkeep
+
+@derive(Copy, Show)
+pub enum ShiftError { TillShort { cents: u64 } }
+
+const STAFF: str = "barkeep-1"
+
+pub fn main() -> u8 fails { ShiftError } {
+    provide { posthog.native.Live, std.Log.Null } {
+        provide { posthog.Redact(bar.secrets()) } {
+            posthog.supervise_with_context(settings()) { crash =>
+                crash.set_user(STAFF)
+                crash.add_step("Shift started")
+                let client = posthog.Client.new(settings())
+                // Read before `run`, which takes the client, so they may not borrow it.
+                let context = posthog.FlagContext.new(STAFF).with_device_id("till-1").with_flag_keys([bar.CHECKOUT_FLAG])
+                let flags = client.evaluate_flags(context).detach()
+                let status = posthog.run(client) { client => work(client, crash, client.attach_flags(flags))? }
+                // The shift is over: what goes wrong from here on is not about this person.
+                crash.clear()
+                status
+            }
+        }
+    }
+}
+
+/// An app on a person's own device: its flags may be limited to clients, and its location counts.
+fn settings() -> posthog.Config needs { std.sys.Env } {
+    posthog.Config {
+        runtime: .Some(.Client),
+        disable_geoip: false,
+        ..bar.config("barkeep", std.sys.Env.var("BAR_RUN_ID") ?? "local")
+    }
+}
+
+fn work(client: posthog.Client, crash: posthog.CrashContext, flags: posthog.FeatureFlagEvaluations) -> u8
+    needs { posthog.Services, std.Log, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ShiftError } {
+    provide { posthog.Request(client, distinct_id: STAFF) } {
+        provide { posthog.CrashSteps(client, crash) } {
+            match std.sys.Env.arg(0) ?? "" {
+                "stamp" => stamp(client, std.sys.Env.arg(1) ?? "guest-1", flags),
+                "close" => count_till()?,
+                "drop" => drop_bottle(),
+                _ => {
+                    std.sys.Stdio.eprintln("usage: barkeep stamp <guest> | close | drop")
+                    return 2
+                },
+            }
+            0
+        }
+    }
+}
+
+/// The card's id belongs to the guest, because the server linked the two with `Event.alias`.
+pub fn stamp(client: posthog.Client, guest: str, flags: posthog.FeatureFlagEvaluations) needs { posthog.Services, std.Log, std.sys.Stdio } {
+    let scanned_at = std.sys.Clock.wall()
+    let stamp_id = (std.Uuid.v7() ?? std.Uuid.nil()).text()
+    std.Log.info("card scanned")
+    let event = posthog.Event.new("loyalty-$guest", "Loyalty Card Stamped")
+        .with("stamps", 1u64)
+        .with_timestamp(scanned_at)
+        // The receipt has the id of the stamp, whatever becomes of the event.
+        .with_uuid(stamp_id)
+        .with_geoip_disabled(true)
+    let is_queued = client.capture(event.with_flags(flags.only([bar.CHECKOUT_FLAG]))).is_queued()
+    client.logger(distinct_id: STAFF, flags: flags.enabled_keys()).info("stamped", [.Str("guest", guest)])
+    std.sys.Stdio.eprintln("stamped the card of $guest: ${if is_queued { stamp_id } else { "not sent" }}")
+}
+
+fn count_till() needs { std.Log } fails { ShiftError } {
+    std.Log.info("till counted", [.Uint("cents", 41_250)])
+    fail .TillShort { cents: 750 }
+}
+
+fn drop_bottle() needs { std.Log } {
+    std.Log.info("bottle taken from the shelf", [.Str("bottle", "tomato juice")])
+    std.Log.warn("hands are wet")
+    let bottles: Vec<str> = ["vodka"]
+    std.Log.info("bottle put back", [.Str("bottle", bottles[1])])
+}

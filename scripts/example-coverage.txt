@@ -1,0 +1,67 @@
+# What is public and not in example/, with the reason. scripts/example-coverage.sh reads the names.
+
+# Part of `Live`, `posthog.native.Live`, `posthog.web.Live` or `posthog.Test`, which the demo provides.
+ActiveSpan.None                      part of a bundle
+BeforeSend.None                      part of a bundle
+Consent                              part of a bundle
+Console                              part of a bundle
+Environment                          part of a bundle
+OsInfo.Files                         part of a bundle
+OsInfo.None                          part of a bundle
+Reporter.Stderr                      part of a bundle
+StackTrace                           part of a bundle
+StackTrace.None                      part of a bundle
+Terminal                             part of a bundle
+Terminal.None                        part of a bundle
+TestControl.Memory                   part of a bundle
+SupervisorServices                   what a function around `supervise` needs, which the demo calls in `main`
+
+# `posthog-instance.js` or `posthog-supervise` calls these for the demo.
+Client.flush_background              called by the loader
+Client.flush_due                     called by the loader
+Client.next_flush_ms                 called by the loader
+Client.start_host_flush              called by the loader
+host                                 called by the loader
+tick                                 for a page with a `Reporter` of its own
+is_capturing                         for a page with a `BeforeSend` of its own
+supervise_program                    called by posthog-supervise, which runs the kitchen
+
+# `run` does this and shuts down.
+Client.with_background_flush         part of `run`
+
+# The demo uses another function of the same group.
+Captured.uuid                        the demo sets the uuid itself
+Event.option                         like Event.property
+Event.with_exception_type            like Event.with_exception_level
+Event.with_name                      for a `BeforeSend` that renames events
+Event.without                        `Redact` does it
+Event.without_option                 like Event.without
+FeatureFlagEvaluations.keys          like enabled_keys
+LogRecord.attribute                  like Event.property
+LogRecord.with_session_id            `Client.logger` does it
+LogRecord.with_span_id               `with_trace` does it
+LogRecord.with_trace_flags           `with_trace` does it
+LogRecord.with_trace_id              `with_trace` does it
+LogRecord.without                    `Redact` does it
+Logger.fatal                         like Logger.info
+Logger.trace                         like Logger.info
+SpanRecord.attribute                 like Event.property
+SpanRecord.kind                      like SpanRecord.name
+SpanRecord.parent_span_id            like SpanRecord.name
+SpanRecord.span_id                   like SpanRecord.name
+SpanRecord.status_message            like SpanRecord.name
+SpanRecord.trace_id                  like SpanRecord.name
+SpanRecord.with_attributes           `posthog.otel.record` does it
+SpanRecord.with_dropped_counts       `posthog.otel.record` does it
+SpanRecord.with_link                 `posthog.otel.record` does it
+SpanRecord.with_name                 for a `BeforeSend` that renames spans
+SpanRecord.with_parent               `posthog.otel.record` does it
+SpanRecord.with_status_message       like SpanRecord.with_status
+SpanRecord.with_trace_state          `posthog.otel.record` does it
+SpanRecord.without                   `Redact` does it
+SpanRecord.without_events            like SpanRecord.without
+Test.event_names                     like Test.events_named
+Test.events                          like Test.events_named
+Test.warnings                        like Test.lost
+TestLog.attribute                    like TestEvent.property
+TestSpan.attribute                   like TestEvent.property

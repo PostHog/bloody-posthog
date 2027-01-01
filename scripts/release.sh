@@ -21,7 +21,7 @@ files="
 posthog/package.blood native/package.blood web/package.blood otel/package.blood posthog/config.blood web/posthog-crash.js
 README.md posthog/README.md native/README.md web/README.md otel/README.md
 posthog/skill/SKILL.md posthog/skill/references/error-tracking.md posthog/skill/references/platforms.md posthog/skill/references/traces.md
-example/skill-native/package.blood example/skill-web/package.blood
+skill-examples/native/package.blood skill-examples/web/package.blood
 posthog/skill/scripts/check-install.sh
 "
 pattern=${old//./\\.}

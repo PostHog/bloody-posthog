@@ -2,7 +2,7 @@
 
 A server or command-line program with analytics, feature flags, caught errors, crash reports, logs and traces, and its tests.
 
-Written by scripts/examples.sh from `example/skill-native`, which CI builds.
+Written by scripts/examples.sh from `skill-examples/native`, which CI builds.
 
 ## package.blood
 
