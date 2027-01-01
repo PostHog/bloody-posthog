@@ -128,6 +128,29 @@ client.with_background_flush() {
 
 It ends with a last flush, unless an outage stopped one just before, and cancels it after `shutdown_timeout_ms`. Events that were not sent stay queued for `shutdown`.
 
+### Stopping a server
+
+Ctrl-C, `docker stop` and Kubernetes end a program with a signal. Unless the program handles it, it ends at once and loses what is queued. Open the signals **before** `run`:
+
+```blood
+pub fn main() fails { std.sys.IoError } {
+    provide { posthog.Live } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        posthog.run(posthog.Client.new()) { client =>
+            let _ = client.capture(posthog.Event.new("user-1", "Server Started"))
+            let _ = std.sys.Signals.wait(signals, .None)?
+        }
+    }
+}
+```
+
+- `run` starts a task that sends in the background. On Linux, a thread that is older than `Signals.open` does not know of it, and the signal still ends the program. On macOS the order does not matter, so **this shows only on Linux**.
+- The same goes for `with_background_flush` and for other tasks that your program starts.
+- With [`supervise`](#stack-traces-and-crashes), open them inside its block.
+- A server of Blood's `http` package takes them as `http.serve_on_signals(listener, signals, ..)`.
+- The program has to be given the time: `shutdown` takes up to `shutdown_timeout_ms`, 30 seconds by default, and `docker stop` kills after 10.
+
 ### Events
 
 | Method | Sets |

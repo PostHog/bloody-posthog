@@ -91,6 +91,32 @@ test "an ELF names its debug symbols" {
     assert mapped_elf(file, aux).is_none()
 }
 
+/// A kernel that has written one more entry of the vector at each read.
+layer SlowKernel(entries: Vec<u64>): std.sys.Fs needs { std.sys.Fs } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let written = std.num.min(reads.fetch_add(1, .Relaxed) * 2, entries.len())
+        for i in 0..written { into.push_u64_le(entries[i]) }
+        into.push_u64_le(0)
+        into.push_u64_le(0)
+        into.len()
+    }
+    ..
+}
+
+test "the auxiliary vector is read until the kernel has written it" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("auxv", "")?
+        let fd = std.sys.Fs.open("auxv", .Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        provide { SlowKernel([33, 0xffff, AT_PHDR, 0xaaaa0040, 4, 56, AT_PHNUM, 9]) } {
+            let vector = read_auxiliary(fd) ?? std.bytes.Bytes.new()
+            assert program_headers(vector) == .Some((0xaaaa0040, 9))
+        }
+        provide { SlowKernel([AT_PHDR, 0xaaaa0040]) } { assert read_auxiliary(fd).is_none() }
+    }
+}
+
 test "the running program has a stack and an image" {
     provide { StackTrace, Dyld, Glibc, std.sys.SystemFs, std.sys.SystemProcess } {
         assert posthog.StackTrace.program_image(std.sys.Process.pid()) == posthog.StackTrace.image()

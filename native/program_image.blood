@@ -47,8 +47,7 @@ priv fn linux_program_image(pid: u32) -> Option<posthog.BinaryImage> needs { std
     defer std.sys.Fs.close(move fd) ?? ()
     let aux = std.sys.Fs.open("/proc/$pid/auxv", .ReadNonBlock) ?? return .None
     defer std.sys.Fs.close(move aux) ?? ()
-    let vector = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(aux, 0, 4096, mut vector) ?? return .None
+    let vector = read_auxiliary(aux) ?? return .None
     let current = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
     defer std.sys.Fs.close(move current) ?? ()
     let file = std.sys.Fs.stat_fd(fd) ?? return .None
@@ -57,13 +56,34 @@ priv fn linux_program_image(pid: u32) -> Option<posthog.BinaryImage> needs { std
     if file.kind != .File || check.file_id() != .Some(id) { return .None }
     let bytes = std.bytes.Bytes.new()
     let _ = std.sys.Fs.read_at(fd, 0, HEADER_LIMIT, mut bytes) ?? return .None
-    // Linux can wake posix_spawn before it fills in the vector. If all we got was AT_NULL,
-    // try once more now that we have read the executable, without delaying a fast exit.
-    if vector.len() == 16 && std.bytes.load_u64_le(vector, 0) == 0 {
+    mapped_elf(bytes, vector)
+}
+
+priv const MAX_READS: u64 = 200_000
+
+/// Linux wakes posix_spawn while it is still writing the vector, one entry after the other. That
+/// takes it microseconds, or milliseconds on a busy machine, so this reads again instead of sleeping.
+priv fn read_auxiliary(aux: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let vector = std.bytes.Bytes.new()
+    for _ in 0..MAX_READS {
         vector.clear()
         let _ = std.sys.Fs.read_at(aux, 0, 4096, mut vector) ?? return .None
+        if program_headers(vector).is_some() { return .Some(vector) }
     }
-    mapped_elf(bytes, vector)
+    .None
+}
+
+/// Where the program headers are and how many, or `None` while either entry is missing.
+priv fn program_headers(vector: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    let count: u64 = 0
+    for i in 0..vector.len() / 16 {
+        let kind = std.bytes.load_u64_le(vector, i * 16)
+        if kind == 0 { break }
+        if kind == AT_PHDR { at = std.bytes.load_u64_le(vector, i * 16 + 8) }
+        if kind == AT_PHNUM { count = std.bytes.load_u64_le(vector, i * 16 + 8) }
+    }
+    if at == 0 || count == 0 { .None } else { .Some((at, count)) }
 }
 
 /// ELF64 little-endian. AT_PHDR is a runtime address; the corresponding segment gives the
@@ -81,15 +101,8 @@ priv fn mapped_elf(bytes: [u8], vector: [u8]) -> Option<posthog.BinaryImage> {
     let count = std.bytes.load_u16_le(bytes, 56).to_u64()
     if std.bytes.load_u16_le(bytes, 54).to_u64() != PROGRAM_HEADER_BYTES || start > bytes.len()
         || count > (bytes.len() - start) / PROGRAM_HEADER_BYTES { return .None }
-    let headers_at: u64 = 0
-    let number: u64 = 0
-    for i in 0..vector.len() / 16 {
-        let kind = std.bytes.load_u64_le(vector, i * 16)
-        if kind == 0 { break }
-        if kind == AT_PHDR { headers_at = std.bytes.load_u64_le(vector, i * 16 + 8) }
-        if kind == AT_PHNUM { number = std.bytes.load_u64_le(vector, i * 16 + 8) }
-    }
-    if headers_at == 0 || number != count { return .None }
+    let (headers_at, number) = program_headers(vector) ?? return .None
+    if number != count { return .None }
     let segments = read_segments(bytes[start..start + count * PROGRAM_HEADER_BYTES])
     let bias = load_bias(segments, headers_at) ?? return .None
     let (first, end) = loaded_range(segments) ?? return .None
