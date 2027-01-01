@@ -136,7 +136,10 @@ BEGIN {
   grant(via ", \"schedule\"", "Clock")
   if (block(package, "Dep", "name: \"tls\"") == "" && !member_has_tls) grant(via ", \"tls\"", "Fs")
   grant(via ", \"tls.io\"", "Fs Net")
-  if (block(package, "Dep", "name: \"otel\"") == "" && !member_has_otel) grant("\"posthog\", \"otel\"", "Clock Env Random")
+  if (block(package, "Dep", "name: \"posthog.otel\"") != "") {
+    dep("posthog.otel", "otel", 0)
+    if (block(package, "Dep", "name: \"otel\"") == "" && !member_has_otel) grant("\"posthog.otel\", \"otel\"", "Clock Env Random")
+  }
   if (bad) { print "then run `blood pkg lock`"; exit 1 }
   print "ok: package.blood installs the PostHog SDK"
 }'

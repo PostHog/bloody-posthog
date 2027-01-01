@@ -1,0 +1,57 @@
+/// Spans of Blood's `otel` package for PostHog's distributed tracing.
+namespace posthog.otel
+
+/// The record of a finished `otel` span, for `posthog.Client.capture_span`. It keeps the ids, the
+/// times, the attributes, the events, the links and the status.
+///
+///     if span.finish_now() is .Some(done) { let _ = client.capture_span(posthog.otel.record(done)) }
+///
+/// `finish` returns `None` for a span that was not sampled. Every span arrives with the scope of the
+/// SDK, not that of the tracer. A program without `otel` needs none of this: `std.Log` spans take
+/// events and a status message from the client, and `posthog.SpanRecord.new` takes times.
+pub fn record(span: otel.SpanData) -> posthog.SpanRecord {
+    let out = posthog.SpanRecord.new(span.name, at(span.start_time_unix_nano), at(span.end_time_unix_nano))
+        .with_context(span.context.span)
+        .with_trace_state(span.context.trace_state.to_header())
+        .with_kind(match span.kind {
+            .Unspecified | .Internal => .Internal,
+            .Server => .Server,
+            .Client => .Client,
+            .Producer => .Producer,
+            .Consumer => .Consumer,
+        })
+        .with_attributes(attributes_of(span.attributes))
+        .with_dropped_counts(span.dropped_attributes_count, span.dropped_events_count, span.dropped_links_count)
+    out = match span.status {
+        .Unset => out,
+        .Ok => out.with_status(.Ok),
+        .Error(message) => out.with_status(.Error, message),
+    }
+    if span.parent_span_id is .Some(id) {
+        out = out.with_parent(std.log.SpanContext { span_id: id, is_remote: span.parent_locality == .Remote, ..span.context.span })
+    }
+    for e in span.events { out = out.with_event(e.name, at(e.time_unix_nano), attributes_of(e.attributes), e.dropped_attributes_count) }
+    for l in span.links { out = out.with_link(l.context.span, attributes_of(l.attributes), l.context.trace_state.to_header(), l.dropped_attributes_count) }
+    out
+}
+
+/// PostHog reads times as signed 64-bit nanoseconds. A later one is the latest that there is.
+priv fn at(ns: u64) -> std.time.Timestamp { std.time.Timestamp { ns: std.num.min(ns, 0x7fff_ffff_ffff_ffff).to_i64() } }
+
+priv fn attributes_of(attributes: Vec<otel.Attribute>) -> posthog.LogAttributes {
+    let out = posthog.LogAttributes.new()
+    for a in attributes {
+        out = match a.value {
+            .Bool(value) => out.with(a.key, value),
+            .Int(value) => out.with(a.key, value),
+            .Float(value) => out.with_float(a.key, value),
+            .Str(value) => out.with(a.key, value),
+            .BoolArray(values) => out.with(a.key, values),
+            .IntArray(values) => out.with(a.key, values),
+            .FloatArray(values) => out.with(a.key, [posthog.log_float(x) for x in values]),
+            .StrArray(values) => out.with(a.key, values),
+            .Bytes(values) => out.with(a.key, values),
+        }
+    }
+    out
+}

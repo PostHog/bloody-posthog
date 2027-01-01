@@ -8,9 +8,6 @@ priv const SESSION_ID_HEADER: str = "X-POSTHOG-SESSION-ID"
 priv const WINDOW_ID_HEADER: str = "X-POSTHOG-WINDOW-ID"
 priv const TRACEPARENT_HEADER: str = "traceparent"
 priv const TRACESTATE_HEADER: str = "tracestate"
-/// What W3C asks everyone to pass on, in characters. Longer entries than the second are the first to go.
-priv const MAX_TRACE_STATE: u64 = 512
-priv const LARGE_TRACE_STATE_ENTRY: u64 = 128
 
 /// The longest id that is taken from a header, in characters.
 priv const MAX_HEADER_ID: u64 = 1_000
@@ -42,25 +39,8 @@ pub fn TracingContext.read(header: str -> Option<str> from { header }) -> Tracin
         distinct_id: header_id(header(DISTINCT_ID_HEADER)),
         session_id: header_id(header(SESSION_ID_HEADER)),
         trace,
-        trace_state: if trace is .Some { trace_state_of(header(TRACESTATE_HEADER) ?? "").to_header() } else { "" },
+        trace_state: if trace is .Some { clean_trace_state(header(TRACESTATE_HEADER) ?? "") } else { "" },
     }
-}
-
-/// The entries of a `tracestate` that may be passed on: none of one that is not valid. When it is
-/// too long, large entries go first, and then the last ones, which are the oldest.
-priv fn trace_state_of(raw: str) -> otel.TraceState {
-    let state = otel.parse_tracestate(raw) ?? return otel.TraceState.empty()
-    while state.wire_len() > MAX_TRACE_STATE {
-        let key = ""
-        let is_large = false
-        for entry in state.entries() {
-            let large = entry.key.len() + 1 + entry.value.len() > LARGE_TRACE_STATE_ENTRY
-            if large || !is_large { key = entry.key.clone() }
-            is_large = is_large || large
-        }
-        state.delete(key)
-    }
-    state
 }
 
 /// An id without control characters and surrounding spaces, and not longer than `MAX_HEADER_ID`.
@@ -82,7 +62,7 @@ priv fn header_id(value: Option<str>) -> str {
 
 /// Links the event to the person and the session of a request, where it has none of its own. An
 /// exception also gets the trace, as `$trace_id` and `$span_id`. Inside a `std.Log` span of the
-/// `Traces`, `Logs` or `LogExceptions` layer it gets that span instead of the one a request came from, but a
+/// `Request` layer it gets that span instead of the one a request came from, but a
 /// span of this program that you pass wins. A `$groupidentify` stays as it is, because it is not
 /// about a person.
 ///
@@ -102,13 +82,13 @@ priv fn put_trace(mut properties: Vec<Entry>, span: std.log.SpanContext) {
 
 /// Gives an exception the ids of the span it happened in. They are a pair, so an event with either
 /// of its own gets none.
-priv fn link_to_trace(c: Client, mut e: Event) {
+priv fn link_to_trace(c: Client, mut e: Event) needs { ActiveSpan } {
     if e.name != "$$exception" || has_entry(e.properties, "$$trace_id") || has_entry(e.properties, "$$span_id") { return }
     if closest_span(c, e.trace) is .Some(span) { put_trace(mut e.properties, span) }
 }
 
 /// `given`, unless it is the span of a caller and this task has one open itself.
-priv fn closest_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+priv fn closest_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { ActiveSpan } {
     if given is .Some(own) && !own.is_remote { return given }
     let open = current_span(c)
     if open is .Some { open } else { given }
@@ -126,6 +106,11 @@ pub struct TracingHeadersConfig {
     /// `https://api.example.com:8443` for that scheme and port only. Both can have a wildcard, as
     /// in `tracing_headers`.
     pub trace_propagation_targets: Vec<str> = [],
+    /// Follows redirects, and decides about the headers again for the host of each. Tracing headers
+    /// that the request has already do not go to another origin either, unless it is listed. Do not provide
+    /// `http.Client.Redirects` as well: outside of this layer, it would take the headers to whatever
+    /// host a redirect leads to.
+    pub redirects: Option<http.RedirectConfig> = .None,
 }
 
 /// Wraps the `http.Client` underneath and adds tracing headers to the requests that the program
@@ -135,7 +120,7 @@ pub struct TracingHeadersConfig {
 ///         http.Client.execute(http.ClientRequest.get("https://orders.internal/v1/orders"))?
 ///     }
 ///
-/// The `traceparent` is the open `std.Log` span of the `Traces`, `Logs` or `LogExceptions` layer, then
+/// The `traceparent` is the open `std.Log` span of the `Request` layer, then
 /// `TracingContext.trace`, then a new trace for each request. One that the request has already
 /// stays. The person and the session replace those that the request has. A request in the trace of
 /// the context also gets `TracingContext.trace_state`, unless it has a `traceparent` already.
@@ -143,24 +128,98 @@ pub struct TracingHeadersConfig {
 /// Hosts that can never match, such as `*.com`, go to `Reporter.warn`, the first time that a client
 /// has any.
 ///
-/// Provide it before `http.Client.Redirects`, so that the host of every redirect is checked too. It
-/// never makes a request fail, does not touch those of the SDK, and does nothing for a client that
-/// is disabled.
-pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, std.sys.Clock, std.sys.Random } {
+/// To follow redirects, set `TracingHeadersConfig.redirects`, so that the host of each is checked
+/// too. It never makes a request fail because of a header, does not touch those of the SDK, and adds
+/// nothing for a client that is disabled.
+pub layer TracingHeaders(client: Client, move config: TracingHeadersConfig): http.Client needs { http.Client, Reporter, ActiveSpan, std.sys.Clock, std.sys.Random } {
     let unusable: Vec<str> = unusable_hosts(config)
 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         warn_unusable_hosts(client, unusable)
-        if traced(client, config, req) is .Some(own) { return http.Client.open(own)? }
-        http.Client.open(req)?
+        // The SDK does not follow redirects of its own requests by itself: see `send`.
+        if is_outside(client) { return http.Client.open(req)? }
+        let .Some(policy) = config.redirects else { return open_traced(client, config, req)? }
+        // The first of the two is the lower one.
+        provide { HeadersOfEachHop(client, config, origins_of([copy_request(req)])), http.Client.Redirects(policy) } { http.Client.open(req)? }
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         warn_unusable_hosts(client, unusable)
-        if !is_tracing(client, config) { return http.Client.execute_all(reqs, max_in_flight) }
-        let all = [traced(client, config, req) ?? copy_request(req) for req in reqs]
-        http.Client.execute_all(all, max_in_flight)
+        if is_outside(client) { return http.Client.execute_all(reqs, max_in_flight) }
+        let .Some(policy) = config.redirects else { return execute_traced(client, config, reqs, max_in_flight) }
+        let origins = origins_of(reqs)
+        if origins.len() < 2 || !reqs.any({ req => has_tracing_headers(req) }) { return follow_all(client, config, policy, origins, reqs, max_in_flight) }
+        // The requests to one origin after those to another, because nothing says which request a
+        // redirect belongs to. Still in the order of the program.
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        let from: u64 = 0
+        while from < reqs.len() {
+            let origin = origin_of(reqs[from])
+            let to = from + 1
+            while to < reqs.len() && origin_of(reqs[to]) == origin { to += 1 }
+            for result in move follow_all(client, config, policy, [origin], reqs[from..to], max_in_flight) { out.push(move result) }
+            from = to
+        }
+        out
     }
     ..
+}
+
+/// Below `http.Client.Redirects`, which sends the request again for each redirect. `asked` is where
+/// the program itself sent something.
+priv layer HeadersOfEachHop(client: Client, config: TracingHeadersConfig, move asked: Vec<str>): http.Client needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_traced(client, config, for_hop(config, asked, req))? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        execute_traced(client, config, [for_hop(config, asked, req) for req in reqs], max_in_flight)
+    }
+    ..
+}
+
+priv fn follow_all(c: Client, config: TracingHeadersConfig, policy: http.RedirectConfig, move asked: Vec<str>, reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>>
+    needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    provide { HeadersOfEachHop(c, config, move asked), http.Client.Redirects(policy) } { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+/// The scheme, the host and the port, or an empty text for what is no URL.
+priv fn origin_of(req: http.ClientRequest) -> str { if (try std.url.parse(req.url)) is .Ok(url) { url.origin() } else { "" } }
+
+priv fn origins_of(reqs: [http.ClientRequest]) -> Vec<str> {
+    let out: Vec<str> = []
+    for req in reqs { if !out.contains(origin_of(req)) { out.push(origin_of(req)) } }
+    out
+}
+
+priv fn has_tracing_headers(req: http.ClientRequest) -> bool {
+    [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER, TRACEPARENT_HEADER, TRACESTATE_HEADER].any({ name => req.headers.contains(name) })
+}
+
+/// The request, without the tracing headers that the program gave it when a redirect leads to an
+/// origin that they are not for.
+priv fn for_hop(config: TracingHeadersConfig, asked: Vec<str>, req: http.ClientRequest) -> http.ClientRequest {
+    let out = copy_request(req)
+    let (host, origin) = if (try std.url.parse(req.url)) is .Ok(url) { (url.host.clone(), url.origin()) } else { ("", "") }
+    if asked.contains(origin) { return out }
+    if !gets_ids(config, host) { for name in [DISTINCT_ID_HEADER, SESSION_ID_HEADER, WINDOW_ID_HEADER] { out.headers.remove(name) } }
+    if !gets_trace(config, host, origin) { for name in [TRACEPARENT_HEADER, TRACESTATE_HEADER] { out.headers.remove(name) } }
+    out
+}
+
+priv fn gets_ids(config: TracingHeadersConfig, host: str) -> bool { config.tracing_headers.any({ allowed => is_host(allowed, host) }) }
+
+priv fn gets_trace(config: TracingHeadersConfig, host: str, origin: str) -> bool {
+    config.trace_propagation_targets.any({ target => is_target(target, host, origin) })
+}
+
+priv fn open_traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> http.OpenedResponse
+    needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } fails { http.ClientError } {
+    if traced(c, config, req) is .Some(own) { return http.Client.open(own)? }
+    http.Client.open(req)?
+}
+
+priv fn execute_traced(c: Client, config: TracingHeadersConfig, reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>>
+    needs { http.Client, ActiveSpan, std.sys.Clock, std.sys.Random } {
+    if !is_tracing(c, config) { return http.Client.execute_all(reqs, max_in_flight) }
+    let all = [traced(c, config, req) ?? copy_request(req) for req in reqs]
+    http.Client.execute_all(all, max_in_flight)
 }
 
 priv fn is_tracing(c: Client, config: TracingHeadersConfig) -> bool {
@@ -168,12 +227,12 @@ priv fn is_tracing(c: Client, config: TracingHeadersConfig) -> bool {
 }
 
 /// The request with its headers, or `None` when it stays as it is.
-priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> Option<http.ClientRequest> needs { std.sys.Clock, std.sys.Random } {
+priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest) -> Option<http.ClientRequest> needs { ActiveSpan, std.sys.Clock, std.sys.Random } {
     if !is_tracing(c, config) { return .None }
     let url = std.url.parse(req.url) ?? return .None
     let origin = url.origin()
-    let ids = config.tracing_headers.any({ host => is_host(host, url.host) })
-    let trace = config.trace_propagation_targets.any({ target => is_target(target, url.host, origin) }) && !req.headers.contains(TRACEPARENT_HEADER)
+    let ids = gets_ids(config, url.host)
+    let trace = gets_trace(config, url.host, origin) && !req.headers.contains(TRACEPARENT_HEADER)
     if !ids && !trace { return .None }
     let out = copy_request(req)
     if ids { set_ids(mut out.headers, config.context) }
@@ -185,10 +244,8 @@ priv fn traced(c: Client, config: TracingHeadersConfig, req: http.ClientRequest)
 priv fn set_trace(mut headers: http.ClientHeaders, span: std.log.SpanContext, context: TracingContext) {
     headers.remove(TRACESTATE_HEADER)
     headers.set(TRACEPARENT_HEADER, span.to_traceparent()) ?? return
-    let .Some(given) = context.trace else { return }
-    if given.trace_id != span.trace_id { return }
-    let state = trace_state_of(context.trace_state)
-    if !state.is_empty() { headers.set(TRACESTATE_HEADER, state.to_header()) ?? () }
+    let state = state_for(span, context)
+    if !state.is_empty() { headers.set(TRACESTATE_HEADER, state) ?? () }
 }
 
 priv fn is_host(allowed: str, host: str) -> bool {
@@ -281,7 +338,7 @@ priv fn is_header_text(value: str) -> bool {
     true
 }
 
-priv fn outgoing_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.sys.Clock, std.sys.Random } {
+priv fn outgoing_span(c: Client, given: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { ActiveSpan, std.sys.Clock, std.sys.Random } {
     let open = current_span(c)
     let .Some(span) = if open is .Some { open } else { given } else { return new_span(.None) }
     // Only the sampled bit has a meaning in the version that is written.

@@ -130,10 +130,10 @@ priv fn push_crash_step(c: CrashContext, move text: std.bytes.Bytes) needs { std
 /// Makes the `info`, `warn` and `error` records of `std.Log` steps of the crash report as well, for a
 /// single-user program with `runtime: .Some(.Client)`. On a server client it adds none, and warns
 /// once, because the records of all requests would mix. Everything still reaches the log
-/// underneath, so provide it inside `LogExceptions` to have both:
+/// underneath, so provide it inside `Request` to have both:
 ///
 ///     fn run_app(client: posthog.Client, crash: posthog.CrashContext) needs { posthog.Services, std.Log, std.sys.Fs } {
-///         provide { posthog.LogExceptions(client) } {
+///         provide { posthog.Request(client, .{}) } {
 ///             provide { posthog.CrashSteps(client, crash) } { serve() }
 ///         }
 ///     }

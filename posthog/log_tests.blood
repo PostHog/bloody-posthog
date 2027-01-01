@@ -17,8 +17,11 @@ priv layer OwnLog: std.Log, Logged {
 
 priv const STEPS: str = "properties/$$exception_steps"
 
+/// A client whose `Request` layers make exceptions and steps of `std.Log`, and send no log records.
+priv fn errors_only() -> Config { Config { logs: LogsConfig { layer_enabled: false }, ..config() } }
+
 priv fn log_checkout(client: Client) needs { std.Log, Services } {
-    provide { ExceptionSteps(client) } {
+    provide { Request(client, .{}) } {
         std.Log.trace("ignored")
         std.Log.debug("cart loaded")
         std.Log.info("checkout started", [.Uint("items", 3), .Str("plan", "pro")])
@@ -29,7 +32,7 @@ priv fn log_checkout(client: Client) needs { std.Log, Services } {
 
 test "an error record is captured with the records before it, and all reach the log below" {
     provide { NoStackFakes, FakeStack, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(errors_only())
         log_checkout(c)
         let _ = c.shutdown()
         assert Logged.lines() == [
@@ -57,12 +60,12 @@ test "an error record is captured with the records before it, and all reach the 
 }
 
 priv fn log_info(client: Client, message: str, fields: [std.log.Field] = []) needs { std.Log, Services } {
-    provide { LogExceptions(client) } { std.Log.info(message, fields) }
+    provide { Request(client, .{}) } { std.Log.info(message, fields) }
 }
 
 test "every exception of the client carries the steps, and other events do not" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
+        let c = Client.new(Config { runtime: .Some(.Client), ..errors_only() })
         let _ = c.capture_exception("before any")
         log_info(c, "one")
         log_info(c, " ")
@@ -81,7 +84,7 @@ test "every exception of the client carries the steps, and other events do not" 
 }
 
 priv fn log_reserved(client: Client) needs { std.Log, Services } {
-    provide { ExceptionSteps(client) } {
+    provide { Request(client, .{}) } {
         let fields: [std.log.Field; 5] = [.Str("$$message", "x"), .Uint("$$timestamp", 1), .Str("$$exception_level", "x"), .Str("$$lib", "x"), .Str("ok", "yes")]
         std.Log.info("kept", fields)
         std.Log.error("Timeout", fields)
@@ -92,7 +95,7 @@ priv fn log_reserved(client: Client) needs { std.Log, Services } {
 
 test "fields never replace what PostHog reserves" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(errors_only())
         log_reserved(c)
         let _ = c.shutdown()
         assert at(0, "batch/0/$STEPS/0/$$message") == "\"kept\"" && at(0, "batch/0/$STEPS/0/$$timestamp") != "1"
@@ -108,7 +111,7 @@ test "fields never replace what PostHog reserves" {
 
 test "steps stay within their budget, the newest last" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
+        let c = Client.new(Config { runtime: .Some(.Client), ..errors_only() })
         for i in 0..2_000u64 { log_info(c, "é$i") }
         log_info(c, std.text.from_utf8_lossy(Vec.filled<u8>(MAX_STEPS_BYTES, 'x')))
         let _ = c.capture_exception("x")
@@ -133,19 +136,17 @@ priv layer HideLogs: BeforeSend needs { std.Log } {
 }
 
 priv fn manual_checkout(client: Client) needs { std.Log, Services } {
-    provide { Logs(client) } {
-        provide { ExceptionSteps(client) } {
-            std.Log.with_span("checkout") {
-                std.Log.info("payment", [.Str("order", "secret")])
-                let _ = client.capture(Event.exception("manual").with("order", "secret"))
-            }
-            let _ = client.capture_log(LogRecord.new("manual").with("order", "secret"))
+    provide { Request(client, .{}) } {
+        std.Log.with_span("checkout") {
+            std.Log.info("payment", [.Str("order", "secret")])
+            let _ = client.capture(Event.exception("manual").with("order", "secret"))
         }
+        let _ = client.capture_log(LogRecord.new("manual").with("order", "secret"))
     }
 }
 
 test "BeforeSend sees the steps and fields, and can remove them" {
-    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, HideLogs, OwnLog, http.Client.Stub(.empty()), Script([]) } {
         let c = Client.new(config())
         log_checkout(c)
         manual_checkout(c)
@@ -154,8 +155,8 @@ test "BeforeSend sees the steps and fields, and can remove them" {
         for i in 0..2u64 {
             assert at(0, "batch/$i/$STEPS") == "absent" && at(0, "batch/$i/properties/order") == "absent"
         }
-        assert bodies(1) == "payment,manual" && !sent(1).contains("secret")
-        let trace = at(1, "$RECORDS/0/traceId")
+        assert bodies(1) == "checkout started,card retried,Payment 51 failed,payment,manual" && !sent(1).contains("secret")
+        let trace = at(1, "$RECORDS/3/traceId")
         assert trace.len() == 34 && at(0, "batch/1/properties/$$trace_id") == trace
     }
 }
@@ -175,7 +176,7 @@ priv layer LoudHttp: http.Client needs { http.Client, std.Log } {
 
 /// Logs an error of the program, then makes the SDK send and report in every way.
 priv fn use_loudly(client: Client) needs { std.Log, Services } {
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         provide { LoudReporter, LoudHttp } {
             std.Log.error("first")
             let _ = client.flush()
@@ -191,7 +192,7 @@ priv fn use_loudly(client: Client) needs { std.Log, Services } {
 
 test "what the SDK's own parts log is passed on and not captured" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([reply(401, ""), ok("{\"results\":{}}"), ok("{\"results\":{}}"), reply(500, "")]) } {
-        let c = Client.new(Config { flush_at: 1, ..config() })
+        let c = Client.new(Config { flush_at: 1, ..errors_only() })
         use_loudly(c)
         assert c.pending() == 0
         assert http.ClientStubCtrl.request_count() == 4
@@ -209,7 +210,7 @@ test "what the SDK's own parts log is passed on and not captured" {
 
 /// Logs one error with a background flush running, and leaves it time to feed itself.
 priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         provide { LoudReporter, LoudHttp } {
             client.with_background_flush() {
                 std.Log.error("first")
@@ -221,8 +222,8 @@ priv fn log_in_background(client: Client) needs { std.Log, Services, std.tasks.T
 
 test "a background flush goes idle although its reporter and HTTP client log errors" {
     let refusals = [reply(401, "") for _ in 0..100u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(Config { flush_at: 1, flush_interval_ms: 20, ..config() })
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { flush_at: 1, flush_interval_ms: 20, ..errors_only() })
         log_in_background(c)
         assert http.ClientStubCtrl.request_count() == 1
         assert c.pending() == 0
@@ -242,7 +243,7 @@ priv layer SlowHttp(sending: std.sync.Channel<bool>, logged: std.sync.Channel<bo
 }
 
 priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged: std.sync.Channel<bool>) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         provide { SlowHttp(sending, logged) } {
             scope {
                 let sender = fork { let _ = client.flush() }
@@ -257,7 +258,7 @@ priv fn log_during_send(client: Client, sending: std.sync.Channel<bool>, logged:
 
 test "an error that another task logs during a send is captured" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(errors_only())
         let _ = c.capture(named("A"))
         let sending = std.sync.Channel.new<bool>(1)
         let logged = std.sync.Channel.new<bool>(1)
@@ -273,7 +274,7 @@ test "an error that another task logs during a send is captured" {
 }
 
 priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         std.tasks.par_for([i for i in 0..200u64], { i =>
             if i % 10 == 0 { std.Log.error("failed $i") } else { std.Log.info("step $i") }
         })
@@ -282,7 +283,7 @@ priv fn log_from_tasks(client: Client) needs { std.Log, Services, std.tasks.Task
 
 test "tasks can log at once" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { runtime: .Some(.Client), ..config() })
+        let c = Client.new(Config { runtime: .Some(.Client), ..errors_only() })
         log_from_tasks(c)
         assert c.pending() == 20
         let _ = c.capture_exception("last")
@@ -294,7 +295,7 @@ test "tasks can log at once" {
 
 test "a disabled client only passes records on" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { project_token: "", ..config() })
+        let c = Client.new(Config { project_token: "", ..errors_only() })
         log_checkout(c)
         let _ = c.shutdown()
         assert Logged.lines().len() == 4
@@ -308,13 +309,13 @@ priv layer LogsTime: std.sys.Clock needs { std.sys.Clock, std.Log } {
 }
 
 priv fn capture_with_logging_clock(client: Client) -> Captured needs { std.Log, Services } {
-    provide { LogExceptions(client) } { provide { LogsTime } { client.capture(named("A")) } }
+    provide { Request(client, .{}) } { provide { LogsTime } { client.capture(named("A")) } }
 }
 
 @timeout(ms: 10_000)
 test "a clock may log while the client reads it" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { flush_at: 1, ..config() })
+        let c = Client.new(Config { flush_at: 1, ..errors_only() })
         assert capture_with_logging_clock(c).is_queued()
         assert names(0) == "A"
         let _ = c.shutdown()
@@ -322,7 +323,7 @@ test "a clock may log while the client reads it" {
 }
 
 priv fn server_errors(client: Client) needs { std.Log, Services } {
-    provide { LogExceptions(client) } {
+    provide { Request(client, .{}) } {
         std.Log.info("a previous request")
         std.Log.warn("another request")
         std.Log.error("logged")
@@ -330,19 +331,19 @@ priv fn server_errors(client: Client) needs { std.Log, Services } {
     }
 }
 
-test "server LogExceptions captures errors but never keeps unscoped steps" {
+test "without log_exceptions a request makes no exception of an error, and keeps no steps" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(Config { log_exceptions: false, ..errors_only() })
         server_errors(c)
         let _ = c.shutdown()
-        assert names(0) == "$$exception,$$exception"
-        assert at(0, "batch/0/$STEPS") == "absent" && at(0, "batch/1/$STEPS") == "absent"
+        assert names(0) == "$$exception"
+        assert at(0, "batch/0/properties/$$exception_list/0/value") == "\"caught\"" && at(0, "batch/0/$STEPS") == "absent"
         assert Logged.lines().len() == 3
     }
 }
 
 priv fn request_steps(client: Client, other: Client) needs { Services, std.Log, std.tasks.Tasks } {
-    provide { ExceptionSteps(client) } {
+    provide { Request(client, .{}) } {
         std.Log.info("parent")
         scope {
             let child = fork {
@@ -356,14 +357,14 @@ priv fn request_steps(client: Client, other: Client) needs { Services, std.Log, 
         let _ = client.capture(Event.exception("own").with("$$exception_steps", json("[]")))
         let _ = other.capture_exception("another client")
     }
-    provide { ExceptionSteps(client) } { let _ = client.capture_exception("next request") }
+    provide { Request(client, .{}) } { let _ = client.capture_exception("next request") }
     let _ = client.capture_exception("outside")
 }
 
-test "ExceptionSteps shares snapshots with child tasks but not later requests or other clients" {
+test "a request shares its steps with child tasks but not with later requests or other clients" {
     provide { Fakes, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
-        let other = Client.new(config())
+        let c = Client.new(errors_only())
+        let other = Client.new(errors_only())
         request_steps(c, other)
         let _ = c.shutdown()
         let _ = other.shutdown()
@@ -380,23 +381,21 @@ test "ExceptionSteps shares snapshots with child tasks but not later requests or
 }
 
 priv fn nested_steps(client: Client) needs { Services, std.Log } {
-    provide { LogExceptions(client) } {
-        provide { ExceptionSteps(client) } {
-            std.Log.info("outer")
-            provide { ExceptionSteps(client) } {
-                let _ = client.capture_exception("empty")
-                std.Log.error("empty too")
-                std.Log.info("inner")
-                std.Log.error("inside")
-            }
-            let _ = client.capture_exception("restored")
+    provide { Request(client, .{}) } {
+        std.Log.info("outer")
+        provide { Request(client, .{}) } {
+            let _ = client.capture_exception("empty")
+            std.Log.error("empty too")
+            std.Log.info("inner")
+            std.Log.error("inside")
         }
+        let _ = client.capture_exception("restored")
     }
 }
 
-test "nested ExceptionSteps isolates even an empty scope and forwards each record once" {
+test "a request inside another keeps its own steps, also without any, and forwards each record once" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(errors_only())
         nested_steps(c)
         let _ = c.shutdown()
         assert names(0) == "$$exception,$$exception,$$exception,$$exception"
@@ -412,14 +411,14 @@ priv fn overlapping_steps(client: Client) needs { Services, std.Log, std.tasks.T
     let second = std.sync.Channel.new<bool>(1)
     scope {
         let task = fork {
-            provide { ExceptionSteps(client) } {
+            provide { Request(client, .{}) } {
                 std.Log.info("first")
                 let _ = first.send(true)
                 assert second.recv_timeout(5_000_000_000).is_ok()
                 let _ = client.capture_exception("first request")
             }
         }
-        provide { ExceptionSteps(client) } {
+        provide { Request(client, .{}) } {
             assert first.recv_timeout(5_000_000_000).is_ok()
             std.Log.info("second")
             std.Log.error("second request")
@@ -433,7 +432,7 @@ priv fn overlapping_steps(client: Client) needs { Services, std.Log, std.tasks.T
 
 test "overlapping requests on one client never share steps" {
     provide { Fakes, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(errors_only())
         overlapping_steps(c)
         let _ = c.shutdown()
         assert names(0) == "$$exception,$$exception"

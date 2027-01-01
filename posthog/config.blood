@@ -59,8 +59,12 @@ pub struct Config {
     /// Log records: what they say about the program, and how they are sent.
     pub logs: LogsConfig = LogsConfig {},
     /// Distributed tracing, which is off without it. `.Some(posthog.TracesConfig {})` turns it on
-    /// for the `Traces` layer and `Client.capture_span`.
+    /// for the `Request` layer and `Client.capture_span`.
     pub traces: Option<TracesConfig> = .None,
+    /// Whether the `Request` layer makes an exception of each `std.Log.error`, and keeps the
+    /// `info` and `warn` records as the steps of exceptions. `Client.capture_exception` works
+    /// without it.
+    pub log_exceptions: bool = true,
     /// Reports every request and its answer to `Reporter.debug`, which writes them to stderr.
     /// `POSTHOG_DEBUG=1` in the environment does the same without a new build.
     pub debug: bool = false,
@@ -83,7 +87,10 @@ pub struct LogsConfig {
     /// What else describes the program, such as its region. `service_name`, `service_version`,
     /// `environment` and the SDK's own attributes win over the same keys here.
     pub resource_attributes: LogAttributes = LogAttributes.new(),
-    /// The least severe `std.Log` record that the `Logs` layer sends. `Client.capture_log` and
+    /// Whether the `Request` layer sends the records of `std.Log`. `Client.capture_log` and
+    /// `Client.logger` send without it.
+    pub layer_enabled: bool = true,
+    /// The least severe `std.Log` record that the `Request` layer sends. `Client.capture_log` and
     /// `Client.logger` send every level.
     pub layer_min_level: LogLevel = .Info,
     /// Queued records that trigger a flush.
@@ -125,7 +132,7 @@ pub struct TracesConfig {
     /// The most spans in one request, and the queued spans that trigger a flush. At most
     /// `max_queue_size`.
     pub max_export_batch_size: u64 = 512,
-    /// Spans of the `Traces` layer that are open at the same time. More are not sent.
+    /// Spans of the `Request` layer that are open at the same time. More are not sent.
     pub max_live_spans: u64 = 10_000,
     /// The age from which an open span makes room for a new one, once `max_live_spans` are open.
     pub max_span_age_ms: u64 = 3_600_000,

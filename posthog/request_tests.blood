@@ -1,0 +1,544 @@
+/// The `Request` layer, alone and among the layers that it takes the place of.
+namespace posthog
+
+priv fn traced_client() -> Client needs { Reporter, std.sys.Env } {
+    Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig {}))
+}
+
+priv fn a_caller() -> std.log.SpanContext fails { NotFound } {
+    std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+}
+
+/// A span with a forked task inside, which opens a span and captures an exception.
+priv fn serve_one(c: Client, user: str, trace: Option<std.log.SpanContext>) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, distinct_id: user.clone(), session_id: "s-$user", trace: trace) } {
+        std.Log.with_span("GET /", [.Str("otel.kind", "server")]) {
+            std.Log.info("began $user", [.Str("step_of", user)])
+            scope {
+                let task = fork {
+                    std.Log.info("forked $user")
+                    std.Log.with_span("db $user") { std.Log.info("queried $user") }
+                    let _ = c.capture_exception("caught $user", user)
+                }
+                std.tasks.Task.join_ok(move task)
+            }
+            std.Log.error("failed $user")
+        }
+    }
+}
+
+test "one layer links logs, spans and exceptions of a request, also in its tasks, and apart from other requests" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        std.tasks.par_for([i for i in 0..20u64], { i => serve_one(c, "u$i", .None) })
+        assert c.shutdown().is_complete()
+        let (spans, logs, errors) = (Test.spans(), Test.logs(), Test.events_named("$$exception"))
+        assert spans.len() == 40 && logs.len() == 80 && errors.len() == 40
+        for i in 0..20u64 {
+            let user = text_value("u$i")
+            let mine = spans.filter({ s => s.attribute(DISTINCT_ID) == .Some(user.clone()) })
+            assert mine.len() == 2
+            let (db, top) = (mine[0].clone(), mine[1].clone())
+            assert top.name == "GET /" && top.kind == "server" && top.parent_span_id == "" && top.attribute(SESSION_ID) == .Some(text_value("s-u$i"))
+            assert db.name == "db u$i" && db.parent_span_id == top.span_id && db.trace_id == top.trace_id
+            for (text, span) in [("began", top.clone()), ("forked", top.clone()), ("queried", db.clone()), ("failed", top.clone())] {
+                let found = logs.filter({ l => l.body == "$text u$i" })
+                assert found.len() == 1 && found[0].span_id == span.span_id && found[0].trace_id == top.trace_id
+                assert found[0].attribute(DISTINCT_ID) == .Some(user.clone()) && found[0].attribute(SESSION_ID) == .Some(text_value("s-u$i"))
+            }
+            let failures = errors.filter({ e => e.distinct_id == "u$i" })
+            assert failures.len() == 2
+            for e in failures {
+                assert e.property("$$trace_id") == .Some(text_value(top.trace_id)) && e.property("$$span_id") == .Some(text_value(top.span_id))
+                let steps = std.json.encode(e.property("$$exception_steps").unwrap_or(.Null))
+                assert steps.contains("began u$i\"") && steps.contains("queried u$i\"") && steps.contains("\"step_of\":\"u$i\"")
+                assert steps.split("\"$$message\"").len() == 4
+            }
+        }
+    }
+}
+
+test "a request continues the trace of its caller, not that of a span around it" {
+    provide { Test, std.Log.Null } {
+        let caller = a_caller()?
+        let c = traced_client()
+        inside_a_loop(c, caller)
+        assert c.shutdown().is_complete()
+        let trace = caller.trace_id.to_hex()
+        let (spans, logs, errors) = (Test.spans(), Test.logs(), Test.events_named("$$exception"))
+        let top = spans.filter({ s => s.name == "GET /" })[0].clone()
+        assert top.trace_id == trace && top.parent_span_id == caller.span_id.to_hex()
+        // Before the first span the caller's is the closest, in the request and in its tasks.
+        for body in ["early", "early task"] {
+            let found = logs.filter({ l => l.body == body })
+            assert found[0].trace_id == trace && found[0].span_id == caller.span_id.to_hex()
+        }
+        assert errors[0].property("$$trace_id") == .Some(text_value(trace))
+        let after = logs.filter({ l => l.body == "after" })[0].clone()
+        let around = spans.filter({ s => s.name == "loop" })[0].clone()
+        assert after.trace_id == around.trace_id && after.trace_id != trace && after.attribute(DISTINCT_ID).is_none()
+    }
+}
+
+priv fn inside_a_loop(c: Client, caller: std.log.SpanContext) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, .{}) } {
+        std.Log.with_span("loop") {
+            early(c, caller)
+            std.Log.info("after")
+        }
+    }
+}
+
+priv fn early(c: Client, caller: std.log.SpanContext) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, distinct_id: "user-1", trace: .Some(caller)) } {
+        std.Log.info("early")
+        let _ = c.capture_exception("early")
+        scope {
+            let task = fork { std.Log.info("early task") }
+            std.tasks.Task.join_ok(move task)
+        }
+        std.Log.with_span("GET /") {}
+    }
+}
+
+/// A request inside the one of the whole program.
+priv fn among_others(c: Client) needs { Services, std.Log } {
+    provide { Request(c, .{}) } {
+        provide { Request(c, distinct_id: "user-1", session_id: "s-1", trace: std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), trace_state: "vendor=abc") } {
+            std.Log.with_span("outside") { std.Log.info("one"); std.Log.error("two") }
+            std.Log.with_span("inside") { std.Log.info("three"); std.Log.error("four") }
+        }
+    }
+}
+
+test "nothing arrives twice from a request inside the one of the whole program" {
+    provide { Test, OwnLog } {
+        let c = traced_client()
+        among_others(c)
+        assert c.shutdown().is_complete()
+        assert [l.body.clone() for l in Test.logs()] == ["one", "two", "three", "four"]
+        assert [s.name.clone() for s in Test.spans()] == ["outside", "inside"]
+        for s in Test.spans() {
+            assert s.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && s.attribute(SESSION_ID) == .Some(text_value("s-1"))
+            assert s.trace_state == "vendor=abc" && s.trace_id == a_caller()?.trace_id.to_hex()
+        }
+        for l in Test.logs() { assert l.attribute(DISTINCT_ID) == .Some(text_value("user-1")) && l.attribute(SESSION_ID) == .Some(text_value("s-1")) }
+        let errors = Test.events_named("$$exception")
+        assert errors.len() == 2
+        for e in errors { assert e.distinct_id == "user-1" && std.json.encode(e.property("$$exception_steps").unwrap_or(.Null)).contains("\"one\"") }
+        assert Logged.lines() == ["info  one 0", "error  two 0", "info  three 0", "error  four 0"]
+    }
+}
+
+test "the program's own log keeps its spans and gets what the program wrote" {
+    provide { Fakes, SpanLog, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(traces_config())
+        request_for_log(c)
+        let _ = c.shutdown()
+        let spans = spans_of(trace_requests()[0])
+        assert spans.len() == 1 && spans[0].span_id.starts_with("00000000") && spans[0].attribute(DISTINCT_ID).is_some()
+        assert Logged.lines().any({ l => l == "end ${spans[0].span_id}" }) && !Logged.lines().any({ l => l.contains("user-1") })
+    }
+}
+
+priv fn request_for_log(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "user-1") } { std.Log.with_span("job") { std.Log.info("a") } }
+}
+
+test "without traces the records and exceptions of a request still share ids, and nothing warns" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" })
+        serve_one(c, "u", .None)
+        assert c.shutdown().is_complete()
+        let logs = Test.logs()
+        assert Test.spans().is_empty() && Test.warnings().is_empty() && logs.len() == 4 && !logs[0].trace_id.is_empty()
+        for l in logs { assert l.trace_id == logs[0].trace_id }
+        assert Test.events_named("$$exception")[0].property("$$trace_id") == .Some(text_value(logs[0].trace_id))
+    }
+}
+
+test "a request of a disabled client sends nothing, and its log still gets everything" {
+    provide { Test, OwnLog } {
+        let c = Client.new(project_token: "phc_test", disabled: true, traces: .Some(TracesConfig {}))
+        request_for_log(c)
+        let _ = c.shutdown()
+        assert Test.logs().is_empty() && Test.spans().is_empty() && Logged.lines() == ["info  a 0"]
+    }
+}
+
+priv fn some_of_it(c: Client) -> bool needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "user-1") } {
+        std.Log.with_span("job") {
+            std.Log.info("a step")
+            std.Log.error("failed")
+            let _ = c.capture_log(LogRecord.new("own"))
+            let _ = c.capture_exception("caught", "user-1")
+        }
+        std.Log.enabled(.Error, "")
+    }
+}
+
+test "the config says which parts of a request are sent" {
+    for (logs, errors, traces) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false), (false, false, false)] {
+        provide { Test, std.Log.Null } {
+            let c = Client.new(
+                project_token: "phc_test", log_exceptions: errors, logs: LogsConfig { service_name: "shop", layer_enabled: logs },
+                traces: if traces { .Some(TracesConfig {}) } else { .None },
+            )
+            // With nothing to do, the layer does not ask for records that the log underneath refuses.
+            assert some_of_it(c) == (logs || errors || traces)
+            assert c.shutdown().is_complete()
+            assert [l.body.clone() for l in Test.logs()] == (if logs { ["a step", "failed", "own"] } else { ["own"] })
+            assert Test.spans().len() == (if traces { 1 } else { 0 })
+            let found = Test.events_named("$$exception")
+            assert found.len() == (if errors { 2 } else { 1 })
+            // What the program captures itself is always sent, with steps only when the layer keeps them.
+            assert found[found.len() - 1].property("$$exception_steps").is_some() == errors
+        }
+    }
+}
+
+priv fn call_from_task(c: Client, caller: std.log.SpanContext) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, trace: .Some(caller)) } { std.Log.with_span("GET /") { orders_task(c) } }
+}
+
+/// A function of its own: Blood does not link a `provide` around a fork inside the block of a span.
+priv fn orders_task(c: Client) needs { Services, std.tasks.Tasks } {
+    provide { TracingHeaders(c, trace_propagation_targets: ["orders.example.com"]) } {
+        scope {
+            let task = fork { get_orders(); c.add_span_event("asked") }
+            assert std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn get_orders() needs { http.Client } {
+    let _ = http.Client.execute(http.ClientRequest.get("https://orders.example.com/")) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return
+    }
+}
+
+test "a request that a task sends has the span of the request, and the task can add to it" {
+    provide { Fakes, std.Log.Null, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
+        let caller = a_caller()?
+        let c = Client.new(traces_config())
+        call_from_task(c, caller)
+        let _ = c.shutdown()
+        let span = spans_of(trace_requests()[0])[0].clone()
+        assert header(0, "traceparent") == "00-${span.trace_id}-${span.span_id}-01" && span.events.len() == 1
+    }
+}
+
+priv fn task_in_span(c: Client) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, .{}) } {
+        let span = std.Log.span("request")
+        provide { LogSpan(span.context()) } {
+            scope {
+                let task = fork { let _ = c.capture_exception("in a task") }
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+        span.end()
+    }
+}
+
+test "LogSpan gives the exceptions of a forked task its span" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        task_in_span(c)
+        let _ = c.shutdown()
+        let e = Test.events_named("$$exception")[0].clone()
+        assert e.property("$$span_id") == .Some(text_value(Test.spans()[0].span_id))
+    }
+}
+
+priv fn redacted_request(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "user-1") } {
+        std.Log.with_span("job", [.Str("email", "a@example.com"), .Str("ok", "span")]) {
+            let nested = json(r#"{"email":"a@example.com"}"#)
+            let _ = c.capture_log(LogRecord.new("nested").with("$$exception_list", nested))
+            let linked = LogAttributes.new().with("email", "a@example.com").with("ok", "link")
+            let _ = c.capture_span(SpanRecord.new("nested", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }).with("$$exception_list", nested).with_link(new_span_context(), linked))
+            let _ = c.capture(Event.new("user-1", "$$exception").with("$$exception_list", json(r#"[{"type":"Own","value":"v","email":"a@example.com","more":{"value":"secret","type":"t"},"mechanism":{"handled":true,"value":"secret"}}]"#)))
+            let _ = c.capture(named("Nested").with("$$exception_list", nested))
+            let _ = c.add_span_event("sent", [.Str("email", "a@example.com"), .Str("ok", "event")])
+            std.Log.info("a step", [.Str("email", "a@example.com"), .Str("ok", "step")])
+            std.Log.error("failed", [.Str("email", "a@example.com"), .Str("value", "secret")])
+        }
+        let list: Vec<std.json.Value> = [json(r#"{"email":"a@example.com","ok":["in a list"]}"#)]
+        let _ = c.capture(named("E").with("email", "a@example.com").with("list", list).with("Email", "kept").with_person_property("email", "a@example.com").with_person_property("ok", "person"))
+    }
+}
+
+test "Redact removes what it names from everything that is sent" {
+    provide { Test, std.Log.Null } {
+        provide { Redact(["email", "value"]) } {
+            let c = traced_client()
+            redacted_request(c)
+            assert c.shutdown().is_complete()
+        }
+        let (e, error, span) = (Test.events_named("E")[0].clone(), Test.events_named("$$exception")[1].clone(), Test.spans()[1].clone())
+        assert e.property("list") == .Some(json(r#"[{"ok":["in a list"]}]"#)) && e.property("$$set") == .Some(json(r#"{"ok":"person"}"#)) && e.property("Email").is_some()
+        let list = std.json.encode(error.property("$$exception_list").unwrap_or(.Null))
+        assert list.contains("\"value\":\"failed\"") && error.property("value").is_none()
+        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_list").unwrap_or(.Null)) == r#"[{"type":"Own","value":"v","more":{"type":"t"},"mechanism":{"handled":true}}]"#
+        let steps = std.json.encode(error.property("$$exception_steps").unwrap_or(.Null))
+        assert steps.contains("\"ok\":\"step\"")
+        assert std.json.encode(span.events[0].attributes) == r#"{"ok":"event"}"# && span.attribute("ok").is_some()
+        assert std.json.encode(Test.spans()[0].links[0].attributes) == r#"{"ok":"link"}"#
+        for part in ["${e.properties}", "${error.properties}", "${Test.spans()}", "${Test.logs()}", "${Test.events()}"] { assert !part.contains("a@example.com") && !part.contains("secret") }
+    }
+}
+
+test "a program on one person's device keeps each step once" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", runtime: .Some(.Client), logs: LogsConfig { service_name: "shop" })
+        among_others(c)
+        let _ = c.shutdown()
+        let steps = std.json.encode(Test.events_named("$$exception")[1].property("$$exception_steps").unwrap_or(.Null))
+        assert steps.split("\"$$message\"").len() == 3
+    }
+}
+
+/// Lets the log records and the spans through as they are.
+priv layer OnlyEvents: BeforeSend needs { BeforeSend } {
+    fn before_send(move event: Event) -> Option<Event> { .Some(event.without("email")) }
+    ..
+}
+
+test "a BeforeSend layer that ends with `..` passes on the rest" {
+    provide { Test, std.Log.Null } {
+        provide { OnlyEvents } {
+            let c = traced_client()
+            redacted_request(c)
+            let _ = c.shutdown()
+        }
+        assert Test.events_named("E")[0].property("email").is_none()
+        assert Test.logs().any({ l => l.attribute("email").is_some() }) && Test.spans().any({ s => s.attribute("email").is_some() })
+    }
+}
+
+priv fn request_with_state(c: Client, tracing: TracingContext) needs { Services, std.Log, std.tasks.Tasks } {
+    provide { Request(c, tracing) } {
+        let _ = c.capture_span(SpanRecord.new("early", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }))
+        scope {
+            let task = fork { std.Log.with_span("task") {} }
+            std.tasks.Task.join_ok(move task)
+        }
+        std.Log.with_span("GET /") {
+            std.Log.with_span("db") {}
+            let _ = c.capture_span(SpanRecord.new("read", std.time.Timestamp { ns: 1 }, std.time.Timestamp { ns: 2 }))
+        }
+        // In a trace of its own.
+        std.Log.span_at(.Info, "", .Some(new_span_context()), "other").end()
+    }
+}
+
+test "the spans of a request have the tracestate of its caller" {
+    provide { Test, std.Log.Null } {
+        let trace = a_caller()?
+        let c = traced_client()
+        request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
+        let _ = c.shutdown()
+        assert ["${s.name}:${s.trace_state}" for s in Test.spans()] == ["early:vendor=abc", "task:vendor=abc", "db:vendor=abc", "read:vendor=abc", "GET /:vendor=abc", "other:"]
+    }
+}
+
+priv layer HideState: BeforeSend needs { BeforeSend } {
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { .Some(span.with_trace_state("")) }
+    ..
+}
+
+test "a BeforeSend layer can remove the tracestate" {
+    provide { Test, std.Log.Null } {
+        provide { HideState } {
+            let trace = a_caller()?
+            let c = traced_client()
+            request_with_state(c, TracingContext { trace: .Some(trace), trace_state: "vendor=abc" })
+            let _ = c.shutdown()
+        }
+        for s in Test.spans() { assert s.trace_state == "" }
+    }
+}
+
+priv fn call_itself(c: Client) needs { Services, std.Log } {
+    provide { Request(c, .{}) } {
+        let sending = std.Log.span("send")
+        // As the `traceparent` header brings it to the same program.
+        let caller: Option<std.log.SpanContext> = if sending.context() is .Some(ctx) { std.log.SpanContext.parse_traceparent(ctx.to_traceparent()) } else { .None }
+        receive(c, caller)
+        sending.end()
+    }
+}
+
+priv fn receive(c: Client, caller: Option<std.log.SpanContext>) needs { Services, std.Log } {
+    provide { Request(c, trace: caller) } { assert caller.is_some() && !c.add_span_event("early") && !c.set_span_error("early") }
+}
+
+test "a request of the program to itself does not change the span that sent it" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        call_itself(c)
+        let _ = c.shutdown()
+        assert Test.spans().len() == 1 && Test.spans()[0].events.is_empty() && Test.spans()[0].status == "unset"
+    }
+}
+
+priv fn too_many(c: Client, is_kept: bool) needs { Services, std.Log } {
+    provide { Request(c, .{}) } {
+        provide { Request(c, distinct_id: "user-1") } {
+            let one = std.Log.span("one")
+            // `SpanLog` makes the id of the length.
+            let two = std.Log.span("second")
+            assert one.is_active() && two.is_active() == is_kept
+            two.end()
+            one.end()
+        }
+    }
+}
+
+test "a span without room is lost once, however many layers there are" {
+    provide { Test, std.Log.Null } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_live_spans: 1 }))
+        too_many(c, false)
+        let _ = c.shutdown()
+        assert Test.lost_spans() == [SpanLoss { count: 1, reason: .TooManyOpenSpans }] && Test.spans().len() == 1
+    }
+}
+
+test "a span without room that the log underneath keeps is lost once too" {
+    provide { Test, SpanLog } {
+        let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: .Some(TracesConfig { max_live_spans: 1 }))
+        too_many(c, true)
+        let _ = c.shutdown()
+        assert Test.lost_spans() == [SpanLoss { count: 1, reason: .TooManyOpenSpans }] && Test.spans().len() == 1
+    }
+}
+
+priv fn request_in_request(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "outer", session_id: "s-outer") } { inner_request(c) }
+}
+
+priv fn inner_request(c: Client) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "inner", session_id: "s-inner") } {
+        std.Log.with_span("inner") { std.Log.info("inner") }
+        std.Log.with_span("named", [.Str("posthogDistinctId", "own")]) {}
+    }
+}
+
+test "of two requests the inner one says whom a span and a record are about" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        request_in_request(c)
+        let _ = c.shutdown()
+        assert Test.logs().len() == 1 && Test.logs()[0].attribute(DISTINCT_ID) == .Some(text_value("inner"))
+        let spans = Test.spans()
+        assert spans[0].attribute(DISTINCT_ID) == .Some(text_value("inner")) && spans[0].attribute(SESSION_ID) == .Some(text_value("s-inner"))
+        assert spans[1].attribute(DISTINCT_ID) == .Some(text_value("own"))
+    }
+}
+
+priv fn capture_with_outer(a: Client, b: Client) needs { Services, std.Log } {
+    provide { Request(a, distinct_id: "user-1") } {
+        std.Log.info("a step")
+        capture_inside(a, b)
+    }
+}
+
+priv fn capture_inside(a: Client, b: Client) needs { Services, std.Log } {
+    provide { Request(b, distinct_id: "user-1") } { let _ = a.capture_exception("caught") }
+}
+
+test "an exception gets the steps of its own client, also inside the request of another" {
+    provide { Test, std.Log.Null } {
+        let (a, b) = (traced_client(), traced_client())
+        capture_with_outer(a, b)
+        let _ = a.shutdown()
+        let _ = b.shutdown()
+        assert std.json.encode(Test.events_named("$$exception")[0].property("$$exception_steps").unwrap_or(.Null)).contains("a step")
+    }
+}
+
+test "Redact removes where a frame of an exception was" {
+    let frame = json(r#"[{"type":"E","stacktrace":{"type":"raw","frames":[{"platform":"native","filename":"/home/ann/a","function":"f"}]}}]"#)
+    let names: Vec<str> = ["filename", "type"]
+    assert redacted_exception(frame, names, .Exception) == json(r#"[{"type":"E","stacktrace":{"type":"raw","frames":[{"platform":"native","function":"f"}]}}]"#)
+}
+
+priv fn requests_in_one_trace(c: Client, own: std.log.SpanContext, inner: TracingContext) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "outer", session_id: "s-outer", trace: .Some(own), trace_state: "outer=1") } { span_of_inner(c, inner) }
+}
+
+priv fn span_of_inner(c: Client, inner: TracingContext) needs { Services, std.Log } {
+    provide { Request(c, inner) } { std.Log.with_span("inner") { std.Log.info("inner") } }
+}
+
+test "an inner request does not take over the session or the tracestate of the outer one" {
+    let trace = a_caller()?
+    for (person, state) in [("inner", "inner=1"), ("", "")] {
+        provide { Test, std.Log.Null } {
+            let c = traced_client()
+            requests_in_one_trace(c, trace, TracingContext { distinct_id: person.clone(), trace: .Some(trace), trace_state: state.clone() })
+            let _ = c.shutdown()
+            let (span, log) = (Test.spans()[0].clone(), Test.logs()[0].clone())
+            assert span.attribute(DISTINCT_ID) == log.attribute(DISTINCT_ID) && span.attribute(DISTINCT_ID) == (if person.is_empty() { Option<std.json.Value>.None } else { .Some(text_value(person)) })
+            assert span.attribute(SESSION_ID).is_none() && log.attribute(SESSION_ID).is_none() && span.trace_state == state
+        }
+    }
+}
+
+priv fn outer_with_task(c: Client) needs { Services, std.Log, std.tasks.Tasks } {
+    let (opened, logged) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
+    provide { Request(c, distinct_id: "outer") } {
+        scope {
+            let task = fork {
+                opened.acquire(1)
+                std.Log.info("outer task")
+                logged.release(1)
+            }
+            inner_with_span(c, opened, logged)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn inner_with_span(c: Client, opened: std.sync.Semaphore, logged: std.sync.Semaphore) needs { Services, std.Log } {
+    provide { Request(c, distinct_id: "inner") } {
+        std.Log.with_span("inner") {
+            opened.release(1)
+            logged.acquire(1)
+        }
+    }
+}
+
+test "a task of the outer request is not in the span of the inner one" {
+    provide { Test, std.Log.Null } {
+        for traces in [Option<TracesConfig>.Some(TracesConfig {}), .None] {
+            let before = Test.logs().len()
+            let c = Client.new(project_token: "phc_test", logs: LogsConfig { service_name: "shop" }, traces: traces.clone())
+            outer_with_task(c)
+            let _ = c.shutdown()
+            let log = Test.logs()[before].clone()
+            assert log.body == "outer task" && log.trace_id == "" && log.attribute(DISTINCT_ID) == .Some(text_value("outer"))
+        }
+    }
+}
+
+priv fn requests_without_caller(c: Client) needs { Services, std.Log } {
+    provide { Request(c, .{}) } {
+        std.Log.with_span("job") { span_of_inner(c, TracingContext { distinct_id: "a" }) }
+        span_of_inner(c, TracingContext { distinct_id: "b" })
+        span_of_inner(c, TracingContext { distinct_id: "c" })
+    }
+}
+
+test "a request without a caller is in the span around it, or in a trace of its own" {
+    provide { Test, std.Log.Null } {
+        let c = traced_client()
+        requests_without_caller(c)
+        let _ = c.shutdown()
+        let spans = Test.spans()
+        assert spans[0].parent_span_id == spans[1].span_id && spans[1].name == "job"
+        assert spans[2].parent_span_id == "" && spans[3].parent_span_id == "" && spans[2].trace_id != spans[3].trace_id
+    }
+}

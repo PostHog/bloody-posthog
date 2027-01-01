@@ -77,14 +77,15 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Cloc
 }
 
 fn log_a_step(crash: posthog.CrashContext) needs { std.sys.Env, std.sys.Fs, posthog.Services } {
-    let client = posthog.Client.new(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", runtime: .Some(.Client))
+    let logs = posthog.LogsConfig { layer_enabled: false }
+    let client = posthog.Client.new(project_token: "phc_test", host: std.sys.Env.var("POSTHOG_HOST") ?? "", runtime: .Some(.Client), logs: logs)
     log_checkout(client, crash)
     let _ = client.shutdown()
 }
 
 fn log_checkout(client: posthog.Client, crash: posthog.CrashContext) needs { std.sys.Fs, posthog.Services } {
     provide { std.Log.Null } {
-        provide { posthog.LogExceptions(client) } {
+        provide { posthog.Request(client, .{}) } {
             provide { posthog.CrashSteps(client, crash) } { std.Log.info("checkout started", [.Uint("items", 3)]) }
         }
     }

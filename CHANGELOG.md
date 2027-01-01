@@ -4,6 +4,21 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 ## Unreleased
 
+- Added: the `posthog.Request(client, tracing)` layer sends what a program does with `std.Log`. It sends its logs and spans, makes exceptions of `std.Log.error` with the steps before them, links all of it to the person and the session, and continues the trace of the caller. Tasks that the request forks are included. Around what is not a request, it is `posthog.Request(client, .{})`.
+- Removed: the `posthog.Traces`, `posthog.Logs`, `posthog.LogExceptions`, `posthog.ExceptionSteps` and `posthog.LogsFor` layers, and `posthog.LogContext`. `posthog.Request` does what they did, so there is one way to do it and no order to get wrong.
+- Added: `layer_enabled` in `posthog.LogsConfig` and `log_exceptions` in the config, both `true`. With `false`, `posthog.Request` sends no log records, or makes no exceptions and steps of `std.Log`.
+- Added: the `posthog.Redact(["email"])` layer removes values by name from events, log records, spans and exception steps, also inside lists and objects.
+- Added: `client.add_span_event` and `client.set_span_error` add events and what went wrong to an open `std.Log` span, without the `otel` package.
+- Added: `posthog.SpanRecord.new(name, start, end)` describes a span with times of your own for `client.capture_span`, and `posthog.new_span_context()` makes ids for it.
+- Added: `redirects` in `posthog.TracingHeadersConfig` follows redirects and checks the host of each, so that the headers do not reach another host.
+- Added: `TestSpan.links`.
+- Changed: `client.capture_span` takes a `posthog.SpanRecord` instead of an `otel.SpanData`. The new `posthog.otel` package turns one into the other: `client.capture_span(posthog.otel.record(done))`.
+- Changed: the `posthog` package no longer depends on Blood's `otel` package, and needs one grant less. Spans are sent as JSON instead of Protobuf.
+- Changed: `posthog.Services` has a new service, `posthog.ActiveSpan`, which tells the span that a forked task belongs to. `posthog.Live`, `posthog.native.Live`, `posthog.web.Live` and `posthog.Test` provide it.
+- Changed: in `before_send_span`, an attribute that is a list or an object is that value, not its JSON text. It is still sent as text.
+- Fixed: a record of `std.Log` that is sent no longer arrives twice when a log such as `log.Stderr` prints it inside `posthog.LogsStdio`, or when a request is inside another one of the same client.
+- Fixed: inside `posthog.LogSpan`, an exception that a forked task captures and a request that it sends through `posthog.TracingHeaders` have the span. Before, only `std.Log` had it.
+- Docs: a `BeforeSend` layer can end with `..` to leave operations to the layer underneath, and `blood pkg add --dry-run` prints the grants.
 - Changed: **breaking** for programs with `posthog.web`. Its dependency needs `allow_callbacks: ["posthog_web_host"]`, also in programs that keep no client. `blood pkg lock` and `check-install.sh` print the line.
 - Changed: `posthogInstance` flushes a client of `posthog.web.keep` by itself: at its `flush_interval_ms` of events, logs and spans, at once when a queue is full, and when the page is hidden. `capture` no longer waits for the network then. The exports `posthog_web_tick` and `posthog_web_shutdown` are needed only for a `Reporter` of your own. `app.background(handle, ms)` still sets another interval, which has no default any more.
 - Added: `app.flush()` and `app.shutdown()` of `posthogInstance`, for example for `ctx.waitUntil` on Cloudflare Workers.
@@ -15,10 +30,10 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 - Changed: loader files that are older than the module fail with an error that says so and names the missing imports. Copy them from the folder that `blood pkg info posthog.web` prints.
 - Fixed: functions in WebAssembly trap reports have their own name: `app.pay` instead of `app_app.pay` or, for generic functions, a name that changed with every build. Existing issues for traps can therefore get a new fingerprint. Functions of the SDK no longer count as in-app.
 - Added: `flags.detach()` gives a copy of evaluated flags that does not borrow the client, and `client.attach_flags(kept)` makes it readable again without a request. With them, flags evaluated before `posthog.run` can be read inside it, kept in a struct or returned from a function.
-- Added: the W3C `tracestate`. `posthog.TracingContext.read` keeps it as `trace_state`, and `posthog.TracingHeaders` passes it on with the `traceparent` of the same trace. To send it with your spans, give the span that continues the trace the field `.Str("otel.trace_state", tracing.trace_state)`; the spans inside it inherit it. `TestSpan.trace_state` has it in tests.
+- Added: the W3C `tracestate`. `posthog.TracingContext.read` keeps it as `trace_state`, and `posthog.TracingHeaders` passes it on with the `traceparent` of the same trace. To send it with your spans, give the span that continues the trace the field `.Str("otel.trace_state", tracing.trace_state)`; the spans inside it inherit it. `posthog.Request` does this by itself. `TestSpan.trace_state` has it in tests.
 - Added: `*.example.com` in `tracing_headers` and `trace_propagation_targets` is every subdomain of `example.com`, and `https://*.example.com:8443` those with that scheme and port. Hosts without `*.` still match exactly. Every subdomain then gets the headers, so use it only when all of them are yours.
 - Added: `Reporter.warn` names the hosts of `posthog.TracingHeaders` that can match no request, such as `*.com` or `https://api.example.com` in `tracing_headers`, the first time that a client has any.
-- Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter`.
+- Changed: the `posthog.TracingHeaders` layer needs `posthog.Reporter` and `posthog.ActiveSpan`.
 - Fixed: a `flush` that stops waiting for the send of another task, for example because the request is slow, reports `stopped: .Some(.SendInProgress)`. Before, it reported `.ShutdownCancelled`, although nothing was cancelled. The other request keeps running, and what is queued stays queued. A flush whose own task was cancelled still reports `.ShutdownCancelled`.
 - Added: `posthog.CrashSteps(client, crash)` makes the `std.Log` records of a single-user program steps of its crash report. Provide it inside `supervise_with_context`. It needs a client with `runtime: .Some(.Client)`.
 - Changed: on macOS and Linux, a program run by `supervise` or `posthog-supervise` has a terminal as its stderr when the supervisor has one. Before, it was always a pipe, so programs turned their colors off. On Windows it still is.
@@ -30,13 +45,23 @@ Every version is a Git tag, with a [GitHub release](https://github.com/PostHog/b
 
 To upgrade:
 
+- If the program passes spans of the `otel` package to `client.capture_span`, add the `posthog.otel` package at the tag of `posthog`, and write `client.capture_span(posthog.otel.record(done))`.
+- Remove `Grant { via: ["posthog", "otel"], .. }`. Blood ignores it.
+- If the program provides the services one by one, add `posthog.ActiveSpan.None`.
+- Provide `posthog.Request(client, .{})` where `posthog.Traces`, `posthog.Logs`, `posthog.LogExceptions` or `posthog.ExceptionSteps` was, once where several were nested. In place of `posthog.LogsFor(distinct_id: id)`, provide `posthog.Request(client, distinct_id: id)`.
+- `posthog.Request` does all of what those layers did. To keep what the program sent before, set `logs: posthog.LogsConfig { layer_enabled: false }` if it had no `posthog.Logs`, and `log_exceptions: false` if it had neither `posthog.LogExceptions` nor `posthog.ExceptionSteps`. Without `traces` in the config no spans are sent, as before.
+- On a server, provide `posthog.Request` once for each request. One layer around all requests gives every exception the steps of all of them.
+- A task that a request forks is now inside the first open span of the request. Before, it was in no span without `posthog.LogSpan`.
+
 - Add an arm for `.SendInProgress` to a `match` on `posthog.LossReason` without `_`.
 - If the program compares `FlushReport.stopped` with `.ShutdownCancelled` to notice a flush that gave up behind another one, compare it with `.SendInProgress`.
-- Add `posthog.Reporter` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
+- Add `posthog.Reporter` and `posthog.ActiveSpan` to the `needs` of a function that provides `posthog.TracingHeaders` and lists its services one by one. With `posthog.Services` nothing changes.
 - Check entries that already have a `*.`: they matched nothing before, and now send the person and the session to every subdomain. The hosts in `trace_propagation_targets` now get the `tracestate` that `posthog.TracingContext.read` found.
 - With `posthog.web`, add `allow_callbacks: ["posthog_web_host"]` next to `allow_ffi: true` in its dependency, and copy the loader files again.
 - If a function of yours calls `posthog.web.keep` and declares `needs { posthog.Services }`, add `posthog.web.Browser` to it.
 - If the program provides the services of `supervise` one by one, instead of `posthog.native.Live`, add `posthog.native.Terminal`, or `posthog.Terminal.None` to keep the program's stderr a pipe.
+
+`posthog/skill/migrations/to-0.15.0.rules` lists the places in the program.
 
 ## 0.14.0 - 2026-12-30
 

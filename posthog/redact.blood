@@ -1,0 +1,102 @@
+/// A `BeforeSend` layer that removes what the program names.
+namespace posthog
+
+/// Removes every value with one of these names from events, log records and spans before they are
+/// queued: properties and attributes, person and group properties, the fields of exception steps,
+/// and what is inside of lists and objects. The names are exact, letter case included. Only the keys
+/// that PostHog needs to read an exception stay, such as its `type` and `value`.
+///
+///     provide { posthog.Live } {
+///         provide { posthog.Redact(["email", "card_number"]) } { serve() }
+///     }
+///
+/// It does not read texts: a secret in the text of a log record or an error, in the name of an
+/// event or a span, or in a distinct id is sent. Write a `BeforeSend` layer for those. No such layer
+/// sees the `resource_attributes` of the config, which are sent as they are. With a layer of your own
+/// underneath, this one passes on what is left.
+pub layer Redact(move names: Vec<str>): BeforeSend needs { BeforeSend } {
+    fn before_send(move event: Event) -> Option<Event> {
+        // Without these an exception is not one, and `type` and `value` could be names too.
+        let is_exception = event.name == "$$exception" && !names.contains("$$exception_list")
+        let list: Option<std.json.Value> = if is_exception { take_entry(mut event.properties, "$$exception_list") } else { .None }
+        redact_entries(mut event.properties, names)
+        if list is .Some(found) { put_entry(mut event.properties, "$$exception_list", redacted_exception(found, names, .Exception)) }
+        BeforeSend.before_send(move event)
+    }
+    fn before_send_log(move log: LogRecord) -> Option<LogRecord> {
+        redact_entries(mut log.attributes, names)
+        BeforeSend.before_send_log(move log)
+    }
+    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> {
+        redact_entries(mut span.attributes, names)
+        for i in 0..span.events.len() { redact_entries(mut span.events[i].attributes, names) }
+        for i in 0..span.links.len() { redact_entries(mut span.links[i].attributes, names) }
+        BeforeSend.before_send_span(move span)
+    }
+}
+
+/// The parts of `$exception_list` that PostHog reads, as `put_exception` writes them.
+@derive(Copy)
+priv enum ExceptionPart { Exception, Mechanism, Stack, Frame }
+
+/// Whether PostHog needs the key there, whatever its name.
+priv fn is_needed(part: ExceptionPart, key: str) -> bool {
+    match part {
+        .Exception => ["type", "value", "mechanism", "stacktrace"].any({ k => k == key }),
+        .Mechanism => ["type", "handled", "synthetic", "exception_id"].any({ k => k == key }),
+        .Stack => ["type", "frames"].any({ k => k == key }),
+        // Not where it is: a path can hold the name of a person.
+        .Frame => ["platform", "lang", "instruction_addr", "image_addr", "in_app", "client_resolved", "inline"].any({ k => k == key }),
+    }
+}
+
+/// Removes the names from an exception, except where PostHog needs them. What a program put there
+/// itself has no such place.
+priv fn redacted_exception(value: std.json.Value, names: Vec<str>, part: ExceptionPart) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() { kept.push(redacted_exception(items[i], names, part)) }
+            .List { items: kept.items }
+        },
+        .Object { keys, values } => {
+            let kept = std.json.object()
+            for i in 0..keys.len() {
+                if names.contains(keys[i]) && !is_needed(part, keys[i]) { continue }
+                kept.push(keys[i], match part {
+                    .Exception if keys[i] == "mechanism" => redacted_exception(values[i], names, .Mechanism),
+                    .Exception if keys[i] == "stacktrace" => redacted_exception(values[i], names, .Stack),
+                    .Stack if keys[i] == "frames" => redacted_exception(values[i], names, .Frame),
+                    _ => redacted(values[i], names),
+                })
+            }
+            kept.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn redact_entries(mut entries: Vec<Entry>, names: Vec<str>) {
+    let kept: Vec<Entry> = []
+    for e in move std.mem.take(mut entries) {
+        if names.contains(e.key) { continue }
+        kept.push(Entry { key: e.key.clone(), value: redacted(e.value, names) })
+    }
+    entries = move kept
+}
+
+priv fn redacted(value: std.json.Value, names: Vec<str>) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() { kept.push(redacted(items[i], names)) }
+            .List { items: kept.items }
+        },
+        .Object { keys, values } => {
+            let kept = std.json.object()
+            for i in 0..keys.len() { if !names.contains(keys[i]) { kept.push(keys[i], redacted(values[i], names)) } }
+            kept.finish()
+        },
+        _ => value.clone(),
+    }
+}

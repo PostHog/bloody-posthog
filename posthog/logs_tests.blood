@@ -1,9 +1,12 @@
 /// Log records, checked as the requests that a mocked HTTP server received.
 namespace posthog
 
+/// A client whose `Request` layers send the records of `std.Log`, and make no exceptions of them.
+priv fn logs_only() -> Config { Config { log_exceptions: false, ..config() } }
+
 priv const RECORDS: str = "resourceLogs/0/scopeLogs/0/logRecords"
 
-priv fn logs_config() -> Config { Config { request_capture_max_retries: 0, ..config() } }
+priv fn logs_logs_only() -> Config { Config { request_capture_max_retries: 0, ..logs_only() } }
 
 /// The value of the attribute `key` in the list at `path` of request `i`.
 priv fn attribute_at(i: u64, path: str, key: str) -> str needs { http.ClientStubCtrl } {
@@ -42,7 +45,7 @@ priv layer At(wall_ns: i64): std.sys.Clock needs { std.sys.Clock } {
 test "a record reaches the logs endpoint as OTLP" {
     provide { Fakes, http.Client.Stub(.empty()), Script([ok("{}")]) } {
         provide { At(1_700_000_000_000_123_456) } {
-            let c = Client.new(Config { project_token: "phc_a&b", host: "https://eu.i.posthog.com/", ..config() })
+            let c = Client.new(Config { project_token: "phc_a&b", host: "https://eu.i.posthog.com/", ..logs_only() })
             c.capture_log(LogRecord.new("payment \"failed\"").with_level(.Error).with("order", "o-7"))
             assert c.flush().logs == LogsReport { sent: 1, lost: 0, queued: 0 }
             let _ = c.shutdown()
@@ -76,7 +79,7 @@ test "the body is gzipped unless compression is off" {
 
 test "every level has its severity" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let logger = c.logger()
         logger.trace("a")
         logger.debug("a")
@@ -97,7 +100,7 @@ test "every level has its severity" {
 
 test "attributes are encoded by their type" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let deep = ""
         for _ in 0..30 { deep.push("[") }
         for _ in 0..30 { deep.push("]") }
@@ -130,7 +133,7 @@ test "a record carries its person, session, flags and trace, and its own attribu
     let span = a_span()?
     let flags_reply = ok(r#"{"flags":{"on":{"key":"on","enabled":true},"off":{"key":"off","enabled":false},"color":{"key":"color","enabled":true,"variant":"blue"}}}"#)
     provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let flags = c.evaluate_flags(FlagContext.new("user-1"))
         c.capture_log(LogRecord.new("a").with_distinct_id("user-1").with_session_id("s-1").with_flags(flags))
         c.capture_log(LogRecord.new("b").with("sessionId", "custom").with_session_id("s-1").with_distinct_id(" "))
@@ -158,10 +161,10 @@ test "the resource describes the program, and its identity cannot be replaced" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let extra = LogAttributes.new().with("region", "eu").with("service.name", "evil").with("telemetry.sdk.name", "evil")
         let logs = LogsConfig { service_name: "checkout", service_version: "1.2.3", environment: "production", resource_attributes: extra }
-        let c = Client.new(Config { logs, ..config() })
+        let c = Client.new(Config { logs, ..logs_only() })
         c.capture_log(LogRecord.new("a"))
         let _ = c.shutdown()
-        let plain = Client.new(config())
+        let plain = Client.new(logs_only())
         plain.capture_log(LogRecord.new("a"))
         let _ = plain.shutdown()
         let r = "resourceLogs/0/resource/attributes"
@@ -177,7 +180,7 @@ test "the resource describes the program, and its identity cannot be replaced" {
 
 test "records of one moment keep their order" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         provide { At(5_000_000) } { log_texts(c, 0, 2) }
         // The clock went back.
         provide { At(1_000_000) } { log_texts(c, 2, 3) }
@@ -200,8 +203,8 @@ priv layer RedactLogs: BeforeSend {
 }
 
 test "BeforeSend changes and drops records, which then do not count for the rate limit" {
-    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..config() })
+    provide { Recording, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..logs_only() })
         c.capture_log(LogRecord.new(" "))
         c.capture_log(LogRecord.new("dropped").with_level(.Debug))
         c.capture_log(LogRecord.new("blank me"))
@@ -223,8 +226,8 @@ priv layer Anonymous: BeforeSend {
 }
 
 test "BeforeSend can replace the person and remove the session" {
-    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, Anonymous, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+    provide { Recording, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, Anonymous, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(logs_only())
         c.logger(distinct_id: "secret-user", session_id: "secret-session").info("a")
         c.capture_log(LogRecord.new("b").with("posthogDistinctId", "secret-own").with("sessionId", "secret-own"))
         let _ = c.shutdown()
@@ -238,7 +241,7 @@ test "BeforeSend can replace the person and remove the session" {
 
 test "an attribute is removed whoever set it" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         c.capture_log(LogRecord.new("a").with("order", "o-7").with_session_id("secret").with_distinct_id("secret").without("sessionId").without("posthogDistinctId").without("order"))
         let _ = c.shutdown()
         assert at(0, "$RECORDS/0/attributes") == "[]"
@@ -247,7 +250,7 @@ test "an attribute is removed whoever set it" {
 
 test "a disabled client sends no records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { disabled: true, ..config() })
+        let c = Client.new(Config { disabled: true, ..logs_only() })
         c.logger().error("a")
         assert c.shutdown().logs == LogsReport {}
         assert http.ClientStubCtrl.request_count() == 0
@@ -256,7 +259,7 @@ test "a disabled client sends no records" {
 
 test "the rate limit drops the rest of a window, with one warning" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2, rate_window_ms: 1_000 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2, rate_window_ms: 1_000 }, ..logs_only() })
         log_texts(c, 0, 5)
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("rate_limit")
         std.sys.Clock.sleep(std.time.millis(1_000))
@@ -265,7 +268,7 @@ test "the rate limit drops the rest of a window, with one warning" {
         let _ = c.shutdown()
         assert bodies(0) == "0,1,5,6"
         for logs in [LogsConfig { rate_limit: 0 }, LogsConfig { rate_limit: 1, rate_window_ms: 0 }] {
-            let free = Client.new(Config { logs: logs.clone(), ..config() })
+            let free = Client.new(Config { logs: logs.clone(), ..logs_only() })
             log_texts(free, 0, 50)
             assert free.shutdown().logs.sent == 50
         }
@@ -274,7 +277,7 @@ test "the rate limit drops the rest of a window, with one warning" {
 
 test "a full queue drops the oldest records" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 3 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 3 }, ..logs_only() })
         log_texts(c, 0, 6)
         assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].contains("the log queue is full")
         let report = c.shutdown()
@@ -299,7 +302,7 @@ priv fn flush_meanwhile(client: Client) -> FlushReport needs { Services } {
 test "a full queue keeps the newest record, also when an older one is being sent" {
     for (status, sent_first) in [(503u16, 0u64), (200, 1)] {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, "{}"), ok("{}")]) } {
-            let c = Client.new(Config { logs: LogsConfig { max_queue_size: 1 }, ..logs_config() })
+            let c = Client.new(Config { logs: LogsConfig { max_queue_size: 1 }, ..logs_logs_only() })
             c.capture_log(LogRecord.new("old"))
             assert flush_meanwhile(c).logs == LogsReport { sent: sent_first, lost: 1 - sent_first, queued: 1 }
             assert Recorded.warnings().len() == 1 - sent_first
@@ -311,7 +314,7 @@ test "a full queue keeps the newest record, also when an older one is being sent
 
 test "a flush counts the records that the rate limit drops while it runs" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1 }, ..logs_only() })
         c.capture_log(LogRecord.new("old"))
         let report = flush_meanwhile(c)
         assert report.logs == LogsReport { sent: 1, lost: 1, queued: 0 } && !report.is_complete()
@@ -321,7 +324,7 @@ test "a flush counts the records that the rate limit drops while it runs" {
 
 test "a queue that fills again after a refused batch warns again" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(400, "")]) } {
-        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 1 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 1 }, ..logs_only() })
         log_texts(c, 0, 3)
         let _ = c.flush()
         log_texts(c, 3, 6)
@@ -332,7 +335,7 @@ test "a queue that fills again after a refused batch warns again" {
 
 test "a batch size without a limit keeps sending" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { max_batch_size: std.u64.MAX }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: std.u64.MAX }, ..logs_only() })
         for i in 0..2u64 {
             log_texts(c, i, i + 1)
             assert c.flush().logs.sent == 1
@@ -343,7 +346,7 @@ test "a batch size without a limit keeps sending" {
 
 test "a request that is too large is split, and later ones grow again" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(413, ""), reply(413, ""), ok("{}"), ok("{}"), ok("{}")]) } {
-        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 8 }, ..logs_config() })
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 8 }, ..logs_logs_only() })
         log_texts(c, 0, 9)
         assert c.shutdown().logs == LogsReport { sent: 9, lost: 0, queued: 0 }
         assert [bodies(i) for i in 0..5u64] == ["0,1,2,3,4,5,6,7", "0,1,2,3", "0,1", "2,3,4", "5,6,7,8"]
@@ -353,7 +356,7 @@ test "a request that is too large is split, and later ones grow again" {
 
 test "a record that is too large by itself is dropped, and the others are sent" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(413, ""), reply(413, ""), ok("{}")]) } {
-        let c = Client.new(logs_config())
+        let c = Client.new(logs_logs_only())
         log_texts(c, 0, 2)
         let report = c.flush()
         assert report.logs == LogsReport { sent: 1, lost: 1, queued: 0 } && !report.is_complete()
@@ -365,7 +368,7 @@ test "a record that is too large by itself is dropped, and the others are sent" 
 
 test "requests stay under the size limit" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let text = std.text.from_utf8_lossy(Vec.filled<u8>(400_000, 'x'))
         for _ in 0..5 { c.capture_log(LogRecord.new(text)) }
         assert c.shutdown().logs.sent == 5
@@ -377,7 +380,7 @@ test "requests stay under the size limit" {
 test "a refused batch is lost, and does not block the next" {
     for status in [400u16, 401, 404] {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply(status, ""), ok("{}")]) } {
-            let c = Client.new(Config { logs: LogsConfig { max_batch_size: 2 }, ..config() })
+            let c = Client.new(Config { logs: LogsConfig { max_batch_size: 2 }, ..logs_only() })
             log_texts(c, 0, 3)
             assert c.shutdown().logs == LogsReport { sent: 1, lost: 2, queued: 0 }
             assert Recorded.warnings().len() == 1 && Recorded.warnings()[0].starts_with("2 log record(s) lost (http_$status) for /i/v1/logs")
@@ -389,7 +392,7 @@ test "a refused batch is lost, and does not block the next" {
 test "a failed request is retried with the same records" {
     for failure in [reply(500, ""), reply(429, ""), reply(408, ""), reply(507, "")] {
         provide { Fakes, http.Client.Stub(.empty()), Script([failure.clone(), ok("{}")]) } {
-            let c = Client.new(config())
+            let c = Client.new(logs_only())
             log_texts(c, 0, 2)
             assert c.flush().logs == LogsReport { sent: 2, lost: 0, queued: 0 }
             assert sent(0) == sent(1) && http.ClientStubCtrl.request_count() == 2
@@ -400,7 +403,7 @@ test "a failed request is retried with the same records" {
 
 test "an outage keeps the records, and automatic flushes wait for it to pass" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, ""), reply(503, ""), ok("{}")]) } {
-        let c = Client.new(Config { logs: LogsConfig { flush_at: 2 }, ..logs_config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 2 }, ..logs_logs_only() })
         log_texts(c, 0, 4)
         assert http.ClientStubCtrl.request_count() == 1
         // An explicit flush tries anyway, and does not move the end of the wait.
@@ -418,7 +421,7 @@ test "an outage keeps the records, and automatic flushes wait for it to pass" {
 
 test "shutdown reports the records it could not send" {
     provide { Fakes, http.Client.Stub(.empty()), Script([reply(503, "")]) } {
-        let c = Client.new(logs_config())
+        let c = Client.new(logs_logs_only())
         log_texts(c, 0, 2)
         let report = c.shutdown()
         assert report.logs == LogsReport { sent: 0, lost: 2, queued: 0 } && !report.is_complete()
@@ -435,7 +438,7 @@ test "Retry-After lengthens a wait up to 30 seconds, also as a date" {
         ("10 minutes", 0), ("Thu, 99 Foo 1970 00:00:09 GMT", 0),
     ] {
         provide { Fakes, http.Client.Stub(.empty()), Script([reply_with(429, "Retry-After", value, ""), ok("{}")]) } {
-            let c = Client.new(Config { shutdown_timeout_ms: 100_000, ..config() })
+            let c = Client.new(Config { shutdown_timeout_ms: 100_000, ..logs_only() })
             log_texts(c, 0, 1)
             let _ = c.shutdown()
             let waited = std.sys.Clock.wall().ns
@@ -445,7 +448,7 @@ test "Retry-After lengthens a wait up to 30 seconds, also as a date" {
 }
 
 priv fn log_through_layer(client: Client, span: std.log.SpanContext) needs { std.Log, Services } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         std.Log.trace("ignored")
         std.Log.debug("cart loaded")
         std.Log.info("checkout started", [.Uint("items", 3)])
@@ -456,7 +459,7 @@ priv fn log_through_layer(client: Client, span: std.log.SpanContext) needs { std
 test "the layer sends the program's log, which still reaches the log below" {
     let span = a_span()?
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { flush_at: 1 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 1 }, ..logs_only() })
         log_through_layer(c, span)
         assert Logged.lines() == ["debug  cart loaded 0", "info  checkout started 1", "error app.payments payment failed 1"]
         assert http.ClientStubCtrl.request_count() == 0
@@ -467,14 +470,14 @@ test "the layer sends the program's log, which still reaches the log below" {
         assert attribute_at(0, "$RECORDS/0/attributes", "log_target") == "absent"
         assert attribute_at(0, "$RECORDS/1/attributes", "log_target") == r#"{"stringValue":"app.payments"}"#
         assert at(0, "$RECORDS/1/traceId") == "\"0af7651916cd43dd8448eb211c80319c\""
-        let all = Client.new(Config { logs: LogsConfig { layer_min_level: .Trace }, ..config() })
+        let all = Client.new(Config { logs: LogsConfig { layer_min_level: .Trace }, ..logs_only() })
         log_through_layer(all, span)
         assert all.shutdown().logs.sent == 4
     }
 }
 
 priv fn log_loudly(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         provide { LoudReporter, LoudHttp } {
             client.with_background_flush() {
                 std.Log.error("first")
@@ -486,8 +489,8 @@ priv fn log_loudly(client: Client) needs { std.Log, Services, std.tasks.Tasks } 
 
 test "what the SDK's own parts log is not sent" {
     let refusals = [reply(400, "") for _ in 0..100u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(Config { logs: LogsConfig { flush_at: 1, flush_interval_ms: 20 }, ..config() })
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, OwnLog, http.Client.Stub(.empty()), Script(refusals), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 1, flush_interval_ms: 20 }, ..logs_only() })
         log_loudly(c)
         assert http.ClientStubCtrl.request_count() == 1
         assert Logged.lines().len() == 3
@@ -506,11 +509,11 @@ priv layer EventsStuck(logged: std.sync.Channel<bool>): http.Client needs { http
 
 @timeout(ms: 4_000)
 test "a stuck request for events does not hold up logs" {
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
         let logged = std.sync.Channel.new<bool>(1)
         provide { Script([]), EventsStuck(logged) } {
             let logs = LogsConfig { flush_interval_ms: 20 }
-            run(Client.new(Config { flush_at: 1, logs, ..config() })) { client =>
+            run(Client.new(Config { flush_at: 1, logs, ..logs_only() })) { client =>
                 let _ = client.capture(named("A"))
                 std.sys.Clock.sleep(std.time.millis(50))
                 client.logger().info("a")
@@ -525,8 +528,8 @@ test "a stuck request for events does not hold up logs" {
 
 test "every record of many tasks is sent once, although requests fail" {
     let replies = [reply(if i % 2 == 0 { 503 } else { 200 }, "{}") for i in 0..40u64]
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..config() })
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, http.Client.Stub(.empty()), Script(replies), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { logs: LogsConfig { flush_at: 10, flush_interval_ms: 5, max_batch_size: 20 }, request_capture_max_retries: 10, ..logs_only() })
         c.with_background_flush() {
             std.tasks.par_for([i for i in 0..500u64], { i => let _ = c.capture_log(LogRecord.new("$i")) })
         }
@@ -585,8 +588,8 @@ priv fn flush_both(client: Client, arrived: std.sync.Atomic<u64>) needs { Servic
 
 @timeout(ms: 5_000)
 test "requests for events and logs that both flush do not wait for each other" {
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(Config { request_capture_timeout_ms: 0, ..config() })
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { request_capture_timeout_ms: 0, ..logs_only() })
         let _ = c.capture(named("A"))
         c.capture_log(LogRecord.new("a"))
         let arrived = std.sync.Atomic.new(0u64)
@@ -604,7 +607,7 @@ priv layer Now(at_ns: u64): std.sys.Clock needs { std.sys.Clock } {
 
 test "a task that read the clock late does not start the rate window again" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1, rate_window_ms: 1_000 }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 1, rate_window_ms: 1_000 }, ..logs_only() })
         provide { Now(2_000_000_000) } { log_texts(c, 0, 1) }
         provide { Now(1_999_999_999) } { log_texts(c, 1, 2) }
         provide { Now(2_000_000_001) } { log_texts(c, 2, 3) }
@@ -614,8 +617,8 @@ test "a task that read the clock late does not start the rate window again" {
 }
 
 test "a wait that succeeds takes its time from the shared timeout" {
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(config())
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, http.Client.Stub(.empty()), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(logs_only())
         let stopped = std.sync.Semaphore.new(0)
         let left: u64 = 2_000
         scope {
@@ -632,7 +635,7 @@ test "a wait that succeeds takes its time from the shared timeout" {
 test "the size limit counts what describes the program" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let resource_attributes = LogAttributes.new().with("notes", std.text.from_utf8_lossy(Vec.filled<u8>(300_000, 'x')))
-        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..logs_only() })
         let text = std.text.from_utf8_lossy(Vec.filled<u8>(400_000, 'x'))
         for _ in 0..2 { c.capture_log(LogRecord.new(text)) }
         assert c.shutdown().logs.sent == 2
@@ -656,7 +659,7 @@ priv fn flush_with_flushes(client: Client, inside: std.sync.Atomic<u64>) needs {
 
 test "a flush inside a request for events does not start one for logs" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let _ = c.capture(named("A"))
         c.capture_log(LogRecord.new("a"))
         let inside = std.sync.Atomic.new(0u64)
@@ -681,7 +684,7 @@ priv layer SlowEvents: http.Client needs { http.Client, http.ClientStubCtrl, std
 test "events that use up their time at shutdown leave some for logs" {
     provide { Fakes, http.Client.Stub(.empty()) } {
         provide { SlowEvents } {
-            let c = Client.new(config())
+            let c = Client.new(logs_only())
             let _ = c.capture(named("A"))
             c.capture_log(LogRecord.new("a"))
             let report = c.shutdown()
@@ -692,7 +695,7 @@ test "events that use up their time at shutdown leave some for logs" {
 }
 
 priv fn log_in_spans(client: Client) needs { std.Log, Services } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         std.Log.info("before")
         std.Log.with_span("checkout") {
             std.Log.info("outer")
@@ -705,7 +708,7 @@ priv fn log_in_spans(client: Client) needs { std.Log, Services } {
 
 test "records inside a span have its trace, also when the log below keeps no spans" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         log_in_spans(c)
         let _ = c.shutdown()
         assert bodies(0) == "before,outer,inner,outer again,after"
@@ -719,12 +722,12 @@ test "records inside a span have its trace, also when the log below keeps no spa
 }
 
 priv fn warn_in_info_span(client: Client) needs { std.Log, Services } {
-    provide { Logs(client) } { std.Log.with_span("checkout") { std.Log.info("not sent"); std.Log.warn("sent") } }
+    provide { Request(client, .{}) } { std.Log.with_span("checkout") { std.Log.info("not sent"); std.Log.warn("sent") } }
 }
 
 test "a span is there for records of a higher level" {
     provide { Fakes, std.Log.Null, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { layer_min_level: .Warn }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { layer_min_level: .Warn }, ..logs_only() })
         warn_in_info_span(c)
         let _ = c.shutdown()
         assert bodies(0) == "sent" && at(0, "$RECORDS/0/traceId").len() == 34
@@ -752,13 +755,13 @@ priv layer SpanLog: std.Log, Logged {
 
 test "the spans of the log below are used, and it ends them" {
     provide { Fakes, SpanLog, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         log_in_spans(c)
         let _ = c.shutdown()
         assert Logged.lines() == ["begin checkout in none", "begin pay in 0000000000000008", "end 0000000000000003", "end 0000000000000008"]
         assert at(0, "$RECORDS/1/traceId") == "\"00000000000000070000000000000007\"" && at(0, "$RECORDS/1/spanId") == "\"0000000000000008\""
         assert at(0, "$RECORDS/2/spanId") == "\"0000000000000003\""
-        let off = Client.new(Config { disabled: true, ..config() })
+        let off = Client.new(Config { disabled: true, ..logs_only() })
         log_in_spans(off)
         let _ = off.shutdown()
         assert Logged.lines().len() == 8
@@ -766,7 +769,7 @@ test "the spans of the log below are used, and it ends them" {
 }
 
 priv fn span_is_active(client: Client) -> bool needs { std.Log, Services } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         let span = std.Log.span("checkout")
         let active = span.is_active()
         span.end()
@@ -776,17 +779,17 @@ priv fn span_is_active(client: Client) -> bool needs { std.Log, Services } {
 
 test "a disabled client starts no traces" {
     provide { Fakes, OwnLog, http.Client.Stub(.empty()), Script([]) } {
-        let on = Client.new(config())
+        let on = Client.new(logs_only())
         assert span_is_active(on)
         let _ = on.shutdown()
-        let off = Client.new(Config { disabled: true, ..config() })
+        let off = Client.new(Config { disabled: true, ..logs_only() })
         assert !span_is_active(off)
         let _ = off.shutdown()
     }
 }
 
 priv fn span_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         std.tasks.par_for([i for i in 0..100u64], { i =>
             std.Log.with_span("task") {
                 std.Log.info("a", [.Uint("n", i)])
@@ -798,8 +801,8 @@ priv fn span_in_tasks(client: Client) needs { std.Log, Services, std.tasks.Tasks
 }
 
 test "tasks do not share their spans" {
-    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, std.Log.Null, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
-        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 1_000 }, ..config() })
+    provide { Recording, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, std.Log.Null, http.Client.Stub(.empty()), Script([]), std.sys.Host, std.tasks.PoolTasks } {
+        let c = Client.new(Config { logs: LogsConfig { max_batch_size: 1_000 }, ..logs_only() })
         span_in_tasks(c)
         assert c.shutdown().logs.sent == 300
         let trace_of: Map<str, str> = Map.new()
@@ -816,20 +819,20 @@ test "tasks do not share their spans" {
 }
 
 priv fn log_for_people(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Logs(client) } {
-        provide { LogsFor(LogContext { distinct_id: "user-1", session_id: "s-1" }) } {
+    provide { Request(client, .{}) } {
+        provide { Request(client, distinct_id: "user-1", session_id: "s-1") } {
             std.Log.info("a", [.Uint("items", 3)])
             std.Log.info("b", [.Str("posthogDistinctId", "own")])
             std.tasks.par_for([0u64], { _ => std.Log.info("c") })
         }
-        provide { LogsFor(LogContext { distinct_id: " " }) } { std.Log.info("d") }
+        provide { Request(client, distinct_id: " ") } { std.Log.info("d") }
         std.Log.info("e")
     }
 }
 
-test "LogsFor links the records inside it to a person and a session" {
+test "a request inside another links its records to its own person and session" {
     provide { Fakes, OwnLog, std.tasks.PoolTasks, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         log_for_people(c)
         let _ = c.shutdown()
         assert bodies(0) == "a,b,c,d,e"
@@ -851,8 +854,8 @@ priv layer LogLosses: Reporter, Logged {
 }
 
 test "a Reporter gets every lost record with its reason" {
-    provide { LogLosses, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(400, ""), reply(503, "")]) } {
-        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 2, rate_limit: 5 }, ..logs_config() })
+    provide { LogLosses, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([reply(400, ""), reply(503, "")]) } {
+        let c = Client.new(Config { logs: LogsConfig { max_queue_size: 2, rate_limit: 5 }, ..logs_logs_only() })
         log_texts(c, 0, 4)
         let _ = c.flush()
         log_texts(c, 4, 7)
@@ -867,7 +870,7 @@ test "a Reporter gets every lost record with its reason" {
 test "numbers that are not finite arrive as what they are, or marked" {
     provide { Fakes, http.Client.Stub(.empty()), Script([]) } {
         let resource_attributes = LogAttributes.new().with_float("load", std.f64.INFINITY).with("ratio", std.f64.NAN)
-        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..logs_only() })
         let nothing: Option<f64> = .None
         c.capture_log(
             LogRecord.new("a").with_float("nan", std.f64.NAN).with_float("low", std.f64.NEG_INFINITY).with_float("half", 0.5)
@@ -892,7 +895,7 @@ test "log_float preserves non-finite numbers inside record and resource attribut
         let values = [0.5f64, std.f64.NAN, std.f64.INFINITY, std.f32.NEG_INFINITY.to_f64()]
         let readings = Readings { samples: [log_float(x) for x in values], missing: .None }
         let resource_attributes = LogAttributes.new().with("readings", readings)
-        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..config() })
+        let c = Client.new(Config { logs: LogsConfig { resource_attributes }, ..logs_only() })
         let record = LogRecord.new("a").with("readings", readings).with("ratio", log_float(std.f64.NAN))
         assert record.attribute("ratio") == .Some(.Str { value: "NaN" })
         c.capture_log(move record)
@@ -908,9 +911,9 @@ test "log_float preserves non-finite numbers inside record and resource attribut
 priv layer FixedOs: OsInfo { fn version() -> Option<str> { .Some("27.3.1") } }
 
 test "records carry the version of the operating system, unless the program sets its own" {
-    provide { Recording, BeforeSend.None, StackTrace.None, FixedOs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+    provide { Recording, BeforeSend.None, StackTrace.None, FixedOs, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
         for logs in [LogsConfig {}, LogsConfig { resource_attributes: LogAttributes.new().with("os.version", "own") }] {
-            let c = Client.new(Config { logs: logs.clone(), ..config() })
+            let c = Client.new(Config { logs: logs.clone(), ..logs_only() })
             c.capture_log(LogRecord.new("a"))
             let _ = c.shutdown()
         }
@@ -929,7 +932,7 @@ test "the version of macOS is read from its property list" {
 }
 
 test "macOS and Linux tell their version" {
-    provide { std.sys.Host, OsInfo.Files } {
+    provide { std.sys.Host, OsInfo.Files, ActiveSpan.None } {
         let version = OsInfo.version()
         match std.os.target() {
             .MacOs | .Linux => assert (version ?? "").contains("."),
@@ -939,8 +942,8 @@ test "macOS and Linux tell their version" {
 }
 
 test "capture_log says what became of a record" {
-    provide { Recording, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2 }, ..config() })
+    provide { Recording, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, RedactLogs, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { logs: LogsConfig { rate_limit: 2 }, ..logs_only() })
         assert c.capture_log(LogRecord.new("a")) == .Queued && c.capture_log(LogRecord.new("a")).is_queued()
         assert c.capture_log(LogRecord.new(" ")) == .Blank
         assert c.capture_log(LogRecord.new("dropped").with_level(.Debug)) == .Dropped
@@ -949,7 +952,7 @@ test "capture_log says what became of a record" {
         let _ = c.flush()
         assert c.log_counts() == LogsReport { sent: 2, lost: 1, queued: 0 }
         let _ = c.shutdown()
-        let off = Client.new(Config { disabled: true, ..config() })
+        let off = Client.new(Config { disabled: true, ..logs_only() })
         assert off.logger().error("a") == .Disabled && !off.capture_log(LogRecord.new("a")).is_queued()
         let _ = off.shutdown()
     }
@@ -965,9 +968,9 @@ priv layer AllWarnings: Reporter, Logged {
 }
 
 test "a client without a service name warns once, and takes the name of OTEL_SERVICE_NAME" {
-    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()), Script([]) } {
+    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()), Script([]) } {
         provide { std.sys.Env.Empty } {
-            let c = Client.new(config())
+            let c = Client.new(logs_only())
             log_texts(c, 0, 3)
             let _ = c.shutdown()
         }
@@ -975,7 +978,7 @@ test "a client without a service name warns once, and takes the name of OTEL_SER
         let vars = std.sys.EnvMap.from([("OTEL_SERVICE_NAME", " checkout ")])?
         provide { std.sys.Env.Fixed(move vars) } {
             for name in ["", "own"] {
-                let c = Client.new(Config { logs: LogsConfig { service_name: name.clone() }, ..config() })
+                let c = Client.new(Config { logs: LogsConfig { service_name: name.clone() }, ..logs_only() })
                 log_texts(c, 0, 1)
                 let _ = c.shutdown()
             }
@@ -988,8 +991,8 @@ test "a client without a service name warns once, and takes the name of OTEL_SER
 }
 
 test "debugging has a line for each record that is queued, and for one without text" {
-    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(Config { debug: true, logs: LogsConfig { service_name: "checkout" }, ..config() })
+    provide { AllWarnings, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(Config { debug: true, logs: LogsConfig { service_name: "checkout" }, ..logs_only() })
         let _ = c.capture_log(LogRecord.new("secret text").with_level(.Warn))
         let _ = c.capture_log(LogRecord.new(" "))
         let lines = Logged.lines()
@@ -1002,7 +1005,7 @@ test "debugging has a line for each record that is queued, and for one without t
 test "a logger carries flags and a trace" {
     provide { Fakes, http.Client.Stub(.empty()), Script([flags_reply(V1_FLAGS)]) } {
         let span = a_span()?
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         let flags = c.evaluate_flags(user())
         let logger = c.logger(distinct_id: "user-1", flags: flags.enabled_keys(), trace: .Some(span))
         let _ = logger.info("a")
@@ -1015,13 +1018,13 @@ test "a logger carries flags and a trace" {
 }
 
 test "a program without logs does not ask for the version of the operating system" {
-    provide { Recording, BeforeSend.None, StackTrace.None, AskedOs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
-        let c = Client.new(config())
+    provide { Recording, BeforeSend.None, StackTrace.None, AskedOs, ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()), Script([]) } {
+        let c = Client.new(logs_only())
         let _ = c.capture(named("A"))
         let _ = c.flush()
         let _ = c.shutdown()
         assert Logged.lines().is_empty()
-        let logging = Client.new(config())
+        let logging = Client.new(logs_only())
         log_texts(logging, 0, 1)
         let _ = logging.flush()
         log_texts(logging, 1, 2)
@@ -1047,7 +1050,7 @@ priv layer DropLogs: BeforeSend {
 }
 
 priv fn fork_in_span(client: Client, explicit: std.log.SpanContext) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         let parent = std.Log.span("request")
         std.Log.info("parent")
         provide { LogSpan(parent.context()) } {
@@ -1076,7 +1079,7 @@ priv fn fork_in_span(client: Client, explicit: std.log.SpanContext) needs { std.
 test "LogSpan propagates to a fork, yields to nested and explicit contexts, and restores the parent" {
     provide { Test, std.Log.Null } {
         let explicit = a_span()?
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         fork_in_span(c, explicit)
         assert c.shutdown().logs.sent == 9
         let logs = Test.logs()
@@ -1094,7 +1097,7 @@ test "LogSpan propagates to a fork, yields to nested and explicit contexts, and 
 }
 
 priv fn inherited_spans(client: Client) needs { std.Log, Services, std.tasks.Tasks } {
-    provide { Logs(client) } {
+    provide { Request(client, .{}) } {
         std.tasks.par_for([i for i in 0..20u64], { i =>
             let parent = std.Log.span("request")
             provide { LogSpan(parent.context()) } {
@@ -1111,7 +1114,7 @@ priv fn inherited_spans(client: Client) needs { std.Log, Services, std.tasks.Tas
 
 test "forks under parallel LogSpan layers inherit only their own request's span" {
     provide { Test, std.Log.Null } {
-        let c = Client.new(config())
+        let c = Client.new(logs_only())
         inherited_spans(c)
         assert c.shutdown().logs.sent == 40
         let records = Test.logs()

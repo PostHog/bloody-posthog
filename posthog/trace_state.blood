@@ -1,0 +1,85 @@
+/// The W3C `tracestate`: what tracing systems say about a trace, as `vendor=abc,other=def`.
+namespace posthog
+
+/// What W3C asks everyone to pass on, in characters. Longer entries than the second are the first to go.
+priv const MAX_TRACE_STATE: u64 = 512
+priv const LARGE_TRACE_STATE_ENTRY: u64 = 128
+/// The most entries, and the most characters of a key or a value, of one that is valid.
+priv const MAX_TRACE_STATE_ENTRIES: u64 = 32
+priv const MAX_TRACE_STATE_PART: u64 = 256
+
+/// The entries of a `tracestate` that may be passed on: none of one that is not valid. When it is
+/// too long, large entries go first, and then the last ones, which are the oldest.
+priv fn clean_trace_state(raw: str) -> str {
+    let entries: Vec<str> = []
+    let keys = Set.new<str>()
+    for part in raw.split(",") {
+        let entry = trim_blanks(part)
+        // Empty entries are allowed.
+        if entry.is_empty() { continue }
+        let at = entry.find("=") ?? return ""
+        let key = entry[0..at].clone()
+        if !is_state_key(key) || !is_state_value(entry[at + 1..].clone()) || !keys.insert(key) { return "" }
+        entries.push(entry)
+    }
+    if entries.len() > MAX_TRACE_STATE_ENTRIES { return "" }
+    while std.text.join(entries, ",").len() > MAX_TRACE_STATE {
+        let last = entries.len() - 1
+        for i in 0..entries.len() { if entries[i].len() > LARGE_TRACE_STATE_ENTRY { last = i } }
+        // The last large one, or the last of all when none is large.
+        let _ = entries.try_remove(last)
+    }
+    std.text.join(entries, ",")
+}
+
+/// The `tracestate` of `context`, for a span of the trace that it belongs to.
+priv fn state_for(span: std.log.SpanContext, context: TracingContext) -> str {
+    let .Some(given) = context.trace else { return "" }
+    if given.trace_id == span.trace_id { clean_trace_state(context.trace_state) } else { "" }
+}
+
+/// What the field `otel.trace_state` says, or `None` without the field.
+priv fn trace_state_field(fields: [std.log.Field]) -> Option<str> {
+    for field in fields {
+        if field.key() == TRACE_STATE_FIELD { if field is .Str(_, raw) { return .Some(clean_trace_state(raw)) } }
+    }
+    .None
+}
+
+/// Without the spaces and tabs around it, and no other white space: a line break is not valid.
+priv fn trim_blanks(text: str) -> str {
+    let (start, end) = (0u64, text.len())
+    while start < end && (text.byte(start) == ' ' || text.byte(start) == '\t') { start += 1 }
+    while end > start && (text.byte(end - 1) == ' ' || text.byte(end - 1) == '\t') { end -= 1 }
+    text[start..end].clone()
+}
+
+/// A name such as `vendor`, or `tenant@system`.
+priv fn is_state_key(key: str) -> bool {
+    if key.len() > MAX_TRACE_STATE_PART { return false }
+    let at = key.find("@") ?? return is_state_name(key, false)
+    at <= 241 && key.len() - at - 1 <= 14 && is_state_name(key[0..at].clone(), true) && is_state_name(key[at + 1..].clone(), false)
+}
+
+priv fn is_state_name(name: str, may_begin_with_digit: bool) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_letter = b >= 'a' && b <= 'z'
+        let is_digit = b >= '0' && b <= '9'
+        let is_other = b == '_' || b == '-' || b == '*' || b == '/'
+        if i == 0 { if !is_letter && !(is_digit && may_begin_with_digit) { return false } }
+        else if !is_letter && !is_digit && !is_other { return false }
+    }
+    true
+}
+
+/// Printable ASCII without `,` and `=`. `trim_blanks` took the spaces at its end.
+priv fn is_state_value(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TRACE_STATE_PART { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x20 || b > 0x7e || b == ',' || b == '=' { return false }
+    }
+    true
+}

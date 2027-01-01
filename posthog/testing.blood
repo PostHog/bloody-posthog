@@ -17,7 +17,7 @@ namespace posthog
 /// `BeforeSend`, and only once they are flushed. It does not check the project token, apply
 /// PostHog's own limits, or decide a flag from its rules: a flag has the value the test gave it.
 pub bundle Test = {
-    TestControl.Memory, BeforeSend.None, StackTrace.None, OsInfo.None,
+    TestControl.Memory, BeforeSend.None, StackTrace.None, OsInfo.None, ActiveSpan.None,
     std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
 }
 
@@ -83,8 +83,8 @@ pub struct TestSpan {
     pub end: std.time.Timestamp,
     /// A JSON object of the attributes.
     pub attributes: std.json.Value,
-    /// Only a span of the `otel` package has any.
     pub events: Vec<TestSpanEvent>,
+    pub links: Vec<TestSpanLink>,
     /// A JSON object of what describes the program, such as `service.name`.
     pub resource: std.json.Value,
 }
@@ -94,6 +94,15 @@ pub struct TestSpan {
 pub struct TestSpanEvent {
     pub name: str,
     pub timestamp: std.time.Timestamp,
+    /// A JSON object of the attributes.
+    pub attributes: std.json.Value,
+}
+
+/// Another span that a `TestSpan` is linked to.
+@derive(Eq, Show)
+pub struct TestSpanLink {
+    pub trace_id: str,
+    pub span_id: str,
     /// A JSON object of the attributes.
     pub attributes: std.json.Value,
 }
@@ -313,8 +322,8 @@ priv fn test_answer(mut s: TestServer, req: http.ClientRequest) -> (u16, Vec<u8>
     }
     let zipped = (req.headers.get("Content-Encoding") ?? "") == "gzip"
     let plain = if zipped { std.compress.gzip.decompress(sent, std.compress.gzip.DEFAULT_MAX_OUT) ?? return (400, []) } else { move sent }
-    if traces { return if keep_spans(mut s, plain) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     let doc = std.json.Doc.parse_bytes(plain) ?? return (400, [])
+    if traces { return if keep_spans(mut s, doc.root()) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     if logs { return if keep_logs(mut s, doc.root()) { (s.status, std.bytes.of_str("{}")) } else { (400, []) } }
     let .Some(batch) = doc.root().get("batch") else { return (400, []) }
     for i in 0..batch.len() {
@@ -355,48 +364,61 @@ priv fn keep_logs(mut s: TestServer, root: std.json.DocNode) -> bool {
             trace_id: text_or(r, "traceId", ""),
             span_id: text_or(r, "spanId", ""),
             trace_flags: if r.get("flags") is .Some(flags) { .Some((flags.as_u64() ?? 0).to_u32()) } else { .None },
-            timestamp: std.time.Timestamp { ns: std.num.parse_i64(text_or(r, "timeUnixNano", "0")) ?? 0 },
+            timestamp: otlp_time(r, "timeUnixNano"),
         })
     }
     true
 }
 
 /// Keeps the spans of an OTLP request, and returns whether it is one.
-priv fn keep_spans(mut s: TestServer, body: [u8]) -> bool {
-    let request = otel.decode_export_trace_request(body) ?? return false
-    for envelope in request.resource_spans {
-        let resource = attributes_object(envelope.resource.attributes)
-        for scope in envelope.scope_spans {
-            for span in scope.spans {
-                s.spans.push(TestSpan {
-                    name: span.name.clone(),
-                    kind: kind_name(span.kind),
-                    status: status_name(span.status),
-                    status_message: status_text(span.status),
-                    trace_id: span.context.span.trace_id.to_hex(),
-                    span_id: span.context.span.span_id.to_hex(),
-                    parent_span_id: if span.parent_span_id is .Some(id) { id.to_hex() } else { "" },
-                    trace_state: span.context.trace_state.to_header(),
-                    start: std.time.Timestamp { ns: span.start_time_unix_nano.to_i64() },
-                    end: std.time.Timestamp { ns: span.end_time_unix_nano.to_i64() },
-                    attributes: attributes_object(span.attributes),
-                    events: [TestSpanEvent {
-                        name: e.name.clone(),
-                        timestamp: std.time.Timestamp { ns: e.time_unix_nano.to_i64() },
-                        attributes: attributes_object(e.attributes),
-                    } for e in span.events],
-                    resource: resource.clone(),
-                })
+priv fn keep_spans(mut s: TestServer, root: std.json.DocNode) -> bool {
+    let .Some(envelopes) = root.get("resourceSpans") else { return false }
+    let .Some(envelope) = envelopes.at(0) else { return false }
+    let .Some(scopes) = envelope.get("scopeSpans") else { return false }
+    let .Some(scope) = scopes.at(0) else { return false }
+    let .Some(spans) = scope.get("spans") else { return false }
+    let resource = if envelope.get("resource") is .Some(found) { otlp_object(found.get("attributes")) } else { std.json.Value.Null }
+    for i in 0..spans.len() {
+        let .Some(span) = spans.at(i) else { continue }
+        let number = if span.get("kind") is .Some(n) { n.as_u64() ?? 1 } else { 1 }
+        let (_, kind) = KINDS[if number >= 1 && number <= 5 { number - 1 } else { 0 }]
+        let code = if span.get("status") is .Some(status) { if status.get("code") is .Some(n) { n.as_u64() ?? 0 } else { 0 } } else { 0 }
+        let events: Vec<TestSpanEvent> = []
+        if span.get("events") is .Some(list) {
+            for n in 0..list.len() {
+                let .Some(e) = list.at(n) else { continue }
+                events.push(TestSpanEvent { name: text_or(e, "name", ""), timestamp: otlp_time(e, "timeUnixNano"), attributes: otlp_object(e.get("attributes")) })
             }
         }
+        let links: Vec<TestSpanLink> = []
+        if span.get("links") is .Some(list) {
+            for n in 0..list.len() {
+                let .Some(l) = list.at(n) else { continue }
+                links.push(TestSpanLink { trace_id: text_or(l, "traceId", ""), span_id: text_or(l, "spanId", ""), attributes: otlp_object(l.get("attributes")) })
+            }
+        }
+        s.spans.push(TestSpan {
+            name: text_or(span, "name", ""),
+            kind: kind.clone(),
+            status: status_name(if code == 1 { .Ok } else if code == 2 { .Error } else { .Unset }),
+            status_message: if span.get("status") is .Some(status) { text_or(status, "message", "") } else { "" },
+            trace_id: text_or(span, "traceId", ""),
+            span_id: text_or(span, "spanId", ""),
+            parent_span_id: text_or(span, "parentSpanId", ""),
+            trace_state: text_or(span, "traceState", ""),
+            start: otlp_time(span, "startTimeUnixNano"),
+            end: otlp_time(span, "endTimeUnixNano"),
+            attributes: otlp_object(span.get("attributes")),
+            events,
+            links,
+            resource: resource.clone(),
+        })
     }
     true
 }
 
-priv fn attributes_object(attributes: Vec<otel.Attribute>) -> std.json.Value {
-    let object = std.json.object()
-    for a in attributes { object.push(a.key, json_of(a.value)) }
-    object.finish()
+priv fn otlp_time(node: std.json.DocNode, key: str) -> std.time.Timestamp {
+    std.time.Timestamp { ns: std.num.parse_i64(text_or(node, key, "0")) ?? 0 }
 }
 
 /// The object that a list of OTLP keys and values stands for.

@@ -48,7 +48,7 @@ priv const FAILED_URL: i32 = -3
 pub bundle Live = { Browser, HostServices, Env, std.tasks.PoolTasks }
 
 /// `posthog.Services` over the JavaScript host.
-priv bundle HostServices = { Clock, Random, Client, Consent, Console, posthog.StackTrace.None, posthog.OsInfo.None }
+priv bundle HostServices = { Clock, Random, Client, Consent, Console, posthog.StackTrace.None, posthog.OsInfo.None, posthog.ActiveSpan.None }
 
 /// The time of the JavaScript host.
 pub layer Clock: std.sys.Clock needs { Browser } {

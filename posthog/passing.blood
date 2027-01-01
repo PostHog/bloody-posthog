@@ -1,0 +1,47 @@
+/// How the requests of one client that are inside each other agree on which of them sends a record
+/// of `std.Log`, so that it does not arrive twice. A record goes from the innermost to the outermost,
+/// and the innermost sends it.
+namespace posthog
+
+/// What a request makes of a record that it hands to the log underneath, on the task `job`.
+@derive(Copy)
+priv struct Passing {
+    job: u64,
+    /// Whether it goes to Logs.
+    logs: bool,
+    /// Whether it becomes an exception or a step.
+    errors: bool,
+}
+
+/// What this request makes of a record that `wants` says the client has a use for: what no request
+/// inside it does already. Nothing of a record of the HTTP client or `Reporter`: see `call_out`.
+/// With `is_passed_on` the log underneath gets the record next, and `leave_record` follows.
+priv fn enter_record(c: Client, wants: Passing, is_passed_on: bool) -> Passing {
+    // A record that nobody wants takes no lock.
+    if !wants.logs && !wants.errors { return wants }
+    c.state.with { mut s =>
+        let is_outside = s.outside.contains(wants.job)
+        let own = Passing {
+            job: wants.job,
+            logs: wants.logs && !is_outside && !s.passing.any({ p => p.job == wants.job && p.logs }),
+            errors: wants.errors && !is_outside && !s.passing.any({ p => p.job == wants.job && p.errors }),
+        }
+        if is_passed_on { s.passing.push(own) }
+        own
+    }
+}
+
+priv fn leave_record(c: Client, job: u64) {
+    c.state.with { mut s =>
+        // The last one of this task: those that the log underneath added are gone.
+        let i = s.passing.len()
+        while i > 0 && s.passing[i - 1].job != job { i -= 1 }
+        if i > 0 { let _ = s.passing.try_remove(i - 1) }
+    }
+}
+
+/// Whether a request sends the record that this task passes on now, which the program's log may print.
+priv fn is_echo(c: Client) -> bool {
+    let job = std.tasks.job_id()
+    c.state.with { mut s => s.passing.any({ p => p.job == job && p.logs }) }
+}

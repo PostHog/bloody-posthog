@@ -1,0 +1,87 @@
+namespace posthog.otel
+
+test "a span of the otel package arrives whole" {
+    provide { posthog.Test } {
+        let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+        let caller = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+        let span = tracer.start_span("charge", .Client, .Some(otel.TraceContext { span: caller }), 1_000)
+        span.set_int("retries", 2)
+        span.set_str("provider", "stripe")
+        span.set_float("ratio", std.f64.NAN)
+        let samples: Vec<f64> = [0.5, std.f64.INFINITY]
+        span.set_attribute("samples", .FloatArray(samples))
+        span.set_status(.Error("insufficient funds"))
+        span.add_event("exception", 1_500, [otel.Attribute.str("exception.type", "CardDeclined")])
+        let ids = span.context.span
+        let .Some(done) = span.finish(2_000) else { fail NotFound {} }
+        done.links.push(otel.Link { context: otel.TraceContext { span: caller }, attributes: [otel.Attribute.str("why", "queued by")] })
+        let client = posthog.Client.new(project_token: "phc_test", traces: .Some(posthog.TracesConfig {}))
+        assert client.capture_span(record(done)).is_queued()
+        assert client.shutdown().is_complete()
+        let s = posthog.Test.spans()[0].clone()
+        assert s.name == "charge" && s.kind == "client" && s.status == "error" && s.status_message == "insufficient funds"
+        assert s.trace_id == caller.trace_id.to_hex() && s.span_id == ids.span_id.to_hex() && s.parent_span_id == caller.span_id.to_hex()
+        assert s.start.ns == 1_000 && s.end.ns == 2_000
+        assert std.json.encode(s.attributes) == r#"{"retries":2,"provider":"stripe","ratio":"NaN","samples":"[0.5,\"Infinity\"]"}"#
+        assert s.events.len() == 1 && s.events[0].timestamp.ns == 1_500 && std.json.encode(s.events[0].attributes) == r#"{"exception.type":"CardDeclined"}"#
+        assert s.links.len() == 1 && s.links[0].span_id == caller.span_id.to_hex()
+    }
+}
+
+priv fn a_full_span() -> otel.SpanData fails { NotFound } {
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 7)
+    let caller = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") ?? fail NotFound {}
+    let span = tracer.start_span("charge", .Client, .Some(otel.TraceContext { span: caller }), 1_000)
+    span.set_int("retries", 2)
+    span.set_bool("b", true)
+    span.set_float("r", 0.5)
+    span.set_status(.Error("bad"))
+    span.add_event("e", 1_500, [otel.Attribute.str("k", "v")])
+    let .Some(done) = span.finish(2_000) else { fail NotFound {} }
+    let queue = otel.TraceContext { span: caller, trace_state: otel.parse_tracestate("vendor=abc") ?? otel.TraceState.empty() }
+    done.links.push(otel.Link { context: queue, attributes: [otel.Attribute.str("why", "q")], dropped_attributes_count: 7 })
+    done.events[0].dropped_attributes_count = 6
+    done.context.trace_state = otel.parse_tracestate("other=def") ?? otel.TraceState.empty()
+    done.dropped_attributes_count = 3
+    done.dropped_events_count = 4
+    done.dropped_links_count = 5
+    done.scope = otel.Scope.new(posthog.LIB_NAME, posthog.LIB_VERSION)
+    done
+}
+
+test "the JSON of a span is what the encoder of the otel package writes" {
+    provide { http.Client.Stub(.empty()), posthog.BeforeSend.None, posthog.Reporter.Stderr, std.sys.Stdio.Null, posthog.StackTrace.None, posthog.OsInfo.None, posthog.ActiveSpan.None, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty } {
+        let one = a_full_span()?
+        let theirs = std.text.from_utf8_lossy(otel.encode_spans_json(otel.Resource {}, [one.clone()]))
+        let client = posthog.Client.new(project_token: "phc_test", compression: .None, traces: .Some(posthog.TracesConfig {}))
+        let _ = client.capture_span(record(one))
+        let _ = client.shutdown()
+        let ours = if http.ClientStubCtrl.requests()[0].body is .Bytes { data } { std.text.from_utf8_lossy(data) } else { "" }
+        let (x, y) = (span_node(theirs)?, span_node(ours)?)
+        let out = ""
+        for key in ["traceId", "spanId", "parentSpanId", "traceState", "flags", "name", "kind", "startTimeUnixNano", "endTimeUnixNano", "attributes", "droppedAttributesCount", "events", "droppedEventsCount", "links", "droppedLinksCount", "status"] {
+            let (l, r) = (json_of(x, key), json_of(y, key))
+            if l != r { out.push("\n$key\n $l\n $r") }
+        }
+        assert out == ""
+    }
+}
+
+priv fn span_node(text: str) -> std.json.Value fails { NotFound, std.json.Bad } {
+    std.json.decode<std.json.Value>(text)?.get("resourceSpans")?.at(0)?.get("scopeSpans")?.at(0)?.get("spans")?.at(0)?
+}
+
+priv fn json_of(n: std.json.Value, key: str) -> str { if (try n.get(key)) is .Ok(v) { std.json.encode(v) } else { "absent" } }
+
+test "a tracestate is valid for the SDK when it is for the otel package" {
+    let long = std.text.from_utf8_lossy(Vec.filled<u8>(256, 'x'))
+    let system = "abcdefghijklmn"
+    for raw in [
+        "vendor=abc", " a=1 ,\tb=2,, ", "", ",", "a", "=1", "a=", "a= ", "a= x", "a=b=c", "A=1", "1a=1", "a_-*/9=1", "a.b=1", "a=1,a=2", "a=\t", "a=x\ty",
+        "t@sys=1", "1t@sys=1", "@sys=1", "t@=1", "t@1s=1", "t@s@s=1", "t@$system=1", "t@${system}o=1", "$long=1", "x$long=1", "a=$long", "a=x$long", "a =1", "é=1", "a=1\r\n",
+    ] {
+        let ours = posthog.TracingContext.read({ name => if name == "tracestate" { .Some(raw.clone()) } else if name == "traceparent" { .Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01") } else { .None } })
+        let theirs = otel.parse_tracestate(raw) ?? otel.TraceState.empty()
+        assert ours.trace_state == theirs.to_header()
+    }
+}

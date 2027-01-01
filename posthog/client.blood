@@ -1,14 +1,14 @@
 namespace posthog
 
 /// What a function that captures or flushes needs. `Live` provides it.
-pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace, OsInfo }
+pub bundle Services = { http.Client, std.sys.Clock, std.sys.Random, BeforeSend, Reporter, StackTrace, OsInfo, ActiveSpan }
 
 /// Everything a `main` needs to use a `Client`. To use a `BeforeSend` or `Reporter` layer of your
 /// own, provide it inside: `provide { posthog.Live } { provide { Redact } { ... } }`.
 ///
 /// Errors have no stack trace, and `supervise` is not provided for. Both need the `posthog.native`
 /// package, whose `posthog.native.Live` takes the place of this bundle.
-pub bundle Live = { http.Client.Host, tls.Unaudited, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files }
+pub bundle Live = { http.Client.Host, tls.Unaudited, BeforeSend.None, Reporter.Stderr, StackTrace.None, OsInfo.Files, ActiveSpan.None }
 
 priv struct State {
     queue: std.VecDeque<Queued>,
@@ -23,8 +23,10 @@ priv struct State {
     stopping: u64 = 0,
     /// The tasks now inside the HTTP client or `Reporter`, by `std.tasks.job_id`.
     outside: Vec<u64> = [],
-    /// A request layer is forwarding these tasks' records to the log underneath it.
-    forwarding: Vec<u64> = [],
+    /// The records that layers of this client are passing to the log underneath now.
+    passing: Vec<Passing> = [],
+    /// The tasks whose `Request` layers are asking the log underneath to begin a span now.
+    opening: Vec<u64> = [],
     /// When a flush that nobody asked for may send again after an outage, on the monotonic clock.
     retry_at_ns: u64 = 0,
     /// Events that PostHog accepted, and events lost while sending, since the client was made.
@@ -83,9 +85,9 @@ pub struct Client {
     priv state: std.sync.Mutex<State>,
     /// Flag reads already reported.
     priv reported: std.sync.Mutex<Remembered>,
-    /// Identifies this client to the request's `ExceptionSteps` layer, even with the same token.
+    /// Identifies this client to its `Request` layers, even with the same token.
     priv id: u64,
-    /// Steps for the lifetime of a single-user client. Servers keep them in `ExceptionSteps`.
+    /// Steps for the lifetime of a single-user client. Servers keep them in `Request`.
     priv steps: std.sync.Mutex<Steps>,
     priv spans: std.sync.Mutex<OpenSpans>,
     priv logs: std.sync.Mutex<LogState>,
@@ -146,7 +148,7 @@ pub fn Client.new(move config: Config = Config {}) -> Client needs { Reporter, s
         project_token: token,
         host,
         logs: std.sync.Mutex.new(LogState { queue: std.VecDeque.new<QueuedLog>(), batch_limit: config.logs.max_batch_size }),
-        traces: std.sync.Mutex.new(TraceState { queue: std.VecDeque.new<otel.SpanData>(), batch_limit: span_batch }),
+        traces: std.sync.Mutex.new(TraceState { queue: std.VecDeque.new<SpanRecord>(), batch_limit: span_batch }),
         config: move config,
         enabled,
         release_id: if blank(release_id) { .None } else { .Some(release_id.trim()) },
@@ -366,7 +368,7 @@ pub struct FlushReport {
 }
 
 /// What a `flush` or a `shutdown` did with the log records of `Client.capture_log`,
-/// `Client.logger` and the `Logs` layer.
+/// `Client.logger` and the `Request` layer.
 @derive(Copy, Eq, Show)
 pub struct LogsReport {
     /// Records that PostHog accepted while it ran.
@@ -379,7 +381,7 @@ pub struct LogsReport {
     pub queued: u64 = 0,
 }
 
-/// What a `flush` or a `shutdown` did with the spans of the `Traces` layer and of
+/// What a `flush` or a `shutdown` did with the spans of the `Request` layer and of
 /// `Client.capture_span`.
 @derive(Copy, Eq, Show)
 pub struct SpansReport {

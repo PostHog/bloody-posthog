@@ -9,92 +9,36 @@ priv struct Steps {
     size: u64 = 0,
 }
 
-/// Wraps the `std.Log` underneath: every record still reaches it. `std.Log.error` also captures an
-/// exception. On a single-user `Runtime.Client`, `info` and `warn` become steps on later exceptions.
-/// On a server use `ExceptionSteps` instead, once per request, to collect steps.
-/// An exception inside a `std.Log` span has the span's trace.
-///
-///     fn run(client: posthog.Client) needs { posthog.Services, std.Log } {
-///         provide { posthog.LogExceptions(client) } { serve() }
-///     }
-pub layer LogExceptions(client: Client): std.Log needs { std.Log, Services } {
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        (client.enabled && (level == .Error || (!client.on_server && level >= .Info))) || std.Log.enabled(level, target)
+/// The event with the steps of the request, when `client` captured it inside of one.
+priv fn with_steps(c: Client, steps: std.sync.Mutex<Steps>, move event: Event) -> Event {
+    if event.step_client == .Some(c.id) {
+        event.step_client = .None
+        attach_steps(steps, mut event)
     }
-    @inline(never)
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
-        if !client.on_server || level == .Error { record_exception(client, client.steps, level, target, ctx, msg, fields) }
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        open_span(client, level, target, parent, name, fields)
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { close_span(client, move open, status, fields) }
+    event
 }
 
-/// Captures `std.Log.error` and keeps the newest 32 KiB of `info` and `warn` steps for the
-/// exceptions of one request and its forked tasks. Provide it in place of `LogExceptions`,
-/// inside the program's `BeforeSend` layer so it can redact the steps.
-///
-///     fn handle(client: posthog.Client) needs { posthog.Services, std.Log } {
-///         provide { posthog.ExceptionSteps(client) } { checkout(client) }
-///     }
-pub layer ExceptionSteps(client: Client): std.Log, BeforeSend needs { std.Log, Services } {
-    let steps: std.sync.Mutex<Steps> = std.sync.Mutex.new<Steps>(Steps {})
+/// Whether the client has `Request` make an exception or a step of a record of `level`.
+priv fn wants_error(c: Client, level: std.log.Level) -> bool { c.enabled && c.config.log_exceptions && level >= .Info }
 
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        (client.enabled && level >= .Info) || std.Log.enabled(level, target)
-    }
-    @inline(never)
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        if std.Log.enabled(level, target) { forward_record(client, level, target, ctx, msg, fields) }
-        record_exception(client, steps, level, target, ctx, msg, fields)
-    }
-    fn before_send(move event: Event) -> Option<Event> {
-        if std.mem.replace(mut event.step_client, .None) == .Some(client.id) {
-            attach_steps(steps, mut event)
-        }
-        BeforeSend.before_send(move event)
-    }
-    fn before_send_log(move log: LogRecord) -> Option<LogRecord> { BeforeSend.before_send_log(move log) }
-    fn before_send_span(move span: SpanRecord) -> Option<SpanRecord> { BeforeSend.before_send_span(move span) }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        open_span(client, level, target, parent, name, fields)
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        close_span(client, move open, status, fields)
-    }
-}
-
-/// Forward to the program's sinks, but do not record a second time in an outer request.
-priv fn forward_record(c: Client, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) needs { std.Log } {
-    let job = std.tasks.job_id()
-    c.state.with { mut s => s.forwarding.push(job) }
-    std.Log.emit(level, target, ctx, msg, fields)
-    c.state.with { mut s =>
-        if s.forwarding.find_index({ id => id == job }) is .Some(i) { let _ = s.forwarding.try_remove(i) }
-    }
-}
-
+/// Captures an error, about the person and the session of `context`, and keeps the rest as steps.
 @inline(always)
-priv fn record_exception(client: Client, steps: std.sync.Mutex<Steps>, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) needs { Services } {
-    if !client.enabled || level < .Info { return }
-    let job = std.tasks.job_id()
-    if client.state.with({ mut s => s.outside.contains(job) || s.forwarding.contains(job) }) { return }
+priv fn record_exception(client: Client, steps: std.sync.Mutex<Steps>, context: TracingContext, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) needs { Services } {
     if level == .Error {
         let one = StackTrace.addresses()
         let other = StackTrace.addresses()
-        capture_log(client, steps, target, ctx, msg, fields, outer_frames(one, other))
+        capture_log(client, steps, context, target, ctx, msg, fields, outer_frames(one, other))
     } else { add_step(client, steps, level, target, msg, fields) }
 }
 
-priv fn capture_log(c: Client, steps: std.sync.Mutex<Steps>, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], addresses: Vec<u64>) needs { Services } {
+priv fn capture_log(c: Client, steps: std.sync.Mutex<Steps>, context: TracingContext, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], addresses: Vec<u64>) needs { Services } {
     // A message is not the name of an error, even when it looks like one.
     let event = exception_event(msg, addresses).with_exception_type("Error")
     if event.exception is .Some(x) { event.exception = .Some(Exception { source: .Some("std.Log"), ..x.clone() }) }
     put_fields(mut event.properties, fields)
     if ctx is .Some(span) { put_trace(mut event.properties, span) }
     if !blank(target) { fill_entry(mut event.properties, "log_target", text_value(target)) }
+    event = event.with_tracing(TracingContext { distinct_id: context.distinct_id.clone(), session_id: context.session_id.clone() })
     if c.on_server { attach_steps(steps, mut event) }
     // Sending here would wait for the network, and for itself when the HTTP client logs.
     let _ = submit(c, move event, Shape {})

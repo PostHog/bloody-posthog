@@ -4,12 +4,12 @@ priv const MAX_FRAMES: u64 = 128
 
 /// What a native `main` provides instead of `posthog.Live`: the same, with stack traces for
 /// errors and what `posthog.supervise` needs to report crashes.
-pub bundle Live = { http.Client.Host, tls.Unaudited, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, StackTrace, Environment, Terminal, Dyld, Glibc, Posix, Ucrt, Pty }
+pub bundle Live = { http.Client.Host, tls.Unaudited, posthog.BeforeSend.None, posthog.Reporter.Stderr, posthog.OsInfo.Files, posthog.ActiveSpan.None, StackTrace, Environment, Terminal, Dyld, Glibc, Posix, Ucrt, Pty }
 
 /// Like `posthog.Test`, with the running program's real stack traces where supported.
 /// Read captured errors with `posthog.Test.events_named("$$exception")`; nothing is sent.
 pub bundle Test = {
-    posthog.TestControl.Memory, posthog.BeforeSend.None, posthog.OsInfo.None, StackTrace, Dyld, Glibc,
+    posthog.TestControl.Memory, posthog.BeforeSend.None, posthog.OsInfo.None, posthog.ActiveSpan.None, StackTrace, Dyld, Glibc,
     std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.PoolTasks,
 }
 

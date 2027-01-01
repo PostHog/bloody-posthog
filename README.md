@@ -39,14 +39,19 @@ Package {
         Grant { via: ["posthog", "http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["posthog", "http", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["posthog", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
-        Grant { via: ["posthog", "otel"], source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
 }
 ```
 
-The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `otel` or `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.28.
+The capabilities are what sending over HTTPS needs, and Blood asks you to approve them. In a workspace, `grants` go in `workspace.blood`. A program that depends on `http` itself names it in `via` instead: `["http", "schedule"]`, `["http", "tls"]` and `["http", "tls.io"]`. One that depends on `tls` itself has no grant for it. The SDK needs Blood 0.0.27 or later, and is tested with 0.0.28.
 
 `posthog.Live` and `posthog.native.Live` use `tls.Unaudited`, the TLS that is written in Blood. Its authors say that it is not audited and not for production.
+
+Blood prints the grants too, without changing a file:
+
+```sh
+blood pkg add https://github.com/PostHog/bloody-posthog.git --tag v0.14.0 --path posthog --caps=.Clock,.Env,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio --dry-run
+```
 
 `posthog/skill/scripts/check-install.sh` reads a `package.blood` and prints the lines it is missing.
 
@@ -175,6 +180,8 @@ let client = posthog.Client.new(project_token: token, host: "https://eu.i.postho
 | `disable_geoip` | `true` | |
 | `defaults` | none | see [Default properties](#default-properties) |
 | `logs` | none | see [Logs](#logs) |
+| `traces` | none | `.Some(posthog.TracesConfig {})` turns on [Traces](#traces) |
+| `log_exceptions` | `true` | whether [`posthog.Request`](#one-layer-for-each-request) makes exceptions and steps of `std.Log` |
 | `disabled` | `false` | sends nothing. For tests, see [Tests](#tests) |
 | `debug` | `false` | writes every request and its answer to stderr, as `POSTHOG_DEBUG=1` does |
 | `runtime` | none | `.Some(.Client)` for a program on a person's own device, instead of `POSTHOG_RUNTIME` |
@@ -295,7 +302,7 @@ client.capture_log(
 | `with_flags(flags)` | the keys of the flags that are on, as `feature_flags` |
 | `with_trace(span)`, or `with_trace_id`, `with_span_id`, `with_trace_flags` | the trace, for example from a request: see [Tracing headers](#tracing-headers) |
 
-To send what your program already logs with `std.Log`, provide the `posthog.Logs` layer in a function that takes the client. Every record still reaches the log underneath:
+To send what your program already logs with `std.Log`, provide the `posthog.Request` layer in a function that takes the client. Every record still reaches the log underneath:
 
 ```blood
 pub fn main() {
@@ -306,13 +313,13 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Logs(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
     }
 }
 ```
 
-The layer sends `info` and above, and a record's target as `log_target`. A record inside a `std.Log` span has the trace of that span. To carry a span into forked tasks, provide `posthog.LogSpan` inside `posthog.Logs`, around the forks:
+`.{}` is a request about nobody. On a server, provide the layer [once for each request](#one-layer-for-each-request), with the person that it is about. The same layer makes an exception of each `std.Log.error`, unless the config says `log_exceptions: false`. It sends `info` and above, and a record's target as `log_target`. A record inside a `std.Log` span has the trace of that span. A task that the request forks is in its first open span. To carry another span into forked tasks, provide `posthog.LogSpan` inside `posthog.Request`, around the forks:
 
 ```blood
 fn checkout_tasks() needs { std.Log, std.tasks.Tasks } {
@@ -329,24 +336,15 @@ fn checkout_tasks() needs { std.Log, std.tasks.Tasks } {
 
 The tasks share the span's trace and span ids. A span opened inside takes precedence until it ends, and an explicit context always wins. `std.Log.with_span` alone only sets the span for the current task.
 
-To link the records of one request to a person and a session, provide `posthog.LogsFor` inside `posthog.Logs`. It also covers the tasks that the request forks:
-
-```blood
-fn handle(user_id: str) needs { std.Log } {
-    provide { posthog.LogsFor(distinct_id: user_id.clone()) } {
-        std.Log.info("checkout started")
-    }
-}
-```
-
-`posthog.LogsFor` adds the ids as the fields `posthogDistinctId` and `sessionId`, so the log underneath gets them too. Set the `service_name`, by which PostHog groups logs. Without it the name is `OTEL_SERVICE_NAME` from the environment, and `unknown_service` without that, with a warning. `logs` in the config takes these fields:
+Set the `service_name`, by which PostHog groups logs. Without it the name is `OTEL_SERVICE_NAME` from the environment, and `unknown_service` without that, with a warning. `logs` in the config takes these fields:
 
 | Field | Default | |
 | --- | --- | --- |
 | `service_name` | `OTEL_SERVICE_NAME`, then `unknown_service` | |
 | `service_version`, `environment` | none | |
 | `resource_attributes` | none | more about the program: `posthog.LogAttributes.new().with("region", "eu")` |
-| `layer_min_level` | `.Info` | the least severe record that the `posthog.Logs` layer sends. A logger and `capture_log` send every level |
+| `layer_enabled` | `true` | whether the `posthog.Request` layer sends the records of `std.Log`. A logger and `capture_log` send without it |
+| `layer_min_level` | `.Info` | the least severe record that the `posthog.Request` layer sends. A logger and `capture_log` send every level |
 | `flush_at` | 100 | |
 | `flush_interval_ms` | 3000 | only inside `run` and `with_background_flush` |
 | `max_batch_size` | 100 | a request also stays under 1 MiB, unless one record is larger |
@@ -365,7 +363,7 @@ fn run_printing_app(client: posthog.Client) needs { posthog.Services, std.sys.St
 
 Each line that is not blank is a record of level `.Info`, with `stdout` or `stderr` as the attribute `log.iostream`. A line is sent once it ends, or at `shutdown`, and one over 64 KiB becomes several records. `.{ stdout: .None, stderr: .Some(.Warn) }` leaves stdout out and gives stderr a level of its own. Leave stdout out when the program's output is data. Printed lines have no person and no trace, so prefer `std.Log` or a logger for what you write yourself. `before_send_log` sees them like other records.
 
-If your own log prints, for example `log.Stderr`, provide it outside `posthog.LogsStdio` when `posthog.Logs` sends its records already. Otherwise they arrive twice.
+What your own log prints, for example `log.Stderr`, does not arrive twice when `posthog.Request` sends its records already. Only a log that prints from a task of its own has to be outside `posthog.LogsStdio`.
 
 **Not captured:** what does not go through `std.sys.Stdio` inside the layer: child processes that write to the same streams, C code, `dbg`, and the message of a trap. For those, use a collector outside the program. The spans of `std.Log` are not logs: see [Traces](#traces).
 
@@ -378,11 +376,11 @@ client.capture_log(posthog.LogRecord.new("sampled").with("values", [posthog.log_
 
 Without this conversion, Blood's JSON turns non-finite numbers into `null`. `with` sends `[Unserializable]` for a non-finite float passed directly and leaves it out inside a list or struct.
 
-Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs and spans when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Logs` layer wait for `flush` or `shutdown`.
+Logs have a queue and requests of their own (`POST /i/v1/logs`), so a problem with one does not hold up events. `flush` and `shutdown` send both, and `report.logs` has the counts. When PostHog cannot be reached the records stay queued, and automatic flushes try again after 30 seconds. `shutdown` gives up what is left. It keeps a quarter of its timeout for logs and spans when events take long to fail. Losses are one line on stderr, without the text of a record. To handle them in code, see [Lost events and failed flag requests](#lost-events-and-failed-flag-requests). A wrong token is not among them: PostHog accepts logs for tokens it does not know, and drops them, so check once that your records are in PostHog. The queue is in memory, so a program that traps or is killed loses it. Without `run` or `with_background_flush`, the record that reaches `flush_at` waits for the network, and those of the `posthog.Request` layer wait for `flush` or `shutdown`.
 
 `client.log_counts()` has the counts since the client was made: `sent`, `queued`, and `lost`, which includes the records that a full queue or the rate limit dropped.
 
-**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. Every such layer has all three operations, so one that redacts events has to say what it does with logs and spans:
+**Log text and attributes can hold secrets.** Remove them in `before_send_log` of a [`BeforeSend`](#change-or-drop-events) layer. To remove values by name everywhere, `posthog.Redact` is enough. A layer of your own has all three operations, so one that redacts events has to say what it does with logs and spans:
 
 ```blood
 layer RedactLogs: posthog.BeforeSend {
@@ -397,7 +395,7 @@ layer RedactLogs: posthog.BeforeSend {
 
 ### Traces
 
-[Distributed tracing](https://posthog.com/docs/distributed-tracing) shows how long each step of a request took, across functions and services. Turn it on with `traces` in the config, and provide the `posthog.Traces` layer. It sends the spans that your program makes with `std.Log`:
+[Distributed tracing](https://posthog.com/docs/distributed-tracing) shows how long each step of a request took, across functions and services. Turn it on with `traces` in the config, and provide the `posthog.Request` layer. It sends the spans that your program makes with `std.Log`:
 
 ```blood
 pub fn main() {
@@ -408,7 +406,7 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client), posthog.Logs(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server"), .Str("order", "o-7")]) {
             std.Log.with_span("db.query") { std.Log.info("loaded") }
         }
@@ -416,19 +414,47 @@ fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
 }
 ```
 
-A span inside another one is its child, and one whose block fails has the status `error`. Its fields are attributes, except that `otel.kind` sets the kind: `server`, `client`, `producer`, `consumer` or `internal`, and `otel.trace_state` the [`tracestate` of the caller](#tracing-headers). Keep the name constant and put what varies in a field, because PostHog groups spans by name. `posthog.Logs` is only needed for log records, which then have the ids of the span around them. `posthog.LogsFor` links the spans that begin inside it to a person and a session too.
+A span inside another one is its child, and one whose block fails has the status `error`. Its fields are attributes, except that `otel.kind` sets the kind: `server`, `client`, `producer`, `consumer` or `internal`, and `otel.trace_state` the [`tracestate` of the caller](#tracing-headers). Keep the name constant and put what varies in a field, because PostHog groups spans by name. The log records inside a span have its ids. With a person or a session, as in `posthog.Request(client, distinct_id: user_id.clone())`, the spans are linked to them too.
 
-A task that you fork does not inherit the span: open one there with `std.Log.span_at` and the parent's `context()`. The same function continues the trace of another service, with the `trace` that `posthog.TracingContext.read` finds in its request: see [Tracing headers](#tracing-headers).
+A task that the request forks is inside its first open span, and `posthog.LogSpan` names another one. `std.Log.span_at` opens a span inside the one whose `context()` you pass. The same function continues the trace of another service, with the `trace` that `posthog.TracingContext.read` finds in its request: see [Tracing headers](#tracing-headers).
 
-`std.Log` spans have no events, links, status message or times of your own. For those, make spans with Blood's `otel` package and pass each one to `client.capture_span(done)`:
+While a span is open, the client adds what `std.Log` has no word for: events, and what went wrong. Each is about the open span of the task, or about the one whose `context()` you pass last, and returns whether there was one:
 
 ```blood
-fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
+fn charge(client: posthog.Client) needs { posthog.Services, std.Log } {
+    std.Log.with_span("charge", [.Str("otel.kind", "client")]) {
+        let _ = client.add_span_event("retry", [.Uint("attempt", 2)])
+        let _ = client.set_span_error("insufficient funds")
+    }
+}
+```
+
+For work that is over, with times of your own, describe the span yourself:
+
+```blood
+fn report_import(client: posthog.Client, began: std.time.Timestamp, ended: std.time.Timestamp) needs { posthog.Services } {
+    let _ = client.capture_span(posthog.SpanRecord.new("import", began, ended).with_kind(.Consumer).with("rows", 3u64))
+}
+```
+
+It is inside the open span of the task, or inside the one that `with_parent` names. A span that others need as their parent before it ends gets its ids from `posthog.new_span_context()`, with `with_context`.
+
+A program that makes spans with Blood's `otel` package passes each one through the `posthog.otel` package. Add it next to `posthog` in `deps`:
+
+```blood
+Dep {
+    name: "posthog.otel"
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "otel" }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}
+```
+
+```blood
+fn charge_with_otel(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
     let tracer = otel.Tracer.new(otel.TracerConfig {})?
     let span = tracer.start_now("charge", .Client)
     span.set_str("provider", "stripe")
-    span.set_status(.Error("insufficient funds"))
-    if span.finish_now() is .Some(done) { let _ = client.capture_span(done) }
+    if span.finish_now() is .Some(done) { let _ = client.capture_span(posthog.otel.record(done)) }
 }
 ```
 
@@ -450,6 +476,38 @@ Spans have a queue and requests of their own. `report.spans` and `client.span_co
 
 **Names and attributes of spans can hold secrets.** Remove them in `before_send_span` of a [`BeforeSend`](#change-or-drop-events) layer. It also decides which traces to keep: a decision by `span.trace_id()` keeps the spans of one trace together.
 
+### One layer for each request
+
+`posthog.Request` is the layer that sends what your program does with `std.Log`: its log records, its spans and its errors. On a server, provide it once for each request, in a function that takes the client:
+
+```blood
+fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
+    provide { posthog.Request(client, tracing) } {
+        std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server")]) {
+            std.Log.info("order loaded", [.Str("order", "o-7")])
+            std.Log.error("stock is unknown")
+        }
+    }
+}
+```
+
+- The records go to Logs, the spans to distributed tracing when the config has `traces`, and `std.Log.error` also becomes an exception with the `info` and `warn` records before it as steps.
+- All of them have the person and the session of the request, and are in the trace of its caller. `tracing` is what [`posthog.TracingContext.read`](#tracing-headers) finds. Without it, name what you know: `posthog.Request(client, distinct_id: user_id.clone())`. A request without a caller's trace is part of the span that is open around it, if there is one. So do not open one around a server loop, or all requests share its trace.
+- **Forked tasks are included.** Until a task opens a span itself, what it logs, captures or sends is in the first open span of the request. To name another span, provide `posthog.LogSpan(span.context())` around the fork.
+- Events and exceptions that you capture yourself still name their person, for example with `with_tracing(tracing)`.
+- Your own log gets every record and span as you wrote it, without the ids of the person.
+- Give it a `provide` of its own, inside your `BeforeSend` layer.
+
+A program that wants only some of this says so in the config:
+
+| To leave out | Config |
+| --- | --- |
+| spans | no `traces` |
+| log records | `logs: posthog.LogsConfig { layer_enabled: false }` |
+| exceptions and steps | `log_exceptions: false` |
+
+Around what is not a request, such as the start of the program or a job, provide `posthog.Request(client, .{})`. The requests inside it send their own records and spans, and nothing arrives twice. **On a server, do not leave it at one layer around all requests:** the steps of an exception would then be those of every request together.
+
 ### Tracing headers
 
 Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` carry the person and the browser session, which `posthog-js` sends to the hosts in its `tracing_headers`. The W3C `traceparent` carries the trace, and `tracestate` what other tracing systems say about it. The programs below also depend on Blood's `http` package.
@@ -459,19 +517,19 @@ Tracing headers link what your services do for one request. `X-POSTHOG-DISTINCT-
 ```blood
 fn handle(client: posthog.Client, request: http.Request) needs { posthog.Services, std.Log } {
     let tracing = posthog.TracingContext.read() { name => request.header(name) }
-    provide { posthog.Logs(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone(), session_id: tracing.session_id.clone()) } {
-        let span = std.Log.span_at(.Info, "", tracing.trace, "checkout", [.Str("otel.trace_state", tracing.trace_state)])
-        defer span.end()
-        std.Log.info("checkout started")
-        let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+    provide { posthog.Request(client, tracing) } {
+        std.Log.with_span("checkout", [.Str("otel.kind", "server")]) {
+            std.Log.info("checkout started")
+            let _ = client.capture(posthog.Event.new("", "Checked Out").with_tracing(tracing))
+        }
     }
 }
 ```
 
 - `with_tracing` gives an event the person and the session, unless it has its own. An event without either is sent without a person profile.
-- The span continues the caller's trace, so the log records inside it are in the same trace as those of the caller. Without spans, pass the trace on yourself: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
-- The field `otel.trace_state` gives the span the caller's `tracestate`, and the spans inside it inherit it. `posthog.Traces` sends it with them, and not as an attribute. The log underneath sees the field.
-- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Traces`, `posthog.Logs` or `posthog.LogExceptions` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
+- The span continues the caller's trace, with its `tracestate`, so the log records inside it are in the same trace as those of the caller. A logger takes the trace too: `client.logger(distinct_id: tracing.distinct_id, trace: tracing.trace)`.
+- To continue another trace inside the request, name both on the span: `std.Log.span_at(.Info, "", other.trace, "checkout", [.Str("otel.trace_state", other.trace_state)])`. The spans inside it inherit the `tracestate`, which is sent with them, and not as an attribute. The log underneath sees the field.
+- An exception gets `$trace_id` and `$span_id` from the open `std.Log` span of the `posthog.Request` layer, also with `capture_exception`. Outside a span, `posthog.Event.exception(e).with_tracing(tracing)` gives it those of the request.
 - **Anyone can send these headers.** Never use them to decide who somebody is or what they may do. When you know the person, set the distinct id yourself.
 
 **Send them** with the `posthog.TracingHeaders` layer around the requests to your own services:
@@ -496,21 +554,22 @@ fn fetch_orders(client: posthog.Client, move tracing: posthog.TracingContext) ->
 | `context` | the person, the session, the trace and its `tracestate` to pass on |
 | `tracing_headers` | the hosts that get the person and the session, without scheme, port and path |
 | `trace_propagation_targets` | the hosts that get a `traceparent` and a `tracestate`. With a scheme, such as `https://api.example.com:8443`, that origin only |
+| `redirects` | `.Some(.{})`, an `http.RedirectConfig`, follows redirects and checks the host of each. Without it none is followed |
 
 - Both lists are empty by default. `example.com` is that exact host. `*.example.com` is every subdomain of it, at any depth, but not `example.com` itself; `https://*.example.com:8443` works too. Requests to other hosts stay as they are.
 - **With a wildcard, every subdomain gets the headers**, also one that somebody else hosts for you. List exact hosts unless all of them are yours. After `*.` there have to be two labels or more, so `*.com` and `*.internal` match nothing. `Reporter.warn` names such entries the first time that a client has any.
 - The `traceparent` is the open `std.Log` span, then the trace of `context`, then a new trace for each request. One that the request already has stays.
 - The `tracestate` of `context` goes along when the `traceparent` is in the same trace. A request with its own `traceparent` keeps its own `tracestate`, or none.
 - The person and the session replace those that the request has. When one of them has characters outside ASCII, neither is sent.
-- To follow redirects, provide `http.Client.Redirects` inside `posthog.TracingHeaders`, so that the host of each redirect is checked too.
+- To follow redirects, set `redirects`, instead of a layer `http.Client.Redirects` of your own. In the wrong place that one takes the headers to whatever host a redirect leads to.
 
 The headers do not need `traces` in the config. [Traces](#traces) sends the spans themselves. A `tracestate` that is not valid is left out, and the trace stays. One over 512 characters loses whole entries: first those over 128, then the last ones. When a request has several `tracestate` headers, only what your server's function returns is read, which is the first one for `http.Request.header`.
 
 ### Errors from your log
 
-`posthog.LogExceptions(client)` captures `std.Log.error` as an exception, with the stack trace of the call. Every record still reaches the log underneath. This layer sends nothing to Logs; a program can provide both layers.
+[`posthog.Request`](#one-layer-for-each-request) captures `std.Log.error` as an exception, with the stack trace of the call. Every record still reaches the log underneath. `log_exceptions: false` in the config turns this off.
 
-**On a server (the default), `LogExceptions` no longer collects steps.** To include what led up to each error, replace it with `posthog.ExceptionSteps(client)` around each request, not around the server loop. Provide it in a function that takes the client:
+**On a server (the default), provide it around each request, not around the server loop**, so that each error has the steps of its own request. Provide it in a function that takes the client:
 
 ```blood
 pub fn main() {
@@ -522,20 +581,20 @@ pub fn main() {
 }
 
 fn handle_request(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.ExceptionSteps(client) } {
+    provide { posthog.Request(client, .{}) } {
         std.Log.info("checkout started", [.Uint("items", 3)])
         std.Log.error("payment failed", [.Str("order", "o-7")])
     }
 }
 ```
 
-`ExceptionSteps` captures errors too. The request and its forked tasks share the newest 32 KiB of `info` and `warn` records. Each logged or manually captured exception gets the steps so far. The next request starts empty, even on the same task. With `runtime: .Some(.Client)` for a single-user app, `LogExceptions` keeps steps for the lifetime of the client. A crash report includes them only with `posthog.CrashSteps`: see [A user and steps in a crash report](#a-user-and-steps-in-a-crash-report).
+The request and its forked tasks share the newest 32 KiB of `info` and `warn` records. Each logged or manually captured exception gets the steps so far. The next request starts empty, even on the same task. With `runtime: .Some(.Client)` for a single-user app, the steps are kept for the lifetime of the client. A crash report includes them only with `posthog.CrashSteps`: see [A user and steps in a crash report](#a-user-and-steps-in-a-crash-report).
 
 `log.Stderr` is from Blood's own `log` package. Without a log of your own, `std.Log.Null` is enough.
 
 The fields of an error become properties of its event, and its target becomes `log_target`. Fields whose name starts with `$` are left out. Keep the message constant and put what varies in fields, so that PostHog groups the errors. What your own `Reporter` or HTTP client logs while the SDK runs it is not captured, unless it logs from a task it started. Logging never waits for the network: the event goes out with the next `capture` or `flush`, or from `with_background_flush`.
 
-**Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided outside `ExceptionSteps`:
+**Log text and fields are sent to PostHog and can hold sensitive data.** Remove it in a [`BeforeSend`](#change-or-drop-events) layer, provided outside `posthog.Request`:
 
 ```blood
 layer HideLogs: posthog.BeforeSend {
@@ -618,7 +677,7 @@ pub fn main() -> u8 {
 
 - There is one context for the whole process. **Never set it from a request on a server.** Nothing is inferred from events or logs. Leave out `set_user` to send just the steps.
 - `set_user` starts over without earlier steps. Call `crash.clear()` on logout to forget both the user and the steps. A blank id or one over 1024 UTF-8 bytes also clears both.
-- To make the program's `std.Log` records steps too, provide `posthog.CrashSteps(client, crash)` around its work, inside `posthog.LogExceptions(client)` if you use that. It takes `info`, `warn` and `error`, with their fields, and needs a client with `runtime: .Some(.Client)`: on a server client it records nothing and warns once. The user still comes from `set_user` alone. Each such record writes the kept steps to the file before the log call returns, so keep the records of a hot path at `debug`.
+- To make the program's `std.Log` records steps too, provide `posthog.CrashSteps(client, crash)` around its work, inside `posthog.Request` if you use that. It takes `info`, `warn` and `error`, with their fields, and needs a client with `runtime: .Some(.Client)`: on a server client it records nothing and warns once. The user still comes from `set_user` alone. Each such record writes the kept steps to the file before the log call returns, so keep the records of a hot path at `debug`.
 - Only the latest 32 KiB of steps are kept. Each update writes to a private temporary file, unlinked before the first update, not to stderr. If the file is unavailable the report goes without context. Use an opaque id and keep secrets out of messages.
 
 #### Without changing the program
@@ -680,7 +739,21 @@ An event's own value wins, `null` included. `$set`, `$set_once`, `$groups` and `
 
 ### Change or drop events
 
-Write a `posthog.BeforeSend` layer and provide it inside `posthog.Live`:
+To remove values by name from everything that is sent, provide `posthog.Redact` inside `posthog.Live`:
+
+```blood
+pub fn main() {
+    provide { posthog.Live } {
+        provide { posthog.Redact(["email", "card_number"]) } {
+            // create the client here
+        }
+    }
+}
+```
+
+It covers events, log records, spans and exception steps, also inside lists and objects. The names are exact. It does not read texts, such as that of an error or a log record. The `resource_attributes` of the config do not go through it.
+
+For everything else, write a `posthog.BeforeSend` layer and provide it in the same place:
 
 ```blood
 layer Redact: posthog.BeforeSend {
@@ -698,6 +771,17 @@ pub fn main() {
             // create the client here
         }
     }
+}
+```
+
+A layer that is about one of the three only can leave the others to the layer underneath, with `needs { posthog.BeforeSend }` and `..` as its last line. **Those are then sent as they are:**
+
+```blood
+layer NoInternal: posthog.BeforeSend needs { posthog.BeforeSend } {
+    fn before_send(move event: posthog.Event) -> Option<posthog.Event> {
+        if event.name() == "Internal" { .None } else { posthog.BeforeSend.before_send(move event) }
+    }
+    ..
 }
 ```
 

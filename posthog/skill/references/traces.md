@@ -4,10 +4,13 @@ Spans for [PostHog distributed tracing](https://posthog.com/docs/distributed-tra
 
 | What | How |
 |---|---|
-| Time a piece of work | `std.Log.with_span("db.query") { .. }` inside the `posthog.Traces(client)` layer |
-| A span with events, links, a status message or your own times | `client.capture_span(done)`, with a span of Blood's `otel` package |
+| Time a piece of work | `std.Log.with_span("db.query") { .. }` inside the `posthog.Request(client, .{})` layer |
+| The same for a whole request, with its person and the trace of its caller | `posthog.Request(client, tracing)`: [below](#one-request) |
+| Add an event or what went wrong to an open span | `client.add_span_event`, `client.set_span_error` |
+| A span with your own times | `client.capture_span(posthog.SpanRecord.new(name, began, ended))` |
+| A span of Blood's `otel` package | `client.capture_span(posthog.otel.record(done))` |
 
-**Tracing is off until the config has `traces`.** Without it both send nothing, and the first use of either is one warning on stderr: `spans are not sent, because the client has no traces`.
+**Tracing is off until the config has `traces`.** Without it no span is sent, and the first use of `capture_span` is one warning on stderr: `spans are not sent, because the client has no traces`.
 
 ## `std.Log` spans
 
@@ -23,33 +26,87 @@ pub fn main() {
 }
 
 fn run_app(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client), posthog.Logs(client) } {
-        provide { posthog.LogsFor(distinct_id: "user-1") } {
-            std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server"), .Str("order", "o-7")]) {
-                std.Log.with_span("db.query") { std.Log.info("loaded") }
-            }
+    provide { posthog.Request(client, distinct_id: "user-1") } {
+        std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server"), .Str("order", "o-7")]) {
+            std.Log.with_span("db.query") { std.Log.info("loaded") }
         }
     }
 }
 ```
 
-- Provide the layer in a function that **takes** the client, like `posthog.Logs`. Leave `posthog.Logs` out to send spans and no logs. With both, a log record has the ids of the span around it.
+- Provide the layer in a function that **takes** the client. It also sends the log records, which have the ids of the span around them, and makes exceptions of `std.Log.error`. For spans alone, set `logs: posthog.LogsConfig { layer_enabled: false }` and `log_exceptions: false` in the config.
 - A span inside another one is its child. A body that fails gives the span the status `error`.
 - **Keep the name constant**: `GET /orders/:id`, never `GET /orders/7`. PostHog groups by it. What varies is a field.
 - Fields become attributes. The field `otel.kind` sets the kind instead: `server`, `client`, `producer`, `consumer`, or `internal`, which is the default. `otel.trace_state` sets the `tracestate` of a span that continues the trace of a caller.
 - Where a block does not fit: `let span = std.Log.span("job")`, then `span.end()` or `span.end_with(.Ok, [.Uint("rows", 3)])`. The compiler refuses a program that forgets to end it.
-- `posthog.LogsFor` links the spans that begin inside it to a person and a session, so provide it around the first span of a request.
-- **A forked task does not inherit the span.** Open one there with `std.Log.span_at(.Info, "", span.context(), "task")`.
-- To make exceptions of `std.Log.error` too, provide `posthog.ExceptionSteps(client)` in a `provide` of its own inside this one. In the same `provide` Blood refuses it (`provider_cycle`): [error-tracking.md](error-tracking.md#exceptions-from-stdlog).
+- The spans are about the person and the session of the layer, so provide it around the first span of a request.
+- **A forked task is in the first open span of the request.** For another one, provide `posthog.LogSpan(span.context())` around the fork, or open one in the task with `std.Log.span_at(.Info, "", span.context(), "task")`.
 - Spans of `info` and above are sent. `std.Log.span_at(.Debug, ..)` needs `layer_min_level: .Debug` in `LogsConfig`, or a log underneath that wants that level.
+
+## One request
+
+On a server, provide `posthog.Request` once for each request, around its first span. It is the layer that sends what the program does with `std.Log`:
+
+```blood
+fn handle_order(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
+    provide { posthog.Request(client, tracing) } {
+        std.Log.with_span("GET /orders/:id", [.Str("otel.kind", "server")]) {
+            std.Log.info("order loaded", [.Str("order", "o-7")])
+            std.Log.error("stock is unknown")
+        }
+    }
+}
+```
+
+- It takes a `posthog.TracingContext`, or its fields by name: `posthog.Request(client, distinct_id: user_id.clone())`. With nothing to say: `posthog.Request(client, .{})`.
+- The first span continues `trace`, with its `trace_state`. Do not pass either to `span_at` again.
+- Without a `trace`, the request is part of the span that is open around it, if there is one. **Do not open a span around a server loop**, or all requests share its trace.
+- Records, spans, and exceptions of `std.Log.error` have the person and the session. `capture` and `capture_exception` still need the distinct id.
+- **Forked tasks share the person, the trace and the steps.** Until a task opens a span, it is in the first open span of the request, not in the one around the fork. Where that matters, provide `posthog.LogSpan(span.context())` around the fork.
+- It works without `traces` in the config: the spans are then not sent, and the records and exceptions still share their ids. `logs: posthog.LogsConfig { layer_enabled: false }` leaves the log records out, and `log_exceptions: false` the exceptions and steps.
+- Around what is not a request, such as the start of the program or a job, provide `posthog.Request(client, .{})`. The requests inside it send their own. **Do not leave it at one layer around all requests of a server:** the steps of an exception would be those of all of them.
+- Give it a `provide` of its own, inside `BeforeSend` or `posthog.Redact`.
+
+## Events and what went wrong
+
+```blood
+fn charge(client: posthog.Client) needs { posthog.Services, std.Log } {
+    std.Log.with_span("charge", [.Str("otel.kind", "client")]) {
+        let _ = client.add_span_event("retry", [.Uint("attempt", 2)])
+        let _ = client.set_span_error("insufficient funds")
+    }
+}
+```
+
+- They are about the open span of the task. For another one, pass its `context()` as the last argument: `client.add_span_event("retry", [], span.context())`.
+- Each returns `false` when there is no open span that `Request` will send, or no room: 128 events (`max_events_per_span`).
+- `set_span_error` sets the status `error` with a message. The block does not have to fail. Only `span.end_with(.Ok, ..)` replaces it. Keep secrets out of the message.
+- Inside the block of a span, a `provide` with a `fork` in it needs a function of its own: `bad_callback` in [SKILL.md](../SKILL.md#compiler-errors-to-expect).
+
+## Your own times
+
+For work that is over, such as what another system reports:
+
+```blood
+fn report_import(client: posthog.Client, began: std.time.Timestamp, ended: std.time.Timestamp) needs { posthog.Services } {
+    let whole = posthog.new_span_context()
+    let _ = client.capture_span(posthog.SpanRecord.new("read", began, ended).with_parent(whole))
+    let record = posthog.SpanRecord.new("import", began, ended).with_context(whole).with_kind(.Consumer).with("rows", 3u64)
+    let _ = client.capture_span(record.with_status(.Error, "3 rows are not valid"))
+}
+```
+
+- Without `with_parent` or `with_context` it is inside the open span of the task, or the first of a trace.
+- It has `with`, `with_attributes`, `with_event`, `with_link` and `with_status` too.
+- `capture_span` returns a `posthog.SpanCaptured`: `.Queued`, `.Disabled`, `.Dropped` (by `BeforeSend`) or `.QueueFull`. `is_queued()` is the short form.
 
 ## Across services
 
-A request brings the trace of its caller in the `traceparent` header. `posthog.TracingContext.read` finds it, and the `posthog.TracingHeaders` layer passes the open span on: [tracing-headers.md](tracing-headers.md).
+A request brings the trace of its caller in the `traceparent` header. `posthog.TracingContext.read` finds it, and the `posthog.TracingHeaders` layer passes the open span on: [tracing-headers.md](tracing-headers.md). `posthog.Request` continues it. To continue another trace inside a request, name it as the parent of a span:
 
 ```blood
 fn handle(client: posthog.Client, tracing: posthog.TracingContext) needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client), posthog.LogsFor(distinct_id: tracing.distinct_id.clone()) } {
+    provide { posthog.Request(client, distinct_id: tracing.distinct_id.clone()) } {
         let span = std.Log.span_at(.Info, "", tracing.trace, "GET /orders/:id", [.Str("otel.kind", "server"), .Str("otel.trace_state", tracing.trace_state)])
         defer span.end()
         std.Log.with_span("db.query") {}
@@ -61,21 +118,26 @@ A header that is missing or not valid starts a new trace. A trace that the calle
 
 ## The `otel` package
 
-For what `std.Log` spans cannot carry. Add `Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }` to `deps` and remove the grant for `["posthog", "otel"]`:
+Only for a program that already makes spans with it. Next to `posthog` in `deps`, at the same tag, and with `Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }`:
 
 ```blood
-fn charge(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
-    let tracer = otel.Tracer.new(otel.TracerConfig {})?
-    let span = tracer.start_now("charge", .Client)
-    span.set_str("provider", "stripe")
-    span.record_error("CardDeclined", "insufficient funds", std.sys.Clock.wall().ns.to_u64())
-    span.set_status(.Error("insufficient funds"))
-    if span.finish_now() is .Some(done) { let _ = client.capture_span(done) }
+Dep {
+    name: "posthog.otel"
+    source: .Git { url: "https://github.com/PostHog/bloody-posthog.git", tag: "v0.14.0", path: "otel" }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
 ```
 
-- Make one tracer and keep it. Pass a parent as the third argument of `start_now`, an `otel.TraceContext`. These spans do not know the open `std.Log` span: pass its `context()` as `otel.TraceContext { span: ctx }`.
-- `capture_span` returns a `posthog.SpanCaptured`: `.Queued`, `.Disabled`, `.Dropped` (by `BeforeSend`) or `.QueueFull`. `is_queued()` is the short form.
+```blood
+fn charge_with_otel(client: posthog.Client) needs { posthog.Services } fails { std.os.Errno } {
+    let tracer = otel.Tracer.new(otel.TracerConfig {})?
+    let span = tracer.start_now("charge", .Client)
+    span.record_error("CardDeclined", "insufficient funds", std.sys.Clock.wall().ns.to_u64())
+    if span.finish_now() is .Some(done) { let _ = client.capture_span(posthog.otel.record(done)) }
+}
+```
+
+- Make one tracer and keep it. These spans do not know the open `std.Log` span: pass its `context()` as `otel.TraceContext { span: ctx }`, the third argument of `start_now`.
 - `finish` returns `None` for a span that the tracer's `sampler` left out.
 - Every span arrives with the scope of the SDK, not that of the tracer.
 
@@ -99,7 +161,7 @@ There is no sampling setting. To keep a share of all traces, drop spans in `befo
 
 ## Secrets
 
-Names and attributes are sent as they are. Remove secrets in `before_send_span`, which every `BeforeSend` layer has:
+Names and attributes are sent as they are. `posthog.Redact(["email"])` removes attributes by name. For names of spans, or to drop spans, write `before_send_span` in a `BeforeSend` layer:
 
 ```blood
 layer RedactSpans: posthog.BeforeSend {
@@ -141,7 +203,7 @@ posthog: debug: queued a span, 1 in the queue
 posthog: debug: POST https://us.i.posthog.com/i/v1/traces: 200 for 1 span(s), attempt 1
 ```
 
-No `queued a span` line means that no span was queued. Check `traces` in the config, that the code runs inside `posthog.Traces(client)`, the level of the span, and that it ended. A `BeforeSend` layer that drops it, or a full queue, has a line of its own.
+No `queued a span` line means that no span was queued. Check `traces` in the config, that the code runs inside `posthog.Request`, the level of the span, and that it ended. A `BeforeSend` layer that drops it, or a full queue, has a line of its own.
 
 **A `200` does not prove that the spans arrived:** PostHog gives it for unknown tokens too, and drops the spans. So look for them in the project once:
 
@@ -153,7 +215,7 @@ No `queued a span` line means that no span was queued. Check `traces` in the con
 
 ```blood
 fn pay_for(client: posthog.Client) needs { posthog.Services, std.Log } {
-    provide { posthog.Traces(client) } { std.Log.with_span("pay", [.Str("order", "o-7")]) {} }
+    provide { posthog.Request(client, .{}) } { std.Log.with_span("pay", [.Str("order", "o-7")]) {} }
 }
 
 test "a payment is traced" {
